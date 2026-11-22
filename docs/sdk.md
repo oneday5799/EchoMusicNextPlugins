@@ -28,8 +28,7 @@ SDK协议当前1.0.0，QML模块URI保留EchoMusic.PluginSdk 1.0。
 
 版本约束支持空格分隔的 `>=`、`>`、`<=`、`<`、`=` 三段数值版本比较交集，不接受 npm 的完整 range 语法。必需 feature、capability、context 或版本不受支持时，包进入 Incompatible，入口不会执行。当前只提供 `main` context；其它窗口 scope 随相应宿主窗口接入。
 
-通过正式可执行文件的 `--plugin-dir /absolute/package/path` 导入并启用可信本地包，可重复传入。包在工作线程验证和复制，发布到应用数据目录的 `plugins/packages/<installationUuid>/<sha256>/`；每个版本独立 URL。拒绝包内符号链接、路径越界、qmldir 原生 plugin 声明、超过 128 MiB 或 4096 文件的包。代码文件只读，插件数据在独立安装身份下的 `plugins/data/<installationUuid>/values.sqlite`，启用/来源/崩溃日志归宿主 QSettings；不同来源的同名 ID 不共享身份或数据，重复有效 ID 会拒绝激活。
-
+通过正式可执行文件的 `--plugin-dir /absolute/package/path` 导入可信本地目录或 `.echomod`，可重复传入。包在工作线程验证和复制；安装目录、私有数据、发布和平台声明见[包与依赖](plugin-packages.md)。拒绝包内符号链接、路径越界、qmldir 原生 plugin 声明、超过 128 MiB 或 4096 文件的包。
 退出后从安装副本恢复，不需要原始源码目录继续存在。`PluginRuntime.reload(installationId)` 会先停用和排空旧 scope，再重新采集该来源，按摘要发布新版本；启用偏好和安装身份保留。不提供旧Vue/Electron插件兼容。正式管理/源/分享及开发目录/.echomod/批量安装、更新/卸载已接入；更新失败同时回滚安装代码和私有数据，外部授权目录不回滚。
 
 ## 类型与作用域
@@ -96,7 +95,9 @@ Promise adapter 同时处理已经完成和延迟完成的操作。账号会话�
 `ctx.audio.spectrum.status/getStatus()`返回available/running/provider/reason/subscriberCount。
 声明feature `audio.spectrum`与capability `audioSpectrum`后，`subscribe(options)`返回类型化订阅：active、paused、frame、status与frameChanged/statusChanged；setPaused/dispose控制投递。dispose后宿主销毁完整订阅，不能继续使用旧句柄。
 
-选项fps0（不额外限帧）或1..60、binCount8..512、fftSize256/512/1024/2048/4096/8192、smoothing0..0.95、scale log/linear/mel、minFrequency/maxFrequency、includeWaveform。frame含source(player/silence/unavailable)、state、timestamp毫秒、timePos秒、sampleRate、fftSize、bins、可选waveform、peak/rms和频率边界。取播放器实际输出后的PCM，不采集系统混音；FFI控制队列最多一帧在途，Qt投递合并最新帧，音频回调仅try_lock写入有界环形缓冲。当前帧通过有界JSON事件传输，尚未实现迁移设计的零复制二进制buffer。
+选项fps0（不额外限帧）或1..60、binCount8..512、fftSize256/512/1024/2048/4096/8192、smoothing0..0.95、scale log/linear/mel、minFrequency/maxFrequency、includeWaveform。frame含source(player/silence/unavailable)、state、timestamp毫秒、timePos秒、sampleRate、fftSize、bins、可选waveform、peak/rms和频率边界。取播放器实际输出后的PCM，不采集系统混音；FFI控制队列最多一帧在途，Qt投递合并最新帧，音频回调仅try_lock写入有界环形缓冲。原生 FFT 数组由 Rust 持有，Qt 读取有生命周期的只读视图。
+
+声明 `audio.spectrum.frames` 后，在 `frameChanged` 中读取 `subscription.currentFrame`。同一个对象随新帧更新，提供 `sequence`、`binCount`、`waveformCount` 和上述标量。需要保留数组时调用 `copyBins()` 或 `copyWaveform()` 获取独立的 `Float64Array`，暂停或释放订阅后副本仍有效。只需要音量或频段均值时直接读取 `rms`、`peak` 或 `bandMeans`。线性订阅可用 `rangesHz: [[20, 150], [150, 400]]` 声明最多 32 个区间，均值按线性频带与区间的重叠宽度加权，结果顺序与声明一致。原有 `subscription.frame` 在访问时才构造。
 
 多个活跃订阅共用一次分析，合并帧率/FFT/频段/波形需求，再按订阅频率投递、映射频带。暂停或没有可见订阅时停止采集与FFT请求；曲目/配置世代阻止迟到帧。播放状态始终只读宿主PlaybackService。
 
@@ -168,7 +169,7 @@ await awaitOperation(ctx.clipboard.write('要复制的文本'));
 dialog.close();
 ```
 
-`showDialog` 使用主窗口共享弹层，保留当前页面，不需windows授权。宽度160..2048逻辑px并服从主窗边界，title默认插件名，modal/closeOnMask默认true；Escape始终可关闭。返回operation在正文准备完成时交付句柄，可取消尚未完成的打开；句柄支持active/changed/closed/close。最多同时8个。正文自备自然高度和必要滚动：
+`showDialog` 使用主窗口共享弹层，保留当前页面，不需windows授权。宽度160..2048逻辑px并服从主窗边界，title默认插件名，modal/closeOnMask默认true；Escape始终可关闭。声明 `ui.dialogs.height` 后可指定可选 `height`（含标题与内边距的总高度，160..2048逻辑px）；外框立即按该高度显示并服从主窗可用高度，首帧后异步装入正文，避免加载后撑大。省略时仍按正文自然高度布局。返回operation在正文准备完成时交付句柄，可取消尚未完成的打开；句柄支持active/changed/closed/close。最多同时8个。正文自备自然高度和必要滚动：
 
 ```qml
 import QtQuick

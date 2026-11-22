@@ -2,12 +2,13 @@
   "repository": "https://github.com/hoowhoami/EchoMusicNextPlugins",
   "plugins": [
     "plugins/spectrum-visualizer",
-    "plugins/apple-music-style",
     "plugins/auto-team-vip",
     "plugins/webdav-music",
     "plugins/local-music",
     "plugins/dynamic-themes",
     "plugins/webdav-backup",
-    "plugins/github-accelerate"
-  ]
+    "plugins/github-accelerate",
+    "plugins/folia-lyrics-skin"
+  ],
+  "nativeShaderPlugins": ["folia-lyrics-skin"]
 }

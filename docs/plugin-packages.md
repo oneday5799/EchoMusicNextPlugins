@@ -2,7 +2,7 @@
 
 SDK/tools1.0.0正式生成`.echomod`文件；普通开发目录仍用于编辑器和独立调试，不以普通ZIP作为正式分发入口。包为根manifest/ES2016入口/QML/资产/许可组成的确定性ZIP，manifest必须声明`format: "echomod"`。
 
-插件是唯一扩展单元，产品界面、类型化SDK与开发工具统一使用插件 / Plugin 命名。`.echomod` 是插件安装包格式；`ctx.plugins` / `pluginService` 提供插件间依赖查询与服务协作，使用同一运行时和生命周期。SDK、工具与官方插件保持1.0.0，版本字段用于兼容性与依赖匹配。
+插件是唯一扩展单元，产品界面、类型化SDK与开发工具统一使用插件 / Plugin 命名。`.echomod` 是插件安装包格式；`ctx.plugins` / `pluginService` 提供插件间依赖查询与服务协作，使用同一运行时和生命周期。SDK、工具和插件分别管理版本，版本字段用于兼容性与依赖匹配。
 
 ## 统一命名
 
@@ -21,10 +21,10 @@ SDK/tools1.0.0正式生成`.echomod`文件；普通开发目录仍用于编辑�
 npm ci
 npm run sdk:check -- --host /absolute/path/to/echomusicnext
 npx echo-plugin build plugins/spectrum-visualizer --out dist
-npx echo-plugin validate dist/spectrum-visualizer-1.0.1.echomod
+npx echo-plugin validate dist/spectrum-visualizer-1.0.3.echomod
 npm run prepare:source
 npm run format:write
-npm run check:published
+npm run check:published:official
 ```
 
 官方 `echo-plugins.json`（schema2）只收录稳定定位：`id`、作者 GitHub `repo`、可选 `path` 和 `ref`。省略 `repo` 表示同仓，省略 `path` 表示仓库根，省略 `ref` 使用 HEAD。跟随作者更新应使用默认分支或持续维护的分支，不固定到版本 tag。
@@ -64,6 +64,31 @@ echo-plugin index-entry dist/my-plugin-1.0.0.echomod \
 
 本仓库的 `echo-plugin.build.json` 明确本地构建集合。`prepare-index` 构建本地插件，将包复制到 `artifacts/`，自动更新作者 manifest 的 `distribution`，首次添加本地定位并保留第三方条目。`check-index` 离线校验定位；`check-published` 联网校验每个作者 manifest、包哈希与包内完整清单。频谱继续同仓维护，第三方无需将源码迁入官方源。
 
+发布校验可通过 `check-published --scope official|third-party|all` 分开运行，默认 `all`。官方范围按作者仓库是否等于 `echo-plugin.build.json.repository`（或 `--repo`）判断，显式填写同仓 `repo` 仍属官方。`npm run check:published:official` 与 `npm run check:published:third-party` 分别提供对应入口。GitHub Actions 的 `Plugin SDK and packages` 只构建和校验官方插件并保存安装包；`Third-party plugin publications` 独立校验第三方发布，失败不影响官方打包。两个工作流都仅手动触发。
+
+手动运行官方工作流时，`publish` 默认开启，`plugin_versions` 指定要发布的官方插件及版本，例如 `{"folia-lyrics-skin":"1.0.4"}`。三个平台检查全部通过后，发布任务从同一提交与完整预编译缓存构建指定版本，将 `artifacts/` 中的新包和匹配的作者清单作为同一个 Git 提交推送到 `main`，并将正式包保存为 Actions 的 `published-plugins` 产物；`candidate-plugins-*` 仅为各平台的源码版本验收包。历史包保留，同版本不同内容拒绝覆盖；未选择的插件、第三方索引及 changelog 不变。构建期间 `main` 前进则停止发布，需从最新提交重新运行。关闭 `publish` 可只构建验收，其他分支也只构建验收。
+
+## 支持平台
+
+仅支持部分系统的插件在 `manifest.json` 中声明：
+
+```json
+"requires": {
+  "hostVersion": ">=0.1.0",
+  "sdkVersion": ">=1.0.0",
+  "features": ["lifecycle", "manifest.platforms"],
+  "platforms": ["windows"]
+}
+```
+
+`platforms` 为 `windows`、`macos`、`linux` 的非空、不重复组合；省略表示所有平台。声明时必须同时要求 `manifest.platforms`，旧宿主会因缺少该 feature 拒绝加载。
+
+在线与已安装卡片显示支持平台及不兼容原因；目录缓存按当前宿主重新判断。本地目录、`.echomod`、启动、分享安装及更新共用检查。不兼容更新保留现有版本；已安装插件在另一系统启动时不执行入口，保留数据与启用偏好。必需依赖和已启用的可选依赖传播提供者的不兼容原因，未启用的可选依赖不阻塞。
+
+发布工具允许跨平台构建和发布，例如在 macOS 上生成 Windows 专用的 `.echomod`。`test-host` 按指定真实宿主导出的 `platform` 判断，不用 Node 所在系统推断目标；不适用时报错，不跳过后宣称验收成功。
+
+## 依赖声明
+
 manifest支持dependencies/optionalDependencies/conflicts（ID到版本范围）及loadAfter/loadBefore（ID数组）。范围使用`>=1.0.0 <2.0.0`等比较交集；拒绝自依赖和矛盾声明。完整源索引构建验证依赖闭包、版本、冲突与循环；单独build允许声明由其它可信来源提供的依赖，最终由宿主基于实际安装集合检查。
 
 依赖安装并启用、成功activate及提交贡献后，消费者才执行；可选依赖不存在时自行降级。缺失时宿主保留安装和启用偏好、明确显示“依赖未就绪”，补齐后自动协调。不静默下载另一来源、强制启用用户关闭的插件或取消版本要求。停用/卸载/更新先排空消费者，更新失败恢复代码/私有数据，消费者随提供者恢复。
@@ -94,3 +119,7 @@ await volume.call('set', { percent: 50 });
 消费者必须声明对应依赖；服务租约由提供者scope管理，只交换有界JSON，不返回提供者QObject。Promise调用30秒截止，任一方停用/账号切换或取消时失效；`ctx.plugins.availabilityChanged`通知可用性变化。QML直接调用同一typed ctx.plugins facade。
 
 上述代码展示可选的插件间服务契约，官方源不再分发依赖演示插件；依赖图和服务隔离由宿主集成测试覆盖。正式频谱插件直接消费播放器频谱，无附加插件依赖。完整EchoMusic扩展能力按宿主迁移清单推进，本轮不声称任意修改全部宿主界面或所有65项已落地。
+
+A graphics plugin can declare `graphicsLimits` with four explicit limits and require `graphics.limits`. The host validates bounded positive integer values and the graphics capability. Omission uses the common defaults; limits remain fixed for an activation. This does not change the host window or playback engine. See [graphics](graphics.md) for exact limits and snapshot accounting.
+
+构建工具对可缩小的文件使用标准 ZIP DEFLATE，已压缩的资源可保留原样；解包内容和可执行权限不变，无需新增宿主能力。

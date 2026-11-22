@@ -13,9 +13,10 @@ import {
   access,
 } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { applyNativeBundle } from './native-shaders.mjs';
 import Ajv from 'ajv/dist/2020.js';
 import { parse } from 'acorn';
-import { build } from 'esbuild';
+import { build, transform } from 'esbuild';
 import ts from 'typescript';
 import { sdkRoot, readJson, loadContract, rangeContains } from './contract.mjs';
 import { packPluginArchive, unpackPluginArchive } from './archives.mjs';
@@ -88,6 +89,16 @@ export async function validateManifest(manifest, contract) {
   return packaged;
 }
 
+// Packaging is platform-neutral; only acceptance against an actual host checks
+// its exported platform. Never infer the target from the author's Node process.
+export function validateHostPlatform(manifest, contract) {
+  const platforms = manifest.requires.platforms;
+  if (platforms && !platforms.includes(contract.platform))
+    throw new Error(
+      `Plugin ${manifest.id} supports ${platforms.join(', ')}; host platform is ${contract.platform ?? 'unknown'}`,
+    );
+}
+
 export function relativePath(value) {
   if (
     typeof value !== 'string' ||
@@ -136,47 +147,6 @@ async function inventory(root) {
   return files;
 }
 
-/**
- * QML V4 引擎（Qt 6.12 实测）不支持的 JS 语法：async/await、class fields、
- * 静态块与对象展开字面量。命中即拒绝发布，错误信息指明文件与行号。
- */
-function assertV4Compatible(ast, file) {
-  const unsupportedTypes = new Map([
-    ['AwaitExpression', 'await'],
-    ['PropertyDefinition', 'class field'],
-    ['StaticBlock', 'static class block'],
-  ]);
-  const visit = (node, parent) => {
-    if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) {
-      for (const child of node) visit(child, parent);
-      return;
-    }
-    if (typeof node.type === 'string') {
-      let feature = unsupportedTypes.get(node.type);
-      // acorn 用 FunctionDeclaration/Expression + async 标记表示异步函数
-      if (!feature && node.async === true) feature = 'async function';
-      if (feature)
-        throw new Error(
-          `QML engine does not support ${feature} (file: ${file}, line: ${
-            (node.loc && node.loc.start && node.loc.start.line) || '?'
-          })`,
-        );
-      if (node.type === 'SpreadElement' && parent && parent.type === 'ObjectExpression')
-        throw new Error(
-          `QML engine does not support object spread (file: ${file}, line: ${
-            (node.loc && node.loc.start && node.loc.start.line) || '?'
-          })`,
-        );
-    }
-    for (const key of Object.keys(node)) {
-      if (key === 'loc' || key === 'range' || key === 'start' || key === 'end') continue;
-      visit(node[key], node);
-    }
-  };
-  visit(ast, null);
-}
-
 export async function validatePackage(root) {
   if (root.toLowerCase().endsWith('.echomod')) {
     const temporary = await mkdtemp(path.join(os.tmpdir(), 'echomod-check-'));
@@ -205,17 +175,11 @@ export async function validatePackage(root) {
     )
       throw new Error('UI packages cannot load native QML plugins');
     if (file.endsWith('.mjs')) {
-      // 按 Qt 6 QML V4 引擎的真实能力校验（qml.exe 实测，Qt 6.12.0）：
-      // 支持 ?. / ?? / ** / rest / 数组展开 / generator，不支持
-      // async/await、class fields、对象展开字面量。先用较新的
-      // ecmaVersion 保证可解析，再按 AST 拒绝引擎不支持的特性，
-      // 避免包在宿主 QML 引擎里加载失败。
       const ast = parse(await readFile(path.join(root, file), 'utf8'), {
-        ecmaVersion: 2022,
+        ecmaVersion: 2016,
         sourceType: 'module',
       });
       entries.set(file, ast);
-      await assertV4Compatible(ast, file);
       for (const node of ast.body) {
         if (!node.source) continue;
         const specifier = node.source.value;
@@ -277,16 +241,21 @@ async function exists(file) {
   }
 }
 
-export async function buildPackage(source, outputRoot) {
+export async function buildPackage(source, outputRoot, { version } = {}) {
   source = await realpath(source);
-  const manifest = await validateManifest(await readJson(path.join(source, 'manifest.json')));
+  const authored = await readJson(path.join(source, 'manifest.json'));
+  const manifest = await validateManifest({ ...authored, version: version ?? authored.version });
   const config = await readJson(path.join(source, 'plugin.config.json'));
   if (
     !config ||
-    Object.keys(config).some((key) => !['entry', 'assets', 'shaders'].includes(key)) ||
+    Object.keys(config).some((key) => !['entry', 'assets', 'shaders', 'modules'].includes(key)) ||
     !Array.isArray(config.assets)
   )
-    throw new Error('plugin.config.json requires entry, assets and optional shaders');
+    throw new Error('plugin.config.json requires entry, assets and optional shaders/modules');
+  const modules = config.modules ?? [];
+  if (!Array.isArray(modules) || modules.length > 32)
+    throw new Error('modules must contain at most 32 package-relative input paths');
+  for (const module of modules) await containedFile(source, relativePath(module));
   if (relativePath(config.entry) === manifest.entry)
     throw new Error('Author entry must differ from the published entry');
   const entry = await containedFile(source, config.entry);
@@ -340,7 +309,21 @@ export async function buildPackage(source, outputRoot) {
         if (await exists(target)) throw new Error(`Asset overwrites generated file: ${relative}`);
         if (stat.size > maximumBytes) throw new Error('Asset exceeds package limit');
         await mkdir(path.dirname(target), { recursive: true });
-        await writeFile(target, await readFile(file), { mode: 0o644 | (stat.mode & 0o111) });
+        let contents = await readFile(file);
+        if (
+          relative.endsWith('.mjs') &&
+          modules.some((module) => relative === module || relative.startsWith(module + '/'))
+        ) {
+          const compiled = await transform(contents.toString('utf8'), {
+            sourcefile: relative,
+            target: 'es2016',
+            format: 'esm',
+            charset: 'utf8',
+            legalComments: 'inline',
+          });
+          contents = compiled.code;
+        }
+        await writeFile(target, contents, { mode: 0o644 | (stat.mode & 0o111) });
       } else throw new Error(`Unsupported asset: ${relative}`);
     };
     for (const asset of config.assets) await copy(relativePath(asset));
@@ -352,6 +335,12 @@ export async function buildPackage(source, outputRoot) {
       relativePath,
       await loadContract(),
     );
+    const nativeRoot = process.env.ECHO_NATIVE_SHADER_PACKS;
+    if (nativeRoot) {
+      const nativeBundle = path.resolve(nativeRoot, manifest.id);
+      if (await exists(path.join(nativeBundle, 'index.json')))
+        await applyNativeBundle(staging, nativeBundle, manifest.id);
+    }
     await validatePackage(staging);
     if (await exists(destination)) {
       backup = `${destination}.previous-${randomUUID()}`;
@@ -371,8 +360,8 @@ export async function buildPackage(source, outputRoot) {
   return destination;
 }
 
-export async function buildPluginArchive(source, outputRoot) {
-  const directory = await buildPackage(source, outputRoot);
+export async function buildPluginArchive(source, outputRoot, options) {
+  const directory = await buildPackage(source, outputRoot, options);
   const manifest = await readJson(path.join(directory, 'manifest.json'));
   return packPluginArchive(
     directory,
@@ -415,6 +404,22 @@ export async function prepareIndex(root) {
   const config = await readJson(path.join(root, 'echo-plugin.build.json'));
   const published = await readIndex(root, config.repository);
   const sources = await localPackages(root);
+  const nativePlugins = config.nativeShaderPlugins ?? [];
+  if (
+    !Array.isArray(nativePlugins) ||
+    new Set(nativePlugins).size !== nativePlugins.length ||
+    nativePlugins.some((id) => !sources.some((source) => source.manifest.id === id))
+  )
+    throw new Error('nativeShaderPlugins must name unique local plugins');
+  for (const id of nativePlugins) {
+    if (
+      !process.env.ECHO_NATIVE_SHADER_PACKS ||
+      !(await exists(path.resolve(process.env.ECHO_NATIVE_SHADER_PACKS, id, 'index.json')))
+    )
+      throw new Error(
+        `Release preparation requires the complete native shader bundle for ${id}; set ECHO_NATIVE_SHADER_PACKS`,
+      );
+  }
   const destinations = await buildIndex(root);
   await mkdir(path.join(root, 'artifacts'), { recursive: true });
   for (let i = 0; i < sources.length; ++i) {

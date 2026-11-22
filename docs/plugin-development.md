@@ -14,9 +14,7 @@ manifest.entry指产物路径，plugin.config.json声明源码和静态资源：
 
 资源按原相对路径复制，不自动复制源码/依赖/账号数据/仓库文件。禁止链接、路径越界和资源覆盖entry/manifest/构建标记。纯JS依赖可bundle，其许可证由作者随包保留；原生QML plugin声明拒绝，DSP产品SDK仍待接入。
 
-跨仓库收录使用 schema2：`id` 为预期插件 ID，`repo` 为作者 GitHub 仓库（省略为当前源），`ref` 默认为 HEAD，`path` 为 manifest 目录（空字符串表示根），`artifact` 为仓库根的相对 .echomod 路径或 HTTPS 下载地址，`sha256` 绑定包字节。名称、描述、版本和能力来自 manifest；下载后同时核对哈希与完整清单。官方收录源与作者仓库分别记录，仓库按钮打开作者地址。
-
-作者构建后运行 `echo-plugin index-entry dist/plugin-1.0.0.echomod --repo https://github.com/author/plugin --ref v1.0.0 --path "" --artifact https://github.com/author/plugin/releases/download/v1.0.0/plugin-1.0.0.echomod` 生成条目，提交到官方源的 plugins 数组即可。命令不上传或发布。
+跨仓库索引只收录 `id/repo/ref/path`，作者清单的 `distribution` 提供包地址和哈希。发布命令及平台声明见 [包与依赖](plugin-packages.md)；`requires.platforms` 可限制支持的系统，省略表示所有平台。
 
 本地构建清单在 `echo-plugin.build.json`，与公开索引分开。`build-index` 构建其中明确列出的本地插件；`prepare-index` 更新同仓插件的 artifacts 与索引，保留第三方条目；`check-index` 不读取第三方本地源码；`check-published` 联网校验每条作者清单和实际包。频谱仍在本仓库维护，第三方可独立维护仓库。生成入口只需放在 .echomod 内。
 
@@ -52,3 +50,30 @@ test:host重建包、比对真实契约，隔离smoke加载并排空；runtime-t
 独立作者可用 `echo-plugin test-host dist/plugin-1.0.0.echomod --host /absolute/echomusicnext` 验证实际包，不需要官方源的本地构建清单。SDK 导出 `PluginSourceEntry` 和 `PluginSourceIndex` 索引类型。
 
 备份由宿主按存储归属自动收集：插件 KV、全部命名 SQLite 和持久私有文件均使用同一快照链路，无需提供备份文件名名单；缓存与外部授权目录不自动进入归档。provider 继续负责归档的 save/list/load/remove，使用宿主生成的归档字节；恢复确认、取消及停用回收仍由宿主处理。
+
+## 独立 QML 模块的构建
+
+当 QML 或 WorkerScript 直接导入 `.mjs` 时，在 `plugin.config.json` 用 `"modules": ["qml"]` 选择需要编译的资产目录，也可指定单个 `.mjs` 文件（最多32个相对路径）。工具将这些模块转换为包要求的 ES2016，保留相对导入和法定许可注释，不打包为入口、不修改引擎原型，也不改写源文件；其余资产原样复制。路径和符号链接沿用包内检查。语法/导入或shader失败会保留上一次完整产物。现代API如Intl或Unicode属性正则仍须在作者侧转换或使用宿主接口，语法转换不会补齐运行时能力。
+
+QML `ImageDropArea` (`EchoMusic.PluginSdk`, feature `assets.imageDrop`) accepts
+native local image drops into the existing managed asset collection:
+
+```qml
+ImageDropArea {
+    anchors.fill: parent
+    assets: plugin.assets
+    collection: "images"
+    maxCount: 16
+    archiveJsonPaths: ["meta.json"]
+    onImportStarted: operation => handleImport(operation)
+    onArchiveDropped: archive => inspectArchive(archive)
+}
+```
+
+`containsDrag` is read-only. `active`, enabled state, actual presentation and
+asset scope lifetime gate acceptance; hiding or retiring the owner clears drag
+state. A single ZIP uses the same bounded archive lease as `openImageArchive`.
+Image batches retain partial import results and the 0–16 remaining capacity.
+There is no method for injecting arbitrary file paths.
+
+A plugin build can declare at most 256 shader stages. Each source and each package-contained include remains limited to 1 MiB, with at most 16 nested includes. Outputs remain unique and generated atomically through the Qt version matched compiler.

@@ -14,6 +14,7 @@ import {
   buildIndex,
   localPackages,
   validatePackage,
+  validateHostPlatform,
   prepareIndex,
 } from './packages.mjs';
 
@@ -23,7 +24,7 @@ echo-plugin index-entry <package.echomod> --repo <github-url> [--ref <branch>] [
 echo-plugin publish-manifest <package.echomod> --artifact <path-or-https-url> [--out <manifest.json>]
 echo-plugin build-index [--root <repository>]
 echo-plugin prepare-index [--root <repository>]
-echo-plugin check-published [--root <repository>]
+echo-plugin check-published [--root <repository>] [--repo <github-url>] [--scope all|official|third-party]
 echo-plugin check-index [--root <repository>]
 echo-plugin check-sdk [--host <executable>]
 echo-plugin sdk-sync --host <executable>
@@ -42,6 +43,7 @@ try {
       artifact: { type: 'string' },
       'runtime-test': { type: 'string' },
       suite: { type: 'string' },
+      scope: { type: 'string' },
       help: { type: 'boolean' },
     },
   });
@@ -80,7 +82,7 @@ try {
   else if (command === 'prepare-index') console.info(await prepareIndex(root));
   else if (command === 'check-published')
     console.info(
-      `Verified ${(await checkPublished(root, { sourceRepo: values.repo })).length} published packages`,
+      `Verified ${(await checkPublished(root, { sourceRepo: values.repo, scope: values.scope })).length} published packages (${values.scope ?? 'all'})`,
     );
   else if (command === 'check-index')
     console.info(
@@ -95,10 +97,9 @@ try {
     console.info('Synchronized actual Qt contract; review and commit the snapshot');
   } else if (command === 'test-host' && values.host) {
     const host = path.resolve(values.host);
-    await checkHost(host);
+    const contract = await checkHost(host);
     let destinations;
     if (input) {
-      await validatePackage(path.resolve(input));
       destinations = [path.resolve(input)];
     } else {
       const directories = await buildIndex(root);
@@ -111,6 +112,8 @@ try {
     }
     if (!destinations.length)
       throw new Error('Host acceptance requires at least one actual package');
+    for (const destination of destinations)
+      validateHostPlatform(await validatePackage(destination), contract);
     const logDirectory = path.join(root, 'build/host-smoke-logs');
     await mkdir(logDirectory, { recursive: true });
     const execute = promisify(execFile);
@@ -182,6 +185,11 @@ try {
       const result = await execute(
         path.resolve(values['runtime-test']),
         [
+          'platformManifestValidationAndDependencies',
+          'platformInstallationUpdateAndStartup',
+          'platformCatalogCacheAndProductionCard',
+          'pluginCardStateChangesPreserveDelegateAndScroll',
+          'pluginCardPresentationStates',
           ...compositionTests,
           ...(spectrum ? ['builtAuthorPackageCommands'] : []),
           ...(values.suite === 'ui'
@@ -215,6 +223,7 @@ try {
                 'authSnapshotAuthorizationCurrentSessionAndCancellation',
                 'pluginClipboardWritesAndScopeCancellation',
                 'pluginMainWindowDialogsLifecycle',
+                'pluginDialogReservedHeightLifecycle',
                 'hostNavigationRoutesHistoryCancellationAndAccount',
                 'hostSettingsPersistenceSubscriptionsAndRevocation',
                 'hostActionsDynamicAsyncAndLifecycle',
