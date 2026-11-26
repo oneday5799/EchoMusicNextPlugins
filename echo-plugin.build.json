@@ -8,7 +8,8 @@
     "plugins/dynamic-themes",
     "plugins/webdav-backup",
     "plugins/github-accelerate",
-    "plugins/folia-lyrics-skin"
+    "plugins/folia-lyrics-skin",
+    "plugins/std-vip-gift"
   ],
   "nativeShaderPlugins": ["folia-lyrics-skin"]
 }

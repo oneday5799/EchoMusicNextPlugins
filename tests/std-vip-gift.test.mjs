@@ -1,0 +1,988 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import crypto from 'node:crypto';
+import {
+  aesCbcDecrypt,
+  aesCbcEncrypt,
+  base64Decode,
+  base64Encode,
+  bytesToHex,
+  decryptRegistrationBody,
+  encryptRegistrationBody,
+  hexToDecimal,
+  md5Hex,
+  midFromGuid,
+  midFromToken,
+  rsaPkcs1EncryptHex,
+  SALT_STD,
+  SALT_WEB,
+  signature,
+  sortedParamString,
+  utf8Bytes,
+  utf8Decode,
+} from '../plugins/std-vip-gift/src/crypto.ts';
+import {
+  buildCoinRequest,
+  buildGiftDetailRequest,
+  buildGiftExchangeRequest,
+  buildQrCheckRequest,
+  buildQrCreateRequest,
+  buildRegisterDeviceRequest,
+  buildTaskInfoRequest,
+  buildVipSubmitRequest,
+  COIN_CLIENTVER,
+  describeGiftBlock,
+  deviceFromGuid,
+  generateGuid,
+  generateSeed,
+  hasCredentials,
+  makeTicket,
+  parseCoinEnvelope,
+  parseExchangeResponse,
+  parseQrCheckResponse,
+  parseQrCreateResponse,
+  parseRegisterDeviceResponse,
+  parseSubmitAward,
+  parseVipGiftDetail,
+  parseVipTaskInfo,
+  STD_APPID,
+  VIP_GIFT_ID,
+  VIP_TASK_ID,
+} from '../plugins/std-vip-gift/src/kugou.ts';
+import { createRunner, INSTANT_PACING, PHASE_LABEL } from '../plugins/std-vip-gift/src/runner.ts';
+import {
+  createLoginSession,
+  QR_POLL_INTERVAL_MS,
+  QR_TTL_MS,
+} from '../plugins/std-vip-gift/src/login.ts';
+
+const STD_MODULUS = BigInt(
+  '0x' +
+    'c8006ed03842d2628209bd314984ca5ed6cfe06e30c95f9d4704d9c49791d7a935ba950ecb0bc8ebf5f5994f0bac927a7eb151b3c1de343303fa539c83136eccfd7d7e511e2dbce18eaa9f784c9b50d443e75865979e0a5e216e46c684066a8d6b998580bbaa22d73f5790286bb14742e83244e44db6d707ffe162c5c7002d45',
+);
+
+// ==================== 密码学原语 ====================
+
+test('md5 matches node crypto across padding boundaries and utf8', () => {
+  const samples = [
+    '',
+    'abc',
+    'x'.repeat(55),
+    'x'.repeat(56),
+    'x'.repeat(64),
+    'x'.repeat(5000),
+    '签名测试NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt',
+    '😀 emoji 与中文',
+  ];
+  for (const sample of samples) {
+    assert.equal(md5Hex(sample), crypto.createHash('md5').update(sample, 'utf8').digest('hex'));
+  }
+});
+
+test('AES-128-CBC encrypt/decrypt round-trips and matches node crypto', () => {
+  for (const length of [0, 1, 15, 16, 17, 32, 100]) {
+    const key = Array.from({ length: 16 }, (_, i) => (i * 7) & 0xff);
+    const iv = Array.from({ length: 16 }, (_, i) => (i * 11) & 0xff);
+    const plain = Array.from({ length }, (_, i) => (i * 13 + 5) & 0xff);
+    const ours = aesCbcEncrypt(key, iv, plain);
+    const nodeCipher = crypto.createCipheriv('aes-128-cbc', Buffer.from(key), Buffer.from(iv));
+    const nodeEnc = Buffer.concat([nodeCipher.update(Buffer.from(plain)), nodeCipher.final()]);
+    assert.equal(
+      Buffer.from(ours).toString('hex'),
+      nodeEnc.toString('hex'),
+      `encrypt len ${length}`,
+    );
+    assert.deepEqual(aesCbcDecrypt(key, iv, ours), plain, `decrypt len ${length}`);
+  }
+});
+
+test('AES decrypt rejects malformed ciphertext lengths', () => {
+  const key = new Array(16).fill(1);
+  const iv = new Array(16).fill(2);
+  assert.throws(() => aesCbcDecrypt(key, iv, []), /AES 密文长度无效/);
+  assert.throws(() => aesCbcDecrypt(key, iv, [1, 2, 3]), /AES 密文长度无效/);
+});
+
+test('base64 encode/decode matches Buffer and round-trips', () => {
+  for (const length of [0, 1, 2, 3, 4, 5, 100]) {
+    const bytes = Array.from({ length }, (_, i) => (i * 37 + 11) & 0xff);
+    const encoded = base64Encode(bytes);
+    assert.equal(encoded, Buffer.from(bytes).toString('base64'));
+    assert.deepEqual(base64Decode(encoded), bytes);
+  }
+});
+
+test('base64 decode tolerates data URL prefix and padding variants', () => {
+  const bytes = utf8Bytes('hello 世界');
+  const encoded = base64Encode(bytes);
+  assert.deepEqual(base64Decode('data:image/png;base64,' + encoded), bytes);
+});
+
+test('utf8 encode/decode round-trips surrogate pairs', () => {
+  const text = 'a😀中\u0000z';
+  assert.equal(utf8Decode(utf8Bytes(text)), text);
+  assert.deepEqual(utf8Bytes('A'), [65]);
+});
+
+test('hex to decimal conversion handles leading zeros and long values', () => {
+  assert.equal(hexToDecimal('ff'), '255');
+  assert.equal(hexToDecimal('0f'), '15');
+  assert.equal(hexToDecimal('00'), '0');
+  const hex = crypto.createHash('md5').update('guid').digest('hex');
+  assert.equal(hexToDecimal(hex), BigInt('0x' + hex).toString());
+});
+
+test('mid derivation matches the decimal form of md5', () => {
+  const guid = '550e8400e29b41d4a716446655440000';
+  const expected = BigInt('0x' + crypto.createHash('md5').update(guid).digest('hex')).toString();
+  assert.equal(midFromGuid(guid), expected);
+  const tokenMid = BigInt(
+    '0x' +
+      crypto
+        .createHash('md5')
+        .update('kg-mid:' + 'TOKEN')
+        .digest('hex'),
+  ).toString();
+  assert.equal(midFromToken('TOKEN'), tokenMid);
+});
+
+test('RSA PKCS#1 v1.5 output is a well-formed block below the modulus', () => {
+  const plain = utf8Bytes(JSON.stringify({ aes: 'abc123', uid: 0, token: '' }));
+  const hex = rsaPkcs1EncryptHex(plain);
+  assert.equal(hex.length, 256);
+  assert.match(hex, /^[0-9a-f]{256}$/);
+  assert.ok(BigInt('0x' + hex) < STD_MODULUS, 'ciphertext must be smaller than the modulus');
+  // 同一明文两次加密必须不同（随机填充），且每次都可用私钥还原出同一明文
+  assert.notEqual(rsaPkcs1EncryptHex(plain), hex);
+});
+
+test('RSA rejects plaintext longer than the block allows', () => {
+  assert.throws(() => rsaPkcs1EncryptHex(new Array(118).fill(0x41)), /RSA 明文过长/);
+});
+
+test('registration envelope round-trips with md5-derived key and iv', () => {
+  const seed = 'a1b2c3';
+  const json = JSON.stringify({ brand: 'Redmi', imei: 'x' });
+  const envelope = encryptRegistrationBody(seed, json);
+  const hash = md5Hex(seed);
+  assert.deepEqual(envelope.key, utf8Bytes(hash.substring(0, 16)));
+  assert.deepEqual(envelope.iv, utf8Bytes(hash.substring(16, 32)));
+  assert.equal(decryptRegistrationBody(seed, envelope.body), json);
+});
+
+test('signature is md5(salt + sorted params + body + salt)', () => {
+  const params = { b: '2', a: '1', c: 3 };
+  assert.equal(sortedParamString(params), 'a=1b=2c=3');
+  const expected = crypto
+    .createHash('md5')
+    .update(SALT_STD + 'a=1b=2c=3' + '' + SALT_STD)
+    .digest('hex');
+  assert.equal(signature(params, SALT_STD), expected);
+  const withBody = crypto
+    .createHash('md5')
+    .update(SALT_WEB + 'a=1b=2c=3' + '{"x":1}' + SALT_WEB)
+    .digest('hex');
+  assert.equal(signature(params, SALT_WEB, '{"x":1}'), withBody);
+});
+
+// ==================== 请求构造 ====================
+
+function queryOf(url) {
+  return new URL(url).searchParams;
+}
+
+test('device identity derives mid from guid and keeps uuid aligned', () => {
+  const guid = generateGuid();
+  assert.match(guid, /^[0-9a-f]{32}$/);
+  const device = deviceFromGuid(guid, 'DFID');
+  assert.equal(device.guid, guid);
+  assert.equal(device.uuid, guid);
+  assert.equal(device.mid, midFromGuid(guid));
+  assert.equal(device.dfid, 'DFID');
+  const seed = generateSeed();
+  assert.match(seed, /^[0-9a-z]{6}$/);
+});
+
+test('register_dev request signs the base64 body and posts it raw', () => {
+  const device = deviceFromGuid(generateGuid(), '');
+  const request = buildRegisterDeviceRequest(device, 'abc123');
+  assert.equal(request.method, 'POST');
+  assert.ok(request.url.startsWith('https://userservice.kugou.com/risk/v3/r_register_dev?'));
+  assert.equal(request.responseType, 'arrayBuffer');
+  assert.ok(request.body, 'body must be present');
+  const query = queryOf(request.url);
+  assert.equal(query.get('dfid'), '-');
+  assert.equal(query.get('appid'), STD_APPID);
+  assert.equal(query.get('part'), '1');
+  assert.equal(query.get('platid'), '1');
+  assert.equal(query.get('uuid'), '-');
+  // 签名必须覆盖 base64 请求体，否则服务端返回 20006
+  const signed = {};
+  for (const [key, value] of query.entries()) {
+    if (key !== 'signature') signed[key] = value;
+  }
+  assert.equal(query.get('signature'), signature(signed, SALT_STD, String(request.body)));
+});
+
+test('QR create request uses appid=1001 and binds appid=1005 in qrcode_txt', () => {
+  const device = deviceFromGuid(generateGuid(), 'DFID1');
+  const request = buildQrCreateRequest(device);
+  const query = queryOf(request.url);
+  assert.equal(query.get('appid'), '1001');
+  assert.equal(query.get('plat'), '4');
+  assert.equal(query.get('type'), '1');
+  assert.ok(String(query.get('qrcode_txt')).indexOf('appid=' + STD_APPID) >= 0);
+  assert.equal(request.headers.dfid, 'DFID1');
+  const signed = {};
+  for (const [key, value] of query.entries()) {
+    if (key !== 'signature') signed[key] = value;
+  }
+  assert.equal(query.get('signature'), signature(signed, SALT_WEB));
+});
+
+test('QR check request carries the same dfid as the create flow', () => {
+  const device = deviceFromGuid(generateGuid(), 'DFID1');
+  const request = buildQrCheckRequest(device, 'KEY123');
+  const query = queryOf(request.url);
+  assert.equal(query.get('qrcode'), 'KEY123');
+  assert.equal(query.get('dfid'), 'DFID1');
+  assert.equal(query.get('appid'), STD_APPID);
+  const signed = {};
+  for (const [key, value] of query.entries()) {
+    if (key !== 'signature') signed[key] = value;
+  }
+  assert.equal(query.get('signature'), signature(signed, SALT_WEB));
+});
+
+test('coin read requests use the H5 profile and millisecond clienttime', () => {
+  const device = deviceFromGuid(generateGuid(), 'DFID1');
+  const account = { token: 'TOKEN', userid: '42', nickname: 'n', avatar: '' };
+  const request = buildTaskInfoRequest(account, device);
+  const query = queryOf(request.url);
+  assert.equal(query.get('srcappid'), '2919');
+  assert.equal(query.get('framework'), 'hp');
+  assert.equal(query.get('appver'), '1069');
+  assert.equal(query.get('target_ver'), '2');
+  assert.equal(query.get('clientver'), COIN_CLIENTVER);
+  assert.equal(query.get('token'), 'TOKEN');
+  assert.equal(query.get('userid'), '42');
+  // 毫秒级 clienttime：13 位
+  assert.ok(String(query.get('clienttime')).length >= 13);
+  assert.equal(request.method, 'GET');
+  assert.equal(request.body, undefined);
+  const signed = {};
+  for (const [key, value] of query.entries()) {
+    if (key !== 'signature') signed[key] = value;
+  }
+  assert.equal(query.get('signature'), signature(signed, SALT_WEB));
+});
+
+test('milestone submit uses source=5, second-level clienttime and matching ticket', () => {
+  const device = deviceFromGuid(generateGuid(), 'DFID1');
+  const account = { token: 'TOKEN', userid: '42', nickname: 'n', avatar: '' };
+  const sec = 1_700_000_000;
+  const request = buildVipSubmitRequest(account, device, 1000, sec);
+  const query = queryOf(request.url);
+  assert.equal(query.get('source'), '5');
+  assert.equal(query.get('from'), 'client');
+  assert.equal(query.get('clienttime'), String(sec));
+  assert.equal(query.get('vip_user_type'), '0');
+  assert.equal(query.get('support_more_count'), '1');
+  const body = JSON.parse(String(request.body));
+  assert.equal(body.taskid, VIP_TASK_ID);
+  assert.equal(body.show_coins, 1000);
+  assert.equal(body.ticket, makeTicket('42', VIP_TASK_ID, sec));
+  assert.equal(body.user_label.val25, 524482);
+  // 动作族：签名覆盖原始 JSON 体，盐为 SALT_STD
+  const signed = {};
+  for (const [key, value] of query.entries()) {
+    if (key !== 'signature') signed[key] = value;
+  }
+  assert.equal(query.get('signature'), signature(signed, SALT_STD, String(request.body)));
+});
+
+test('gift exchange posts source=71 with the server-quoted coin price', () => {
+  const device = deviceFromGuid(generateGuid(), 'DFID1');
+  const account = { token: 'TOKEN', userid: '42', nickname: 'n', avatar: '' };
+  const request = buildGiftExchangeRequest(account, device, 5000);
+  const query = queryOf(request.url);
+  assert.equal(query.get('source'), '71');
+  assert.equal(query.get('appver'), '1070');
+  assert.equal(query.get('srcappid'), '2919');
+  const body = JSON.parse(String(request.body));
+  assert.equal(body.gift_id, VIP_GIFT_ID);
+  assert.equal(body.coins, 5000);
+  assert.equal(body.ad_claim, 1);
+  assert.equal(body.taskid, VIP_TASK_ID);
+  const signed = {};
+  for (const [key, value] of query.entries()) {
+    if (key !== 'signature') signed[key] = value;
+  }
+  assert.equal(query.get('signature'), signature(signed, SALT_WEB, String(request.body)));
+});
+
+test('gift detail request queries the configured gift id', () => {
+  const device = deviceFromGuid(generateGuid(), 'DFID1');
+  const account = { token: 'TOKEN', userid: '42', nickname: 'n', avatar: '' };
+  const query = queryOf(buildGiftDetailRequest(account, device).url);
+  assert.equal(query.get('gift_id'), String(VIP_GIFT_ID));
+});
+
+test('submit and read families use distinct user agents', () => {
+  const device = deviceFromGuid(generateGuid(), 'DFID1');
+  const account = { token: 'TOKEN', userid: '42', nickname: 'n', avatar: '' };
+  const submit = buildCoinRequest({
+    account,
+    device,
+    path: '/task/submit',
+    params: { source: '5' },
+    body: { taskid: VIP_TASK_ID },
+  });
+  const read = buildTaskInfoRequest(account, device);
+  assert.match(submit.headers['User-Agent'], /MusicalNoteProtocol/);
+  assert.match(read.headers['User-Agent'], /mobileCallProtocol/);
+  assert.equal(submit.headers['Content-Type'], 'application/json; charset=utf-8');
+  assert.equal(read.headers['Content-Type'], undefined);
+});
+
+// ==================== 响应解析 ====================
+
+test('QR create parsing accepts a key with or without an image', () => {
+  const parsed = parseQrCreateResponse({
+    ok: true,
+    status: 200,
+    data: { status: 1, data: { qrcode: 'KEY1', qrcode_img: 'AAA' } },
+  });
+  assert.equal(parsed.key, 'KEY1');
+  assert.equal(parsed.image, 'AAA');
+  assert.match(parsed.url, /qrcode=KEY1/);
+  const failed = parseQrCreateResponse({
+    ok: true,
+    status: 200,
+    data: { status: 0, error_code: 20006 },
+  });
+  assert.equal(failed.key, '');
+  assert.match(failed.message, /20006/);
+});
+
+test('QR check parsing maps statuses and rejects incomplete credentials', () => {
+  const waiting = parseQrCheckResponse({ ok: true, status: 200, data: { data: { status: 1 } } });
+  assert.equal(waiting.status, 1);
+  const authorized = parseQrCheckResponse({
+    ok: true,
+    status: 200,
+    data: { data: { status: 4, token: 'T', userid: 7, nickname: 'n', pic: 'p' } },
+  });
+  assert.equal(authorized.status, 4);
+  assert.equal(authorized.token, 'T');
+  assert.equal(authorized.userid, '7');
+  assert.equal(authorized.avatar, 'p');
+  // status=4 但缺 token：视为失败，避免存下半截凭据
+  const broken = parseQrCheckResponse({
+    ok: true,
+    status: 200,
+    data: { data: { status: 4, userid: 7 } },
+  });
+  assert.equal(broken.status, -1);
+  const bad = parseQrCheckResponse({ ok: false, status: 0, data: null, error: 'boom' });
+  assert.equal(bad.status, -1);
+  assert.match(bad.message, /boom/);
+});
+
+test('register_dev parsing decrypts a success body and reads plaintext failures', () => {
+  const seed = 'seed12';
+  const envelope = encryptRegistrationBody(
+    seed,
+    JSON.stringify({ status: 1, data: { dfid: 'NEWDFID' } }),
+  );
+  const ok = parseRegisterDeviceResponse(seed, {
+    ok: true,
+    status: 200,
+    data: new Uint8Array(envelope.body).buffer,
+  });
+  assert.equal(ok.dfid, 'NEWDFID');
+  const failed = parseRegisterDeviceResponse(seed, {
+    ok: true,
+    status: 200,
+    data: utf8Bytes(JSON.stringify({ status: 0, error_code: 20006 })),
+  });
+  assert.equal(failed.dfid, '');
+  assert.match(failed.message, /20006/);
+});
+
+test('coin envelope treats non-1 status as failure and keeps errcode', () => {
+  const ok = parseCoinEnvelope({ ok: true, status: 200, data: { status: 1, data: { a: 1 } } });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.data.a, 1);
+  const failed = parseCoinEnvelope({
+    ok: true,
+    status: 200,
+    data: { status: 0, errcode: 11005, error: '未投放' },
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.errcode, 11005);
+  assert.equal(failed.error, '未投放');
+  const transport = parseCoinEnvelope({ ok: false, status: 0, data: null, error: 'timeout' });
+  assert.equal(transport.ok, false);
+  assert.equal(transport.error, 'timeout');
+});
+
+test('task info parsing distinguishes "not targeted" from "query failed"', () => {
+  const notTargeted = parseVipTaskInfo({
+    ok: false,
+    status: 200,
+    errcode: 11005,
+    error: '',
+    data: {},
+  });
+  assert.equal(notTargeted.eligible, false);
+  assert.equal(notTargeted.message, '该账号暂无领取资格');
+  const expired = parseVipTaskInfo({ ok: false, status: 200, errcode: 11002, error: '', data: {} });
+  assert.match(expired.message, /重新扫码登录/);
+  const eligible = parseVipTaskInfo({
+    ok: true,
+    status: 200,
+    errcode: 0,
+    error: '',
+    data: {
+      state: { done_count: 3, awards: [{ coins: 1000 }, {}, {}, {}, { extra_gift: {} }] },
+      profile: { max_done_count: 5 },
+    },
+  });
+  assert.equal(eligible.eligible, true);
+  assert.equal(eligible.done, 3);
+  assert.equal(eligible.max, 5);
+  assert.equal(eligible.unitCoins, 1000);
+});
+
+test('task info parsing reads gift exchange status and order number', () => {
+  const state = parseVipTaskInfo({
+    ok: true,
+    status: 200,
+    errcode: 0,
+    error: '',
+    data: {
+      state: {
+        done_count: 5,
+        awards: [
+          { coins: 1000 },
+          { coins: 1000 },
+          { coins: 1000 },
+          { coins: 1000 },
+          { extra_gift: { gift_id: 3518, exchange_status: 2, exchange_order_no: 'ORD1' } },
+        ],
+      },
+      profile: { max_done_count: 5 },
+    },
+  });
+  assert.equal(state.exchangeStatus, 2);
+  assert.equal(state.orderNo, 'ORD1');
+  assert.equal(state.giftId, 3518);
+});
+
+test('gift detail parsing surfaces every documented block reason', () => {
+  const blocked = parseVipGiftDetail({
+    ok: true,
+    status: 200,
+    errcode: 0,
+    error: '',
+    data: { can_excharge: false, coins: 5000, week_limit_exceeded: true },
+  });
+  assert.equal(blocked.ok, true);
+  assert.equal(blocked.canExchange, false);
+  assert.equal(blocked.weekExceeded, true);
+  assert.equal(describeGiftBlock(blocked), '本周已兑换过（每周一刷新）');
+  assert.equal(
+    describeGiftBlock({ ...blocked, weekExceeded: false, dayLimitHit: true }),
+    '今日已达兑换上限',
+  );
+  assert.equal(
+    describeGiftBlock({ ...blocked, weekExceeded: false, userLimitHit: true }),
+    '已达账号兑换上限',
+  );
+  assert.equal(
+    describeGiftBlock({ ...blocked, weekExceeded: false, intervalExceeded: true }),
+    '未到兑换间隔',
+  );
+  const available = parseVipGiftDetail({
+    ok: true,
+    status: 200,
+    errcode: 0,
+    error: '',
+    data: { can_excharge: true, coins: 4800, name: '1天豪华VIP' },
+  });
+  assert.equal(available.canExchange, true);
+  assert.equal(available.coins, 4800);
+});
+
+test('exchange parsing treats 61016 as already claimed rather than a failure', () => {
+  const claimed = parseExchangeResponse({
+    ok: false,
+    status: 200,
+    errcode: 61016,
+    error: '',
+    data: {},
+  });
+  assert.equal(claimed.ok, false);
+  assert.equal(claimed.alreadyClaimed, true);
+  assert.equal(claimed.message, '今天的豪华VIP已经领取过了，不要重复领取');
+  const failed = parseExchangeResponse({
+    ok: false,
+    status: 200,
+    errcode: 50000,
+    error: 'boom',
+    data: {},
+  });
+  assert.equal(failed.alreadyClaimed, false);
+  assert.match(failed.message, /50000/);
+  const ok = parseExchangeResponse({
+    ok: true,
+    status: 200,
+    errcode: 0,
+    error: '',
+    data: { order_no: 'ORD2' },
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.orderNo, 'ORD2');
+});
+
+test('submit award parsing returns zero on failure', () => {
+  assert.equal(
+    parseSubmitAward({
+      ok: true,
+      status: 200,
+      errcode: 0,
+      error: '',
+      data: { awards: { coins: 1000 } },
+    }),
+    1000,
+  );
+  assert.equal(parseSubmitAward({ ok: false, status: 200, errcode: 0, error: '', data: {} }), 0);
+});
+
+test('credential check requires token, userid and a non-zero id', () => {
+  assert.equal(hasCredentials(null), false);
+  assert.equal(hasCredentials({ token: '', userid: '1', nickname: '', avatar: '' }), false);
+  assert.equal(hasCredentials({ token: 'T', userid: '0', nickname: '', avatar: '' }), false);
+  assert.equal(hasCredentials({ token: 'T', userid: '1', nickname: '', avatar: '' }), true);
+});
+
+// ==================== 状态机 ====================
+
+function createHarness(responses) {
+  const scripted = { requests: [], bodies: [] };
+  let index = 0;
+  let clock = 1_700_000_000_000;
+  const runner = createRunner({
+    send: async (request) => {
+      scripted.requests.push(request.url);
+      scripted.bodies.push(String(request.body || ''));
+      const handler = responses[Math.min(index, responses.length - 1)];
+      index += 1;
+      const data = handler(request.url, String(request.body || ''));
+      return { ok: true, status: 200, data };
+    },
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    now: () => clock,
+    active: () => true,
+    log: () => {},
+    publish: () => {},
+    pacing: INSTANT_PACING,
+  });
+  return { runner, scripted };
+}
+
+const ACCOUNT = { token: 'TOKEN', userid: '42', nickname: 'n', avatar: '' };
+const DEVICE = deviceFromGuid('550e8400e29b41d4a716446655440000', 'DFID1');
+
+function taskState(done, exchangeStatus = 0, orderNo = '') {
+  const awards = [0, 1, 2, 3, 4].map((tier) => ({
+    coins: 1000,
+    extra_gift:
+      tier === 4
+        ? { gift_id: VIP_GIFT_ID, exchange_status: exchangeStatus, exchange_order_no: orderNo }
+        : undefined,
+  }));
+  return {
+    status: 1,
+    data: { state: { done_count: done, awards }, profile: { max_done_count: 5 } },
+  };
+}
+
+function giftDetail(canExchange, coins = 5000, extra = {}) {
+  return { status: 1, data: { can_excharge: canExchange, coins, name: '1天豪华VIP', ...extra } };
+}
+
+test('runner stops immediately when the account is not targeted (11005)', async () => {
+  const { runner, scripted } = createHarness([
+    () => ({ status: 0, errcode: 11005, error: '未投放' }),
+  ]);
+  const result = await runner.runWith(ACCOUNT, DEVICE, 'startup');
+  assert.equal(result.phase, 'skipped');
+  assert.equal(result.claimed, false);
+  assert.equal(result.message, '该账号暂无领取资格');
+  assert.equal(scripted.requests.length, 1, 'must not retry or continue');
+});
+
+test('runner reports an already-claimed week without touching milestones', async () => {
+  const { runner, scripted } = createHarness([() => taskState(5, 2, 'ORD9')]);
+  const result = await runner.runWith(ACCOUNT, DEVICE, 'startup');
+  assert.equal(result.phase, 'done');
+  assert.equal(result.claimed, true);
+  assert.equal(result.alreadyClaimed, true, 'toast must say it was already claimed');
+  assert.equal(result.orderNo, 'ORD9');
+  assert.equal(result.message, '今天的豪华VIP已经领取过了，不要重复领取');
+  // 兑换已完成 = 6 步全亮（5 档里程碑 + 兑换）
+  assert.equal(result.totalSteps, 6);
+  assert.equal(result.steps, 6);
+  assert.equal(scripted.requests.length, 1);
+});
+
+test('runner skips milestones when the gift is already blocked this week', async () => {
+  const { runner, scripted } = createHarness([
+    () => taskState(0),
+    () => giftDetail(false, 5000, { week_limit_exceeded: true }),
+  ]);
+  const result = await runner.runWith(ACCOUNT, DEVICE, 'startup');
+  assert.equal(result.phase, 'skipped');
+  assert.equal(result.claimed, false);
+  assert.equal(result.message, '当前不可领取（本周已兑换过（每周一刷新））');
+  assert.equal(scripted.requests.length, 2, 'no milestone submits may be issued');
+});
+
+test('runner submits every remaining tier, exchanges and verifies', async () => {
+  const { runner, scripted } = createHarness([
+    () => taskState(0),
+    () => giftDetail(true, 5000),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => taskState(5),
+    () => giftDetail(true, 5000),
+    () => ({ status: 1, data: { order_no: 'ORD5' } }),
+    () => taskState(5, 2, 'ORD5'),
+  ]);
+  const result = await runner.runWith(ACCOUNT, DEVICE, 'startup');
+  assert.equal(result.phase, 'done');
+  assert.equal(result.claimed, true);
+  assert.equal(result.coins, 5000);
+  assert.equal(result.orderNo, 'ORD5');
+  assert.equal(result.totalSteps, 6, '5 milestone tiers + the exchange step');
+  assert.equal(result.steps, 6, 'a successful exchange fills the final step');
+  const submits = scripted.requests.filter((url) => url.indexOf('/task/submit') >= 0);
+  assert.equal(submits.length, 5);
+  // 每档 submit 的 ticket 必须与同一请求 URL 上的 clienttime 同值（服务端 50054 校验）
+  for (let i = 0; i < scripted.requests.length; i += 1) {
+    const url = scripted.requests[i];
+    if (url.indexOf('/task/submit') < 0) continue;
+    const clienttime = queryOf(url).get('clienttime');
+    const parsed = JSON.parse(scripted.bodies[i]);
+    assert.equal(parsed.ticket, makeTicket('42', VIP_TASK_ID, Number(clienttime)));
+  }
+  assert.ok(scripted.requests.some((url) => url.indexOf('/gift/excharge') >= 0));
+});
+
+test('runner resumes from a partially completed day', async () => {
+  const { runner, scripted } = createHarness([
+    () => taskState(3),
+    () => giftDetail(true, 5000),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => taskState(5),
+    () => giftDetail(true, 5000),
+    () => ({ status: 1, data: { order_no: 'ORD6' } }),
+    () => taskState(5, 2, 'ORD6'),
+  ]);
+  const result = await runner.runWith(ACCOUNT, DEVICE, 'startup');
+  assert.equal(result.phase, 'done');
+  assert.equal(result.coins, 2000);
+  assert.equal(scripted.requests.filter((url) => url.indexOf('/task/submit') >= 0).length, 2);
+});
+
+test('runner fails fast when a milestone submit is rejected', async () => {
+  const { runner, scripted } = createHarness([
+    () => taskState(0),
+    () => giftDetail(true, 5000),
+    () => ({ status: 0, errcode: 20006, error: '签名错误' }),
+  ]);
+  const result = await runner.runWith(ACCOUNT, DEVICE, 'startup');
+  assert.equal(result.phase, 'failed');
+  assert.match(result.message, /进度 1 执行失败/);
+  assert.match(result.message, /20006/);
+  assert.equal(scripted.requests.filter((url) => url.indexOf('/gift/excharge') >= 0).length, 0);
+});
+
+test('runner reports an exchange blocked after milestones without claiming', async () => {
+  const { runner } = createHarness([
+    () => taskState(0),
+    () => giftDetail(true, 5000),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => taskState(5),
+    () => giftDetail(false, 5000, { day_user_limit_hit: true }),
+  ]);
+  const result = await runner.runWith(ACCOUNT, DEVICE, 'startup');
+  assert.equal(result.phase, 'skipped');
+  assert.equal(result.claimed, false);
+  assert.equal(result.coins, 5000);
+  assert.equal(result.steps, 5, '5 tiers done but the exchange step stays empty');
+  assert.equal(result.message, '当前不可领取（今日已达兑换上限）');
+});
+
+test('runner treats a 61016 dedupe as claimed with zero coin change', async () => {
+  const { runner } = createHarness([
+    () => taskState(0),
+    () => giftDetail(true, 5000),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => ({ status: 1, data: { awards: { coins: 1000 } } }),
+    () => taskState(5),
+    () => giftDetail(true, 5000),
+    () => ({ status: 0, errcode: 61016, error: '兑换个数限制' }),
+  ]);
+  const result = await runner.runWith(ACCOUNT, DEVICE, 'startup');
+  assert.equal(result.phase, 'done');
+  assert.equal(result.claimed, true);
+  assert.equal(result.alreadyClaimed, true);
+  assert.equal(result.steps, 6, 'a deduped exchange still counts as the final step');
+  assert.equal(result.message, '今天的豪华VIP已经领取过了，不要重复领取');
+});
+
+test('runner short-circuits without credentials and issues no request', async () => {
+  const { runner, scripted } = createHarness([() => taskState(0)]);
+  const result = await runner.runWith(null, DEVICE, 'startup');
+  assert.equal(result.phase, 'skipped');
+  assert.equal(scripted.requests.length, 0);
+  assert.equal(result.message, '尚未登录，请使用标准版/概念版APP扫码登录');
+});
+
+test('runner serializes concurrent runs into one flow', async () => {
+  const { runner, scripted } = createHarness([() => taskState(5, 2, 'ORD9')]);
+  const [first, second] = await Promise.all([
+    runner.runWith(ACCOUNT, DEVICE, 'startup'),
+    runner.runWith(ACCOUNT, DEVICE, 'panel_open'),
+  ]);
+  assert.equal(first.phase, 'done');
+  assert.equal(second.phase, 'done');
+  assert.equal(scripted.requests.length, 1, 'second run must not duplicate requests');
+});
+
+test('every phase has a Chinese label', () => {
+  for (const phase of [
+    'idle',
+    'checking',
+    'milestones',
+    'exchanging',
+    'done',
+    'skipped',
+    'failed',
+  ]) {
+    assert.ok(PHASE_LABEL[phase], 'missing label for ' + phase);
+  }
+});
+
+// ==================== 扫码登录会话 ====================
+
+function createLoginHarness(qrStatuses) {
+  const requests = [];
+  const timers = [];
+  let statusIndex = 0;
+  let authorized = null;
+  const seed = 'seed12';
+  let login = null;
+  login = createLoginSession({
+    send: async (request) => {
+      requests.push(request.url);
+      if (request.url.indexOf('/r_register_dev') >= 0) {
+        const envelope = encryptRegistrationBody(
+          seed,
+          JSON.stringify({ status: 1, data: { dfid: 'DFIDNEW' } }),
+        );
+        return { ok: true, status: 200, data: new Uint8Array(envelope.body).buffer };
+      }
+      if (request.url.indexOf('/v2/qrcode') >= 0) {
+        return {
+          ok: true,
+          status: 200,
+          data: { status: 1, data: { qrcode: 'KEY1', qrcode_img: 'IMG1' } },
+        };
+      }
+      const status = qrStatuses[Math.min(statusIndex, qrStatuses.length - 1)];
+      statusIndex += 1;
+      if (status === 4) {
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            data: { status: 4, token: 'NEWTOKEN', userid: 99, nickname: 'nick', pic: 'pic' },
+          },
+        };
+      }
+      return { ok: true, status: 200, data: { data: { status } } };
+    },
+    setTimer: (id, ms, callback) => {
+      timers.push({ id, ms, callback });
+    },
+    now: () => 1_700_000_000_000,
+    active: () => true,
+    log: () => {},
+    publish: () => {},
+    onAuthorized: (account, device) => {
+      authorized = { account, device };
+    },
+    newGuid: () => 'a'.repeat(32),
+    newSeed: () => seed,
+  });
+  return {
+    login,
+    requests,
+    timers,
+    get authorized() {
+      return authorized;
+    },
+    flushTimers: () => {
+      while (timers.length > 0) {
+        const timer = timers.shift();
+        if (timer) timer.callback();
+      }
+    },
+  };
+}
+
+test('login session registers a device, creates a QR and publishes it', async () => {
+  const harness = createLoginHarness([1]);
+  harness.login.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.requests.length, 2);
+  assert.ok(harness.requests[0].indexOf('/r_register_dev') >= 0);
+  assert.ok(harness.requests[1].indexOf('/v2/qrcode') >= 0);
+  assert.equal(harness.login.state.phase, 'waiting');
+  assert.equal(harness.login.state.image, 'IMG1');
+  assert.equal(harness.login.state.dfid, 'DFIDNEW');
+  assert.equal(harness.timers.length, 1);
+  assert.equal(harness.timers[0].ms, QR_POLL_INTERVAL_MS);
+});
+
+test('login session polls until the phone confirms and then hands over credentials', async () => {
+  const harness = createLoginHarness([1, 2, 4]);
+  harness.login.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  for (let round = 0; round < 3; round += 1) {
+    harness.flushTimers();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(harness.authorized, 'onAuthorized must fire');
+  const account = harness.authorized.account;
+  assert.equal(account.token, 'NEWTOKEN');
+  assert.equal(account.userid, '99');
+  const device = harness.authorized.device;
+  assert.equal(device.dfid, 'DFIDNEW');
+  assert.equal(device.guid, 'a'.repeat(32));
+  assert.equal(harness.login.state.phase, 'done');
+});
+
+test('login session stops polling after an expired QR', async () => {
+  const harness = createLoginHarness([0]);
+  harness.login.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  harness.flushTimers();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.login.state.phase, 'expired');
+  assert.equal(harness.timers.length, 0, 'no further polling may be scheduled');
+  assert.equal(harness.authorized, null);
+});
+
+test('login session expires the QR locally after the TTL', async () => {
+  const requests = [];
+  let clock = 1_700_000_000_000;
+  const timers = [];
+  const login = createLoginSession({
+    send: async (request) => {
+      requests.push(request.url);
+      if (request.url.indexOf('/r_register_dev') >= 0) {
+        const envelope = encryptRegistrationBody(
+          'seed12',
+          JSON.stringify({ status: 1, data: { dfid: 'D1' } }),
+        );
+        return { ok: true, status: 200, data: new Uint8Array(envelope.body).buffer };
+      }
+      if (request.url.indexOf('/v2/qrcode') >= 0) {
+        return { ok: true, status: 200, data: { status: 1, data: { qrcode: 'K' } } };
+      }
+      return { ok: true, status: 200, data: { data: { status: 1 } } };
+    },
+    setTimer: (id, ms, callback) => {
+      timers.push(callback);
+    },
+    now: () => clock,
+    active: () => true,
+    log: () => {},
+    publish: () => {},
+    onAuthorized: () => {},
+    newGuid: () => 'b'.repeat(32),
+    newSeed: () => 'seed12',
+  });
+  login.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(login.state.phase, 'waiting');
+  clock += QR_TTL_MS + 1;
+  const pending = timers.shift();
+  if (pending) pending();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(login.state.phase, 'expired');
+  // 过期后不应再发轮询请求（register + qrcode 之后无 check）
+  assert.equal(requests.filter((url) => url.indexOf('get_userinfo_qrcode') >= 0).length, 0);
+});
+
+test('login session stop clears the QR without forgetting the account', async () => {
+  const harness = createLoginHarness([1]);
+  harness.login.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  harness.login.stop();
+  assert.equal(harness.login.state.image, '');
+  assert.equal(harness.login.state.phase, 'idle');
+});
+
+test('login restore puts the session into the logged-in state', () => {
+  const harness = createLoginHarness([1]);
+  harness.login.restore(
+    { token: 'T', userid: '7', nickname: 'n', avatar: 'a' },
+    deviceFromGuid('c'.repeat(32), 'D7'),
+  );
+  assert.equal(harness.login.state.phase, 'done');
+  assert.equal(harness.login.state.dfid, 'D7');
+  assert.equal(harness.login.state.nickname, 'n');
+});
+
+test('login signOut wipes the session and the device', async () => {
+  const harness = createLoginHarness([1]);
+  harness.login.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  harness.login.signOut();
+  assert.equal(harness.login.state.phase, 'idle');
+  assert.equal(harness.login.state.image, '');
+  assert.equal(harness.login.state.dfid, '');
+});
+
+test('a stale QR poll never publishes after a new flow starts', async () => {
+  const harness = createLoginHarness([1]);
+  harness.login.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  const stalePoll = harness.timers.shift();
+  harness.login.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  // 旧流程的轮询回调此刻应被 generation 挡住，不产生请求
+  const before = harness.requests.length;
+  if (stalePoll) stalePoll.callback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.requests.length, before);
+});

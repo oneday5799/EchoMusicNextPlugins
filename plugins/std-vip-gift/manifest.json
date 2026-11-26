@@ -1,0 +1,39 @@
+{
+  "format": "echomod",
+  "schemaVersion": 1,
+  "id": "std-vip-gift",
+  "name": "自动领豪华VIP",
+  "version": "1.0.0",
+  "description": "自动领取豪华VIP，概念版和标准版通用，入口在顶部 🎁 。",
+  "author": "Oneday5799",
+  "license": "MIT",
+  "icon": "icon.svg",
+  "kind": "qml-js",
+  "entry": "entry.mjs",
+  "requires": {
+    "hostVersion": ">=0.1.0",
+    "sdkVersion": ">=1.0.0 <2.0.0",
+    "features": [
+      "lifecycle",
+      "operations",
+      "commands",
+      "events",
+      "timers",
+      "storage",
+      "net.request",
+      "ui.pages",
+      "ui.titlebar",
+      "ui.dialogs",
+      "ui.state",
+      "ui.toast",
+      "clipboard.write"
+    ]
+  },
+  "capabilities": ["unrestrictedNetwork"],
+  "contexts": ["main"],
+  "tags": ["VIP", "签到", "酷狗"],
+  "distribution": {
+    "artifact": "artifacts/std-vip-gift-1.0.0.echomod",
+    "sha256": "0dd90d00574da2777611d3163202f75b582ccf90e9762649fda42044b4f11448"
+  }
+}
