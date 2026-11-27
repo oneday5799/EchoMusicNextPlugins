@@ -14,13 +14,24 @@ export interface DailyClaimState {
   conceptAttemptAt: number;
   /** 豪华 VIP：最近一次自动尝试的时间戳 */
   stdAttemptAt: number;
+  /** 概念版：领取状态归属的账号 userid（换号即作废，避免 A 号的记录挡住 B 号） */
+  conceptUser: string;
+  /** 豪华 VIP：领取状态归属的账号 userid */
+  stdUser: string;
 }
 
 /** 自动重试的最小间隔：失败后 30 分钟内不再自动尝试（手动刷新不受限） */
 export const AUTO_RETRY_GAP_MS = 30 * 60 * 1000;
 
 export function emptyDailyClaim(): DailyClaimState {
-  return { conceptDay: '', stdDay: '', conceptAttemptAt: 0, stdAttemptAt: 0 };
+  return {
+    conceptDay: '',
+    stdDay: '',
+    conceptAttemptAt: 0,
+    stdAttemptAt: 0,
+    conceptUser: '',
+    stdUser: '',
+  };
 }
 
 function pad2(value: number): string {
@@ -33,15 +44,24 @@ export function localDayCode(nowMs: number): string {
   return String(date.getFullYear()) + pad2(date.getMonth() + 1) + pad2(date.getDate());
 }
 
-/** 今天是否已经成功领取过该类型 */
+/**
+ * 今天是否已经成功领取过该类型。
+ * 传入 userId 时还会校验记录归属：换号后旧账号的「已领取」不适用于新账号。
+ */
 export function claimedToday(
   state: DailyClaimState | null,
   kind: ClaimKind,
   nowMs: number,
+  userId?: string,
 ): boolean {
   if (!state) return false;
   const day = kind === 'concept' ? state.conceptDay : state.stdDay;
-  return !!day && day === localDayCode(nowMs);
+  if (!day || day !== localDayCode(nowMs)) return false;
+  if (userId === undefined) return true;
+  const owner = kind === 'concept' ? state.conceptUser : state.stdUser;
+  // 旧版存储没有归属字段：视为同一账号，保持向后兼容
+  if (!owner) return true;
+  return owner === String(userId);
 }
 
 /**
@@ -52,11 +72,15 @@ export function shouldAutoClaim(
   state: DailyClaimState | null,
   kind: ClaimKind,
   nowMs: number,
+  userId?: string,
 ): boolean {
-  if (claimedToday(state, kind, nowMs)) return false;
+  if (claimedToday(state, kind, nowMs, userId)) return false;
   if (!state) return true;
   const attemptAt = kind === 'concept' ? state.conceptAttemptAt : state.stdAttemptAt;
   if (!attemptAt) return true;
+  // 换号后不沿用旧账号的退避计时
+  const owner = kind === 'concept' ? state.conceptUser : state.stdUser;
+  if (userId !== undefined && owner && owner !== String(userId)) return true;
   return nowMs - attemptAt >= AUTO_RETRY_GAP_MS;
 }
 
@@ -65,11 +89,17 @@ export function markAttempt(
   state: DailyClaimState | null,
   kind: ClaimKind,
   nowMs: number,
+  userId?: string,
 ): DailyClaimState {
   const base = state || emptyDailyClaim();
+  const owner = userId === undefined ? undefined : String(userId);
   return kind === 'concept'
-    ? { ...base, conceptAttemptAt: nowMs }
-    : { ...base, stdAttemptAt: nowMs };
+    ? {
+        ...base,
+        conceptAttemptAt: nowMs,
+        conceptUser: owner === undefined ? base.conceptUser : owner,
+      }
+    : { ...base, stdAttemptAt: nowMs, stdUser: owner === undefined ? base.stdUser : owner };
 }
 
 /** 记录今天已成功领取（返回新对象，便于整体写回存储） */
@@ -77,12 +107,24 @@ export function markClaimed(
   state: DailyClaimState | null,
   kind: ClaimKind,
   nowMs: number,
+  userId?: string,
 ): DailyClaimState {
   const base = state || emptyDailyClaim();
   const day = localDayCode(nowMs);
+  const owner = userId === undefined ? undefined : String(userId);
   return kind === 'concept'
-    ? { ...base, conceptDay: day, conceptAttemptAt: nowMs }
-    : { ...base, stdDay: day, stdAttemptAt: nowMs };
+    ? {
+        ...base,
+        conceptDay: day,
+        conceptAttemptAt: nowMs,
+        conceptUser: owner === undefined ? base.conceptUser : owner,
+      }
+    : {
+        ...base,
+        stdDay: day,
+        stdAttemptAt: nowMs,
+        stdUser: owner === undefined ? base.stdUser : owner,
+      };
 }
 
 /** 距下一个本地 0 点的毫秒数（跨天后立刻恢复自动领取） */
@@ -101,5 +143,7 @@ export function parseDailyClaim(value: unknown): DailyClaimState {
     stdDay: String(record.stdDay || ''),
     conceptAttemptAt: Number(record.conceptAttemptAt) || 0,
     stdAttemptAt: Number(record.stdAttemptAt) || 0,
+    conceptUser: String(record.conceptUser || ''),
+    stdUser: String(record.stdUser || ''),
   };
 }

@@ -1,30 +1,40 @@
 // 酷狗概念版（appid=3116 会话族）VIP 领取协议 —— 复用宿主登录态，无需插件自行登录。
 //
 // 与 kugou.ts 的标准版（appid=1005）是两套互不通用的会话族：宿主的登录态就属于概念版，
-// 因此本模块直接使用宿主 token，签名 profile 与「自动组队」插件逐位一致（appid=3116 +
-// NVPh 盐 + 秒级 clienttime + srcappid=2919）。
+// 因此本模块直接使用宿主 token。
+//
+// ⚠ 签名 profile（容易踩错，务必区分；两个维度必须成套，不能各取一半）：
+//   - 组队族 /youth/v1/ut/*（auto-team-vip）：srcappid=2919 + NVPh… web 盐
+//   - 领取族（本文件全部端点，KugouHelper useAxios + encryptType:'android'）：
+//     无 srcappid + LnT6xpN3… lite android 盐
+//   网关按「是否带 srcappid」决定校验哪一套签名：带 srcappid 只认 web 盐，不带只认
+//   lite 盐。混搭（lite 盐 + srcappid）恒被拒为 20006 err signature —— 实测五个端点全灭。
 //
 // 端点与判定口径对齐 KugouHelper（checkin/lib/_kg_checkin.js）：
-//   - POST /youth/v2/report/listen_song   听歌领取，130012 = 今日已领
-//   - POST /youth/v1/ad/play_report       看广告领取 ×8，30002 = 今日次数用尽
-//   - GET  /user/vip/detail               概念/畅听/豪华/超级四类 VIP 到期（领取前后对比）
+//   - POST /youth/v2/report/listen_song           听歌领取，130012 = 今日已领
+//   - POST /youth/v1/ad/play_report               看广告领取 ×8，30002 = 今日次数用尽
+//   - GET  /youth/v1/recharge/receive_vip_listen_song 单日概念 VIP，131001 = 今日已领
+//   - POST /youth/v1/listen_song/upgrade_vip_reward   畅听→概念升级，297000/51002 = 无需升级
+//   - GET  https://kugouvip.kugou.com/v1/get_union_vip   四类 VIP 到期（领取前后对比）
 //
 // 风控要点（KugouHelper enhanced 结论）：广告领取成功间隔 25~35 秒随机；固定节奏会被画像。
 
-import { md5Hex, utf8Bytes, sortedParamString } from './crypto.ts';
+import { md5Hex, sortedParamString } from './crypto.ts';
 import type { HttpRequest, HttpResponse } from './kugou.ts';
 
 /** 概念版 appid（与宿主 / 自动组队一致） */
 export const CONCEPT_APPID = '3116';
 /** 概念版 clientver（与自动组队一致） */
 export const CONCEPT_CLIENTVER = '11440';
-/** 网关读族 srcappid */
-const CONCEPT_SRCAPPID = '2919';
 const GATEWAY_ORIGIN = 'https://gateway.kugou.com';
 const VIP_ORIGIN = 'https://kugouvip.kugou.com';
 
-/** 概念版签名盐：appid=3116 会话族走 NVPh（web 族），与 auto-team-vip 一致 */
-const CONCEPT_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
+/**
+ * 概念版领取族签名盐（lite android profile）。
+ * 对应 KugouHelper signatureAndroidParams 在 platform=lite 下的取值；
+ * 注意不是组队族用的 NVPh web 盐。
+ */
+const CONCEPT_SALT = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
 
 /** 广告领取次数上限（kgcheckin 同款 8 次） */
 export const CONCEPT_AD_MAX = 8;
@@ -70,6 +80,22 @@ export interface AdClaimResult {
   message: string;
 }
 
+/** 单日概念 VIP 领取结果 */
+export interface DayVipResult {
+  ok: boolean;
+  /** 今日已领（131001），不算失败 */
+  already: boolean;
+  message: string;
+}
+
+/** VIP 升级结果 */
+export interface UpgradeResult {
+  ok: boolean;
+  /** 无升级奖励 / 前置不满足（297000、51002），正常终态 */
+  noReward: boolean;
+  message: string;
+}
+
 /** 四类 VIP 到期快照（领取前后对比用） */
 export interface VipSnapshot {
   /** 概念 VIP 到期时间（秒级时间戳或日期串），空串表示未开通 */
@@ -92,32 +118,55 @@ function encodeQuery(params: Record<string, string | number>): string {
   return parts.join('&');
 }
 
-/** 秒级 clienttime ±3s 抖动（动作族口径，避免同秒批量请求） */
-function jitterSeconds(): number {
-  return Math.floor(Date.now() / 1000) + Math.floor(Math.random() * 7) - 3;
+/**
+ * 秒级 clienttime ±3s 抖动（动作族口径，避免同秒批量请求）。
+ * 随机源可注入：runner 传入 deps.random，测试才能得到确定性的签名。
+ */
+function jitterSeconds(random: () => number = Math.random): number {
+  return Math.floor(Date.now() / 1000) + Math.floor(random() * 7) - 3;
 }
 
-/** 概念版签名：md5(salt + 升序 k=v + [body] + salt)，与 signatureWebParams 等价 */
+/**
+ * 概念版领取族签名：md5(salt + 升序 k=v + [body] + salt)。
+ * 与 KugouHelper signatureAndroidParams（platform=lite）逐位一致；
+ * 参数值为对象时先 JSON.stringify，这里参数都是标量，无需处理。
+ */
 export function conceptSignature(params: Record<string, string | number>, body?: string): string {
   return md5Hex(CONCEPT_SALT + sortedParamString(params) + (body || '') + CONCEPT_SALT);
 }
 
 /**
  * 组装概念版网关请求的公共参数。
- * 与 auto-team-vip 的 buildTeamRequest 同口径：srcappid/clientver/clienttime/mid/uuid/dfid/
- * appid/userid/token。dfid 缺失时用 '-'（部分端点放行，缺失会降低成功率但不应直接中断）。
+ * 刻意不带 srcappid：它是「web 盐」族字段，带上会让网关改按 web 盐校验签名，
+ * 与这里的 lite android 盐冲突（20006 err signature）。其余字段对齐 KugouHelper
+ * 的 createRequest 默认参数；dfid 缺失时用 '-'（部分端点放行，缺失会降低成功率）。
  */
-function baseParams(auth: ConceptAuth): Record<string, string | number> {
+function baseParams(auth: ConceptAuth, random?: () => number): Record<string, string | number> {
   return {
-    srcappid: CONCEPT_SRCAPPID,
     clientver: CONCEPT_CLIENTVER,
-    clienttime: jitterSeconds(),
+    clienttime: jitterSeconds(random),
     mid: auth.mid || '',
     uuid: auth.uuid || '-',
     dfid: auth.dfid || '-',
     appid: CONCEPT_APPID,
     userid: Number(auth.userid) || 0,
     token: auth.token || '',
+  };
+}
+
+/**
+ * 协议头：KugouHelper 的 createRequest 会带上 dfid/mid/clienttime 与酷狗内部标识头，
+ * 缺少这些头同样会降低放行率。clienttime 必须与查询参数里的值一致。
+ */
+function protocolHeaders(params: Record<string, string | number>): Record<string, string> {
+  return {
+    dfid: String(params.dfid || '-'),
+    mid: String(params.mid || ''),
+    clienttime: String(params.clienttime || ''),
+    'kg-rc': '1',
+    'kg-thash': '5d816a0',
+    'kg-rec': '1',
+    'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
   };
 }
 
@@ -132,9 +181,9 @@ export function buildListenClaimRequest(auth: ConceptAuth, mixsongid?: string): 
     url: GATEWAY_ORIGIN + '/youth/v2/report/listen_song?' + encodeQuery(params),
     method: 'POST',
     headers: {
+      ...protocolHeaders(params),
       'User-Agent': 'Android13-1070-10566-201-0-ReportPlaySongToServerProtocol-wifi',
       'Content-Type': 'application/json; charset=utf-8',
-      'kg-rc': '1',
     },
     body,
     responseType: 'json',
@@ -156,9 +205,9 @@ export function buildAdClaimRequest(auth: ConceptAuth, nowMs?: number): ConceptR
     url: GATEWAY_ORIGIN + '/youth/v1/ad/play_report?' + encodeQuery(params),
     method: 'POST',
     headers: {
+      ...protocolHeaders(params),
       'User-Agent': 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi',
       'Content-Type': 'application/json; charset=utf-8',
-      'kg-rc': '1',
     },
     body,
     responseType: 'json',
@@ -175,8 +224,65 @@ export function buildVipDetailRequest(auth: ConceptAuth): ConceptRequest {
     url: VIP_ORIGIN + '/v1/get_union_vip?' + encodeQuery(params),
     method: 'GET',
     headers: {
+      ...protocolHeaders(params),
       'User-Agent': 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi',
-      'kg-rc': '1',
+    },
+    responseType: 'json',
+  };
+}
+
+/** 本地自然日（YYYY-MM-DD），单日 VIP 领取的 receive_day 参数 */
+export function todayDayString(nowMs?: number): string {
+  const date = new Date(nowMs === undefined ? Date.now() : nowMs);
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  return (
+    String(date.getFullYear()) +
+    '-' +
+    (month < 10 ? '0' + month : String(month)) +
+    '-' +
+    (day < 10 ? '0' + day : String(day))
+  );
+}
+
+/**
+ * 构造单日概念 VIP 领取请求：GET /youth/v1/recharge/receive_vip_listen_song
+ * （KugouHelper youth_day_vip.js；131001 = 今日已领）
+ */
+export function buildDayVipClaimRequest(auth: ConceptAuth, nowMs?: number): ConceptRequest {
+  const params = baseParams(auth);
+  params.source_id = 90139;
+  params.receive_day = todayDayString(nowMs);
+  params.signature = conceptSignature(params);
+  return {
+    origin: 'gateway',
+    url: GATEWAY_ORIGIN + '/youth/v1/recharge/receive_vip_listen_song?' + encodeQuery(params),
+    method: 'POST',
+    headers: {
+      ...protocolHeaders(params),
+      'User-Agent': 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    responseType: 'json',
+  };
+}
+
+/**
+ * 构造 VIP 升级请求：POST /youth/v1/listen_song/upgrade_vip_reward
+ * （畅听 VIP → 概念 VIP；297000/51002 = 无需升级，均属正常终态）
+ */
+export function buildVipUpgradeRequest(auth: ConceptAuth): ConceptRequest {
+  const params = baseParams(auth);
+  params.kugouid = Number(auth.userid) || 0;
+  params.ad_type = 1;
+  params.signature = conceptSignature(params);
+  return {
+    origin: 'gateway',
+    url: GATEWAY_ORIGIN + '/youth/v1/listen_song/upgrade_vip_reward?' + encodeQuery(params),
+    method: 'POST',
+    headers: {
+      ...protocolHeaders(params),
+      'User-Agent': 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi',
     },
     responseType: 'json',
   };
@@ -207,6 +313,23 @@ function errorCodeOf(body: Record<string, unknown>): number {
   return Number.isFinite(code) ? code : 0;
 }
 
+/**
+ * 服务端错误文案（error_msg / msg / error）。
+ * 20006 既是「签名错误」也是「参数缺失」的通用码，靠文案区分——排查线上问题时
+ * 这段文案比裸码有用得多（例：`err signature` vs `err appid(srcappid) or ...`）。
+ */
+function errorTextOf(body: Record<string, unknown>): string {
+  const text = body.error_msg || body.msg || body.error || '';
+  return typeof text === 'string' ? text.trim() : '';
+}
+
+/** 拼「失败（码：文案）」，无文案时只显示码 */
+function failureText(prefix: string, code: number, body: Record<string, unknown>): string {
+  const detail = errorTextOf(body);
+  if (!detail) return prefix + '（' + code + '）';
+  return prefix + '（' + code + '：' + detail + '）';
+}
+
 function isSuccess(body: Record<string, unknown>): boolean {
   return Number(body.status) === 1;
 }
@@ -224,7 +347,7 @@ export function parseListenClaimResponse(response: HttpResponse): ListenClaimRes
       message: '听歌领取失败（' + (response.error || '网络错误') + '）',
     };
   }
-  return { ok: false, already: false, message: '听歌领取失败（' + code + '）' };
+  return { ok: false, already: false, message: failureText('听歌领取失败', code, body) };
 }
 
 /** 解析广告领取响应：30002 = 今日次数用尽（正常终态） */
@@ -240,7 +363,42 @@ export function parseAdClaimResponse(response: HttpResponse): AdClaimResult {
       message: '广告领取失败（' + (response.error || '网络错误') + '）',
     };
   }
-  return { ok: false, exhausted: false, message: '广告领取失败（' + code + '）' };
+  return { ok: false, exhausted: false, message: failureText('广告领取失败', code, body) };
+}
+
+/** 解析单日 VIP 领取响应：131001 = 今日已领（幂等，不算失败） */
+export function parseDayVipResponse(response: HttpResponse): DayVipResult {
+  const body = bodyOf(response);
+  if (isSuccess(body)) return { ok: true, already: false, message: '单日概念 VIP 领取成功' };
+  const code = errorCodeOf(body);
+  if (code === 131001) return { ok: true, already: true, message: '单日概念 VIP 今日已领取' };
+  if (!response.ok && !code) {
+    return {
+      ok: false,
+      already: false,
+      message: '单日 VIP 领取失败（' + (response.error || '网络错误') + '）',
+    };
+  }
+  return { ok: false, already: false, message: failureText('单日 VIP 领取失败', code, body) };
+}
+
+/** 解析 VIP 升级响应：297000 / 51002 及「已领取/无需/不能升级」文案都算正常终态 */
+export function parseUpgradeResponse(response: HttpResponse): UpgradeResult {
+  const body = bodyOf(response);
+  if (isSuccess(body)) return { ok: true, noReward: false, message: '畅听 VIP 已升级为概念 VIP' };
+  const code = errorCodeOf(body);
+  const text = String(body.msg || body.error_msg || body.data || '');
+  if (code === 297000 || code === 51002 || /已(经)?领取|无需|不能升级/.test(text)) {
+    return { ok: true, noReward: true, message: text || '无需升级' };
+  }
+  if (!response.ok && !code) {
+    return {
+      ok: false,
+      noReward: false,
+      message: 'VIP 升级失败（' + (response.error || '网络错误') + '）',
+    };
+  }
+  return { ok: false, noReward: false, message: failureText('VIP 升级失败', code, body) };
 }
 
 /** 从 busi_vip 数组里取某产品类型的到期时间（is_vip=1 且未过期才算有效） */
@@ -306,19 +464,6 @@ export function warmupDelayMs(random: () => number = Math.random): number {
   return 3_000 + Math.floor(random() * 4_000); // 3~7s
 }
 
-/** 用于测试：把毫秒换算成秒并保留整秒（部分端点对小数 clienttime 敏感） */
-export function toUnixSeconds(ms: number): number {
-  return Math.floor(ms / 1000);
-}
-
-/** 用于测试：确认签名串随 body 变化（body 参与签名是概念版的关键差异） */
-export function signConceptParamsForTest(
-  params: Record<string, string | number>,
-  body: string,
-): string {
-  return conceptSignature(params, body);
-}
-
 /** 供 entry 判断宿主 token 是否可用：token 与 userid 都必须存在 */
 export function hasConceptAuth(auth: ConceptAuth | null): boolean {
   return !!auth && !!auth.token && !!auth.userid;
@@ -363,9 +508,4 @@ export function normalizeConceptAuth(input: Partial<ConceptAuth> | null): Concep
     uuid: String(input.uuid || ''),
     guid: String(input.guid || ''),
   };
-}
-
-/** 供测试：确认 utf8Bytes 在概念版链路可用（签名只用 md5，不涉及字节编码） */
-export function conceptSaltBytes(): number[] {
-  return utf8Bytes(CONCEPT_SALT);
 }

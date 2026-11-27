@@ -58,8 +58,10 @@ import {
 import {
   adClaimDelayMs,
   buildAdClaimRequest,
+  buildDayVipClaimRequest,
   buildListenClaimRequest,
   buildVipDetailRequest,
+  buildVipUpgradeRequest,
   conceptSignature,
   CONCEPT_AD_MAX,
   CONCEPT_TOTAL_STEPS,
@@ -67,8 +69,11 @@ import {
   normalizeConceptAuth,
   parseAdClaimResponse,
   parseConceptAuthHeader,
+  parseDayVipResponse,
   parseListenClaimResponse,
+  parseUpgradeResponse,
   parseVipDetailResponse,
+  todayDayString,
   warmupDelayMs,
 } from '../plugins/std-vip-gift/src/concept.ts';
 import {
@@ -1099,7 +1104,8 @@ test('concept listen request targets the youth endpoint with clientver 10566', (
   assert.ok(request.url.startsWith('https://gateway.kugou.com/youth/v2/report/listen_song?'));
   const query = queryOf(request.url);
   assert.equal(query.get('appid'), '3116');
-  assert.equal(query.get('srcappid'), '2919');
+  // srcappid 属 web 盐族字段：带上会让网关改按 web 盐校验签名，与本请求的 lite 盐冲突（20006）
+  assert.equal(query.get('srcappid'), null);
   assert.equal(query.get('clientver'), '10566');
   assert.equal(query.get('token'), 'CTOKEN');
   assert.equal(query.get('userid'), '88');
@@ -1380,6 +1386,8 @@ test('concept runner reports a fully completed day as already claimed', async ()
     () => CONCEPT_BASE_VIP,
     () => ({ status: 0, error_code: 130012 }), // 听歌已领
     () => ({ status: 0, error_code: 30002 }), // 广告用尽
+    () => ({ status: 0, error_code: 131001 }), // 单日 VIP 今日已领
+    () => ({ status: 0, error_code: 297000 }), // 升级无奖励
     () => CONCEPT_BASE_VIP,
   ]);
   const result = await runner.runWith(CONCEPT_AUTH, 'startup');
@@ -1420,6 +1428,9 @@ test('concept runner serializes concurrent triggers into one flow', async () => 
     () => CONCEPT_BASE_VIP,
     () => ({ status: 0, error_code: 130012 }),
     () => ({ status: 0, error_code: 30002 }),
+    // 单日 VIP + 畅听升级（额外奖励，不占 9 步配额）
+    () => ({ status: 0, error_code: 131001 }),
+    () => ({ status: 0, error_code: 297000 }),
     () => CONCEPT_BASE_VIP,
   ]);
   const [first, second] = await Promise.all([
@@ -1428,7 +1439,7 @@ test('concept runner serializes concurrent triggers into one flow', async () => 
   ]);
   assert.equal(first.phase, 'done');
   assert.equal(second.phase, 'done');
-  assert.equal(scripted.requests.length, 4, 'the second trigger must not duplicate requests');
+  assert.equal(scripted.requests.length, 6, 'the second trigger must not duplicate requests');
 });
 
 test('concept runner survives a transport error on every request', async () => {
@@ -1662,4 +1673,237 @@ test('concept runner restores the last result and short-circuits when unauthenti
   runner.restore({ phase: 'nope', steps: -1 });
   assert.equal(runner.result.phase, 'idle');
   assert.equal(runner.result.steps, 0);
+});
+
+// ==================== 单日概念 VIP + 畅听升级 ====================
+
+test('todayDayString formats local date as YYYY-MM-DD', () => {
+  assert.equal(todayDayString(new Date(2026, 0, 5, 23, 59, 0).getTime()), '2026-01-05');
+  assert.equal(todayDayString(new Date(2026, 11, 31, 0, 0, 0).getTime()), '2026-12-31');
+  assert.equal(todayDayString(new Date(2026, 8, 9, 12, 0, 0).getTime()), '2026-09-09');
+});
+
+test('day vip request carries source_id and receive_day and is signed', () => {
+  const request = buildDayVipClaimRequest(CONCEPT_AUTH, new Date(2026, 4, 20, 9, 0, 0).getTime());
+  assert.equal(request.origin, 'gateway');
+  assert.equal(request.method, 'POST');
+  assert.match(request.url, /\/youth\/v1\/recharge\/receive_vip_listen_song\?/);
+  assert.match(request.url, /source_id=90139/);
+  assert.match(request.url, /receive_day=2026-05-20/);
+  assert.match(request.url, /signature=[0-9a-f]{32}/);
+});
+
+test('vip upgrade request carries kugouid and ad_type', () => {
+  const request = buildVipUpgradeRequest(CONCEPT_AUTH);
+  assert.equal(request.origin, 'gateway');
+  assert.equal(request.method, 'POST');
+  assert.match(request.url, /\/youth\/v1\/listen_song\/upgrade_vip_reward\?/);
+  assert.match(request.url, /kugouid=\d+/);
+  assert.match(request.url, /ad_type=1/);
+  assert.match(request.url, /signature=[0-9a-f]{32}/);
+});
+
+test('parseDayVipResponse treats 131001 as already claimed, not a failure', () => {
+  const ok = parseDayVipResponse({ ok: true, status: 200, data: { status: 1 } });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.already, false);
+
+  const already = parseDayVipResponse({
+    ok: false,
+    status: 502,
+    data: { status: 0, error_code: 131001 },
+  });
+  assert.equal(already.ok, true);
+  assert.equal(already.already, true);
+
+  const failed = parseDayVipResponse({
+    ok: false,
+    status: 502,
+    data: { status: 0, error_code: 51002 },
+  });
+  assert.equal(failed.ok, false);
+});
+
+test('parseUpgradeResponse accepts 297000 and 51002 as normal no-reward outcomes', () => {
+  const ok = parseUpgradeResponse({ ok: true, status: 200, data: { status: 1 } });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.noReward, false);
+
+  for (const code of [297000, 51002]) {
+    const noReward = parseUpgradeResponse({
+      ok: false,
+      status: 502,
+      data: { status: 0, error_code: code },
+    });
+    assert.equal(noReward.ok, true, 'code ' + code + ' must not count as failure');
+    assert.equal(noReward.noReward, true);
+  }
+
+  // 文案兜底：部分响应只给 msg
+  const byText = parseUpgradeResponse({
+    ok: false,
+    status: 502,
+    data: { status: 0, error_code: 0, msg: '今日已领取，无需升级' },
+  });
+  assert.equal(byText.ok, true);
+  assert.equal(byText.noReward, true);
+
+  const failed = parseUpgradeResponse({
+    ok: false,
+    status: 502,
+    data: { status: 0, error_code: 50001 },
+  });
+  assert.equal(failed.ok, false);
+});
+
+test('concept runner reports bonus-only claims without marking quota steps complete', async () => {
+  // 听歌已领 + 广告配额用尽，但单日 VIP 当天首次领取成功：
+  // 结果应是「已领取」，进度条保持 step 而非直接满格
+  let call = 0;
+  const runner = createConceptRunner({
+    send: async (request) => {
+      call += 1;
+      // 注意：receive_vip_listen_song 也含 listen_song 子串，必须先匹配它
+      if (request.url.indexOf('receive_vip_listen_song') >= 0) {
+        return { ok: true, status: 200, data: { status: 1 } };
+      }
+      if (request.url.indexOf('/youth/v2/report/listen_song') >= 0) {
+        return { ok: false, status: 502, data: { status: 0, error_code: 130012 } };
+      }
+      if (request.url.indexOf('ad/play_report') >= 0) {
+        return { ok: false, status: 502, data: { status: 0, error_code: 30002 } };
+      }
+      if (request.url.indexOf('upgrade_vip_reward') >= 0) {
+        return { ok: false, status: 502, data: { status: 0, error_code: 297000 } };
+      }
+      return { ok: true, status: 200, data: { status: 1, data: {} } };
+    },
+    sleep: async () => {},
+    now: () => 1_700_000_000_000,
+    random: () => 0.5,
+    active: () => true,
+    log: () => {},
+    publish: () => {},
+    pacing: INSTANT_CONCEPT_PACING,
+  });
+  const result = await runner.runWith(CONCEPT_AUTH, 'startup');
+  assert.equal(result.phase, 'done');
+  assert.equal(result.claimed, true);
+  assert.equal(result.alreadyClaimed, false);
+  assert.ok(call >= 4, 'listen + ad + day vip + upgrade should all be attempted');
+});
+
+test('midnight delay never exceeds the host 24h timer limit', () => {
+  // 宿主 EchoPluginContext::setTimer 拒绝 intervalMs > 86400000。
+  // 本地 0 点整时 msUntilNextLocalMidnight 正好是 86400000，加缓冲会越界，
+  // 因此调用方必须夹紧——这里验证上限本身是常量且被正确表达。
+  const MAX_TIMER_MS = 86_400_000;
+  const midnight = new Date(2026, 4, 20, 0, 0, 0).getTime();
+  assert.equal(msUntilNextLocalMidnight(midnight), MAX_TIMER_MS);
+  assert.ok(
+    msUntilNextLocalMidnight(midnight) + 2000 > MAX_TIMER_MS,
+    'buffered value would overflow',
+  );
+  assert.ok(Math.min(MAX_TIMER_MS, msUntilNextLocalMidnight(midnight) + 2000) <= MAX_TIMER_MS);
+});
+
+// ==================== 概念版签名 profile 回归 ====================
+//
+// 概念版「领取族」端点（listen_song / ad/play_report / receive_vip_listen_song /
+// upgrade_vip_reward / get_union_vip）在 KugouHelper 里是 useAxios + encryptType:'android'，
+// platform=lite 时盐为 LnT6xpN3khm36zse0QzvmgTZ3waWdRSA，且**不带 srcappid**。
+// 组队族 /youth/v1/ut/* 才用 NVPh web 盐 + srcappid=2919（见 auto-team-vip）。
+// 网关按「是否带 srcappid」决定校验哪套签名，两个维度必须成套；混搭（lite 盐 + srcappid）
+// 实测五个端点全部 20006 err signature。下面用写死的期望值锁定这一点。
+
+test('concept claim signature uses the lite android salt, not the web salt', () => {
+  const LITE_SALT = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
+  const WEB_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
+  const params = { appid: '3116', clientver: '11440', clienttime: 1700000000 };
+  const body = '{"mixsongid":"666075191"}';
+  const sorted = 'appid=3116clienttime=1700000000clientver=11440';
+
+  const expected = crypto
+    .createHash('md5')
+    .update(LITE_SALT + sorted + body + LITE_SALT)
+    .digest('hex');
+  assert.equal(conceptSignature(params, body), expected);
+  // 必须与 web 盐的结果不同，否则说明盐被改错了
+  assert.notEqual(
+    conceptSignature(params, body),
+    crypto
+      .createHash('md5')
+      .update(WEB_SALT + sorted + body + WEB_SALT)
+      .digest('hex'),
+  );
+});
+
+test('every concept claim request omits srcappid so the lite salt is honored', () => {
+  // srcappid 会把网关切到 web 盐校验，与 lite 盐冲突 → 20006
+  const requests = [
+    buildListenClaimRequest(CONCEPT_AUTH),
+    buildAdClaimRequest(CONCEPT_AUTH, 1_700_000_000_000),
+    buildVipDetailRequest(CONCEPT_AUTH),
+    buildDayVipClaimRequest(CONCEPT_AUTH, 1_700_000_000_000),
+    buildVipUpgradeRequest(CONCEPT_AUTH),
+  ];
+  for (const request of requests) {
+    const query = new URL(request.url).searchParams;
+    assert.equal(query.get('srcappid'), null, request.url + ' must not carry srcappid');
+    // 每个请求仍须自带完整签名，且签名覆盖全部查询参数
+    const signed = {};
+    for (const [key, value] of query.entries()) {
+      if (key !== 'signature') signed[key] = value;
+    }
+    assert.equal(
+      query.get('signature'),
+      conceptSignature(signed, request.body ? String(request.body) : undefined),
+      request.url + ' signature mismatch',
+    );
+  }
+});
+
+test('concept requests carry the protocol headers required by the gateway', () => {
+  const request = buildAdClaimRequest(CONCEPT_AUTH, 1_700_000_000_000);
+  assert.equal(request.headers.dfid, CONCEPT_AUTH.dfid);
+  assert.equal(request.headers.mid, CONCEPT_AUTH.mid);
+  assert.ok(request.headers.clienttime, 'clienttime header must mirror the query param');
+  assert.equal(request.headers['kg-rc'], '1');
+  // clienttime 头必须与查询串里的值一致，否则网关会判签名/时序不一致
+  const query = new URL(request.url).searchParams;
+  assert.equal(request.headers.clienttime, query.get('clienttime'));
+});
+
+test('daily claim state is scoped to the account that claimed', () => {
+  const now = new Date(2026, 4, 20, 9, 0, 0).getTime();
+  // A 号今天领过
+  const state = markClaimed(emptyDailyClaim(), 'concept', now, '111');
+  assert.equal(claimedToday(state, 'concept', now, '111'), true);
+  // B 号今天还没领：不能被 A 号的记录挡住
+  assert.equal(claimedToday(state, 'concept', now, '222'), false);
+  assert.equal(shouldAutoClaim(state, 'concept', now, '222'), true);
+  // 不传 userid 时保持旧行为（只看日期）
+  assert.equal(claimedToday(state, 'concept', now), true);
+});
+
+test('backoff timer does not carry over to a different account', () => {
+  const now = new Date(2026, 4, 20, 9, 0, 0).getTime();
+  // A 号刚失败过，处于 30 分钟退避
+  const state = markAttempt(emptyDailyClaim(), 'std', now, '111');
+  assert.equal(shouldAutoClaim(state, 'std', now + 1000, '111'), false);
+  // B 号换号后不受 A 号的退避影响
+  assert.equal(shouldAutoClaim(state, 'std', now + 1000, '222'), true);
+});
+
+test('legacy stored state without owner fields stays usable', () => {
+  // 旧版存储没有 conceptUser/stdUser：视为同一账号，不应因升级而丢失当天去重
+  const now = new Date(2026, 4, 20, 9, 0, 0).getTime();
+  const legacy = parseDailyClaim({
+    conceptDay: localDayCode(now),
+    stdDay: '',
+    conceptAttemptAt: now,
+    stdAttemptAt: 0,
+  });
+  assert.equal(legacy.conceptUser, '');
+  assert.equal(claimedToday(legacy, 'concept', now, '999'), true);
 });

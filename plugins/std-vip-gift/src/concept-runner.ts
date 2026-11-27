@@ -11,13 +11,17 @@
 import {
   adClaimDelayMs,
   buildAdClaimRequest,
+  buildDayVipClaimRequest,
   buildListenClaimRequest,
   buildVipDetailRequest,
+  buildVipUpgradeRequest,
   CONCEPT_AD_MAX,
   CONCEPT_TOTAL_STEPS,
   hasConceptAuth,
   parseAdClaimResponse,
+  parseDayVipResponse,
   parseListenClaimResponse,
+  parseUpgradeResponse,
   parseVipDetailResponse,
   type ConceptAuth,
   type ConceptRequest,
@@ -310,7 +314,36 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
       }
     }
 
-    // ---- 5. 收尾：查最新到期时间并算增量 ----
+    // ---- 5. 单日概念 VIP + 畅听升级（额外奖励，不占 9 步配额）----
+    // 这两项与听歌/广告配额无关：即使 9 步全部领完，它们仍可能当天首次成功。
+    // 因此单独记 bonusClaimed，避免把「配额早已领完」的当天误标成刚领取。
+    let bonusClaimed = false;
+    if (deps.active()) {
+      publish('advertising', { steps: step, message: '正在领取单日概念VIP…' });
+      try {
+        const dayResponse = await request(credentials, () => buildDayVipClaimRequest(credentials));
+        const day = parseDayVipResponse(dayResponse);
+        if (day.ok && !day.already) bonusClaimed = true;
+        deps.log('concept day vip: ' + day.message);
+      } catch (error) {
+        deps.log('concept day vip error: ' + String((error as Error)?.message || error));
+      }
+      if (deps.active()) {
+        publish('advertising', { steps: step, message: '正在检查畅听VIP升级…' });
+        try {
+          const upgradeResponse = await request(credentials, () =>
+            buildVipUpgradeRequest(credentials),
+          );
+          const upgrade = parseUpgradeResponse(upgradeResponse);
+          if (upgrade.ok && !upgrade.noReward) bonusClaimed = true;
+          deps.log('concept vip upgrade: ' + upgrade.message);
+        } catch (error) {
+          deps.log('concept vip upgrade error: ' + String((error as Error)?.message || error));
+        }
+      }
+    }
+
+    // ---- 6. 收尾：查最新到期时间并算增量 ----
     let after: VipSnapshot = base;
     try {
       const finalResponse = await request(credentials, () => buildVipDetailRequest(credentials));
@@ -320,11 +353,11 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
     }
     const gainDays = gainDaysOf(base.concept, after.concept, deps.now());
 
-    if (claimed) {
+    if (claimed || bonusClaimed) {
       publish('done', {
         claimed: true,
         alreadyClaimed: false,
-        steps: CONCEPT_TOTAL_STEPS,
+        steps: claimed ? CONCEPT_TOTAL_STEPS : step,
         gainDays,
         expiry: after.concept,
         message: gainDays > 0 ? '已领取概念 VIP +' + gainDays + ' 天' : '已领取概念 VIP，任务完成',

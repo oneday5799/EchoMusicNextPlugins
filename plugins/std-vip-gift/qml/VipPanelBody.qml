@@ -31,6 +31,47 @@ ColumnLayout {
     readonly property bool conceptRunning: !!(s && s.conceptRunning)
     readonly property bool stdRunning: !!(s && s.stdRunning)
 
+    /** 标准版账号展示串：「昵称 (酷狗id)」，插件自有会话 */
+    readonly property string stdAccountLabel: {
+        const state = bodyRoot.s;
+        if (!state) return "";
+        const nickname = String(state.stdNickname || "");
+        const id = String(state.stdUserId || "");
+        if (nickname) return id ? nickname + " (" + id + ")" : nickname;
+        if (bodyRoot.stdLoggedIn && id) return "标准版账号 (" + id + ")";
+        return "";
+    }
+
+    /** 概念版账号展示串：「昵称 (酷狗id)」，宿主登录态 */
+    readonly property string conceptAccountLabel: {
+        const state = bodyRoot.s;
+        if (!state) return "";
+        const nickname = String(state.conceptNickname || "");
+        const id = String(state.conceptUserId || "");
+        if (nickname) return id ? nickname + " (" + id + ")" : nickname;
+        if (bodyRoot.conceptLoggedIn && id) return "酷狗账号 (" + id + ")";
+        return "";
+    }
+
+    /**
+     * 身份行的账号展示串：优先标准版（插件自有会话），未登录时退回概念版（宿主账号）。
+     * 只取当前生效的那个账号，不把两边混在一起。
+     */
+    readonly property string accountLabel: stdAccountLabel || conceptAccountLabel
+
+    /**
+     * 板块标题 tooltip：优先显示该板块自己使用的账号（概念版用宿主账号、
+     * 标准版用插件会话），未登录时给出引导文案。
+     */
+    readonly property string conceptTitleTip: conceptAccountLabel
+                                             || (bodyRoot.conceptLoggedIn
+                                                 ? "概念版已登录"
+                                                 : "概念版未登录，请先在宿主中登录酷狗账号")
+    readonly property string stdTitleTip: stdAccountLabel
+                                          || (bodyRoot.stdLoggedIn
+                                              ? "标准版已登录"
+                                              : "标准版未登录，点击「立即登录」扫码")
+
     // 弹窗里宿主弹层已显示标题，仅页面显示正文大标题
     property bool showTitle: true
     property EchoPluginOperation pending: null
@@ -96,6 +137,37 @@ ColumnLayout {
         }
     }
 
+    // 板块标题：hover 时文字染成强调色，并弹出「昵称 (酷狗id)」提示。
+    // Label 本身没有 hover 能力，用 HoverHandler 挂在标题 Item 上驱动两处状态。
+    component SectionTitle: Item {
+        id: sectionTitle
+        required property string title
+        required property string tooltip
+        implicitWidth: titleLabel.implicitWidth
+        implicitHeight: titleLabel.implicitHeight
+        readonly property bool hovered: titleHover.hovered && tooltip.length > 0
+        HoverHandler {
+            id: titleHover
+            enabled: sectionTitle.tooltip.length > 0
+        }
+        Label {
+            id: titleLabel
+            anchors.fill: parent
+            text: sectionTitle.title
+            font: Theme.font(13, Theme.semiboldWeight)
+            // hover 时用强调色，给出「这里有提示」的可见反馈
+            color: sectionTitle.hovered ? Theme.accent : Theme.text
+            Behavior on color {
+                ColorAnimation { duration: Theme.fastDuration }
+            }
+        }
+        EchoToolTip {
+            parent: sectionTitle
+            text: sectionTitle.tooltip
+            requestedVisible: sectionTitle.hovered
+        }
+    }
+
     // ---------- 头部 ----------
 
     // 只有页面形态显示标题；不展示「领取中」等任何状态标签（进度行已表达运行态）
@@ -127,27 +199,8 @@ ColumnLayout {
                 spacing: 4
                 Label {
                     Layout.fillWidth: true
-                    // 昵称优先取标准版（插件自有会话），未登录时退回概念版（宿主账号）；
-                    // 有昵称时统一附带酷狗 ID，便于用户确认是哪个号
-                    text: {
-                        const s = bodyRoot.s;
-                        let nickname = "";
-                        let userId = "";
-                        if (s && s.stdNickname) {
-                            nickname = String(s.stdNickname);
-                            userId = String(s.stdUserId || "");
-                        } else if (s && s.conceptNickname) {
-                            nickname = String(s.conceptNickname);
-                            userId = String(s.conceptUserId || "");
-                        }
-                        if (nickname) {
-                            return userId ? nickname + " (" + userId + ")" : nickname;
-                        }
-                        if (bodyRoot.conceptLoggedIn && s && s.conceptUserId) {
-                            return "酷狗账号 (" + String(s.conceptUserId) + ")";
-                        }
-                        return "未登录";
-                    }
+                    // 与板块标题 tooltip 同源，避免两处逻辑漂移
+                    text: bodyRoot.accountLabel ? bodyRoot.accountLabel : "未登录"
                     font: Theme.font(13, Theme.semiboldWeight)
                     color: Theme.text
                     elide: Text.ElideRight
@@ -203,10 +256,9 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
-                Label {
-                    text: "概念VIP领取进度"
-                    font: Theme.font(13, Theme.semiboldWeight)
-                    color: Theme.text
+                SectionTitle {
+                    title: "概念VIP领取进度"
+                    tooltip: bodyRoot.conceptTitleTip
                 }
                 // 进度标签紧跟标题，右侧只留刷新按钮
                 EchoTag {
@@ -272,10 +324,9 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
-                Label {
-                    text: "豪华VIP领取进度"
-                    font: Theme.font(13, Theme.semiboldWeight)
-                    color: Theme.text
+                SectionTitle {
+                    title: "豪华VIP领取进度"
+                    tooltip: bodyRoot.stdTitleTip
                 }
                 // 进度标签紧跟标题，右侧只留刷新按钮
                 EchoTag {

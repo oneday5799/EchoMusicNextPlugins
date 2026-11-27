@@ -201,18 +201,33 @@ export function activate(ctx: EchoPluginContext) {
     },
   });
 
+  /**
+   * 统一的 sleep 实现：每次注册唯一的 timer id。
+   *
+   * 宿主 EchoPluginContext::registration() 对重复 id 会 dispose 掉旧注册（即停掉旧
+   * 定时器，其回调再也不会触发）。概念版与豪华版两个 runner 会并行运行，若共用
+   * 'sleep' 这一个 id，后注册的一方会静默取消另一方的等待，被取消的 Promise 永不
+   * resolve，running 卡在 true，刷新按钮就一直转。
+   */
+  let sleepSeq = 0;
+  function sleep(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const finish = () => {
+        pendingSleeps.delete(finish);
+        resolve();
+      };
+      pendingSleeps.add(finish);
+      sleepSeq += 1;
+      const registration = ctx.setTimer('sleep-' + sleepSeq, Math.max(1, ms), false, finish);
+      // 注册失败（超过 1 天上限或上下文已停止接收）时不挂起：直接放行，
+      // 由 active() 检查在下一步收口，避免流程卡死。
+      if (!registration) finish();
+    });
+  }
+
   const runner: Runner = createRunner({
     send: (request) => send(request),
-    sleep: (ms) =>
-      new Promise<void>((resolve) => {
-        const finish = () => {
-          pendingSleeps.delete(finish);
-          resolve();
-        };
-        pendingSleeps.add(finish);
-        const registration = ctx.setTimer('sleep', Math.max(1, ms), false, finish);
-        if (!registration) finish();
-      }),
+    sleep,
     now: () => Date.now(),
     random: () => Math.random(),
     active: () => !disposed && ctx.active,
@@ -222,16 +237,7 @@ export function activate(ctx: EchoPluginContext) {
 
   const conceptRunner: ConceptRunner = createConceptRunner({
     send: (request) => send(request),
-    sleep: (ms) =>
-      new Promise<void>((resolve) => {
-        const finish = () => {
-          pendingSleeps.delete(finish);
-          resolve();
-        };
-        pendingSleeps.add(finish);
-        const registration = ctx.setTimer('sleep', Math.max(1, ms), false, finish);
-        if (!registration) finish();
-      }),
+    sleep,
     now: () => Date.now(),
     random: () => Math.random(),
     active: () => !disposed && ctx.active,
@@ -309,8 +315,12 @@ export function activate(ctx: EchoPluginContext) {
       conceptRevision = revision;
       const previousUserId = conceptAuth ? conceptAuth.userid : '';
       conceptAuth = parseConceptAuthHeader(header);
-      // 换号即清昵称，避免把 A 号的昵称挂在 B 号上
-      if (!conceptAuth || conceptAuth.userid !== previousUserId) conceptNickname = '';
+      // 换号即清昵称与上次领取结果，避免把 A 号的进度/昵称挂在 B 号上
+      const switched = !conceptAuth || conceptAuth.userid !== previousUserId;
+      if (switched) {
+        conceptNickname = '';
+        conceptRunner.reset();
+      }
       publishPanel();
       if (conceptAuth && !conceptNickname) void loadConceptNickname();
     } catch (error) {
@@ -365,22 +375,27 @@ export function activate(ctx: EchoPluginContext) {
     if (!hasConceptAuth(conceptAuth)) return;
     if (conceptRunner.running) return;
     const now = Date.now();
-    // 今天已领过（或刚失败过）：自动流程直接跳过，不再打任何领取接口
-    if (auto && !shouldAutoClaim(daily, 'concept', now)) return;
+    const userId = conceptAuth ? conceptAuth.userid : '';
+    // 今天已领过（或刚失败过）：自动流程直接跳过，不再打任何领取接口。
+    // 带上 userid：换号后旧账号的「已领取」不应挡住新账号。
+    if (auto && !shouldAutoClaim(daily, 'concept', now, userId)) return;
     if (auto) {
-      daily = markAttempt(daily, 'concept', now);
+      daily = markAttempt(daily, 'concept', now, userId);
       void persistDaily();
     }
     const result = await conceptRunner.runWith(conceptAuth, reason);
     if (disposed) return;
     void persistConceptRun(result);
-    if (result.claimed) {
-      daily = markClaimed(daily, 'concept', Date.now());
+    // 今日全部领完（alreadyClaimed）同样要落本地状态：否则 30 分钟退避一过又会重打接口
+    if (result.claimed || result.alreadyClaimed) {
+      daily = markClaimed(daily, 'concept', Date.now(), userId);
       void persistDaily();
     }
     publishPanel();
     if (result.phase === 'done' && result.claimed) {
       void ctx.toast.success(result.message || '已领取概念 VIP');
+    } else if (result.phase === 'done' && result.alreadyClaimed && reason === 'manual') {
+      void ctx.toast.info(result.message || '今天已经领取过了，不要重复领取');
     } else if (result.phase === 'failed') {
       void ctx.toast.warning(result.message || '概念 VIP 领取失败，详见面板');
     } else if (result.phase === 'skipped' && reason === 'manual') {
@@ -394,16 +409,18 @@ export function activate(ctx: EchoPluginContext) {
     if (!hasCredentials(account) || !device) return;
     if (runner.running) return;
     const now = Date.now();
-    if (auto && !shouldAutoClaim(daily, 'std', now)) return;
+    const userId = account ? account.userid : '';
+    if (auto && !shouldAutoClaim(daily, 'std', now, userId)) return;
     if (auto) {
-      daily = markAttempt(daily, 'std', now);
+      daily = markAttempt(daily, 'std', now, userId);
       void persistDaily();
     }
     const result = await runner.runWith(account, device, reason);
     if (disposed) return;
     void persistStdRun(result);
-    if (result.claimed) {
-      daily = markClaimed(daily, 'std', Date.now());
+    // 今日已领过（服务端 exchange_status=2）同样落本地状态，避免退避后重复请求
+    if (result.claimed || result.alreadyClaimed) {
+      daily = markClaimed(daily, 'std', Date.now(), userId);
       void persistDaily();
     }
     publishPanel();
@@ -420,10 +437,15 @@ export function activate(ctx: EchoPluginContext) {
     }
   }
 
+  /** 宿主 setTimer 的硬上限：超过就直接拒绝注册（EchoPluginContext::setTimer） */
+  const MAX_TIMER_MS = 86_400_000;
+
   /** 跨天调度：本地 0 点后自动恢复领取（每天一次） */
   function scheduleMidnight(): void {
     if (disposed) return;
-    const wait = msUntilNextLocalMidnight(Date.now()) + 2000;
+    // 夹到宿主上限内：0 点整时 msUntilNextLocalMidnight 正好是 24h，
+    // 再加缓冲就会超过上限被 setTimer 拒绝，跨天定时器将永久失效。
+    const wait = Math.min(MAX_TIMER_MS, msUntilNextLocalMidnight(Date.now()) + 2000);
     const registration = ctx.setTimer('midnight', wait, false, () => {
       if (disposed || !ctx.active) return;
       // 0 点后立刻重排下一轮，并把两边的自动领取都放行
@@ -431,7 +453,10 @@ export function activate(ctx: EchoPluginContext) {
       scheduleConceptRun('midnight', 1000, true);
       scheduleStdRun('midnight', 1000 + STD_STAGGER_MS, true);
     });
-    if (!registration) return;
+    // 注册失败（上下文已停止接收）时退到 1 小时后重试，不要静默丢掉跨天恢复
+    if (!registration && !disposed) {
+      ctx.setTimer('midnight-retry', 60 * 60 * 1000, false, () => scheduleMidnight());
+    }
   }
 
   // ---------- 面板弹窗 ----------
