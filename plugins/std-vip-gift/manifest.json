@@ -2,9 +2,9 @@
   "format": "echomod",
   "schemaVersion": 1,
   "id": "std-vip-gift",
-  "name": "自动领豪华VIP",
-  "version": "1.0.0",
-  "description": "自动领取豪华VIP，概念版和标准版通用，入口在顶部 🎁 。",
+  "name": "自动领取VIP",
+  "version": "1.0.1",
+  "description": "自动领取概念VIP和豪华VIP，概念版和标准版通用，入口在顶部。",
   "author": "Oneday5799",
   "license": "MIT",
   "icon": "icon.svg",
@@ -21,6 +21,8 @@
       "timers",
       "storage",
       "net.request",
+      "kugou.authSnapshot",
+      "kugou.api",
       "ui.pages",
       "ui.titlebar",
       "ui.dialogs",
@@ -29,11 +31,11 @@
       "clipboard.write"
     ]
   },
-  "capabilities": ["unrestrictedNetwork"],
+  "capabilities": ["unrestrictedNetwork", "kugouAuth", "kugouApi"],
   "contexts": ["main"],
   "tags": ["VIP", "签到", "酷狗"],
   "distribution": {
-    "artifact": "artifacts/std-vip-gift-1.0.0.echomod",
-    "sha256": "009ac683f6d88adc08aac71116344cfe5edf9e3c750dd96ce92ce7120c149653"
+    "artifact": "artifacts/std-vip-gift-1.0.1.echomod",
+    "sha256": "91656c9a906c7bad21685bd6bb3f6193cc40c35070ef716cb774be4ffa1cc062"
   }
 }
