@@ -1,9 +1,15 @@
-// 自动领取一天豪华 VIP —— 启动时自动跑完 #2238 五档里程碑并兑换天卡。
+// 自动领取 VIP —— 概念版（复用宿主登录态）+ 标准版豪华 VIP（插件自带扫码）。
 //
-// 与宿主账号体系的关系：酷狗标准版（appid=1005）与宿主使用的概念版（appid=3116）是
-// **互不通用**的两套会话族（签名 profile 不同，token 不能互换），宿主也不向插件暴露
-// 账号凭证。因此本插件在面板内自带酷狗扫码登录：未登录时展示二维码，扫码后插件持有
-// 标准版 token（仅存本插件私有存储），用于后续所有金币/天卡请求。
+// 两套会话族互不通用（酷狗标准版 appid=1005 / 概念版 appid=3116，签名 profile 不同）：
+//   - 概念版：宿主登录的就是概念版会话，经 kugouAuth 能力读 authSnapshot 直接复用，
+//     用户不需要为本插件再做任何登录。领取 1 次听歌 + 最多 8 次广告 = 9 步。
+//   - 标准版：宿主不暴露标准版凭证，插件面板内自带扫码登录，token 只存插件私有存储，
+//     用于 #2238 五档里程碑 → 天卡兑换。
+//
+// 自动领取策略：本地按自然日记录领取状态（src/daily.ts）。同一天内成功领取后不再
+// 自动发起任何领取请求，跨天（本地 0 点）自动恢复；手动点「刷新领取」不受此限制。
+// 失败后 30 分钟内也不再自动重试，避免反复打接口。打开面板只同步登录态与展示上次
+// 结果，绝不触发领取。
 //
 // 界面：标题栏 🎁 入口 → 主窗口共享弹层（qml/PanelDialog.qml）；弹层不可用时回退页面
 // （qml/VipPanel.qml）。正文共用 qml/VipPanelBody.qml，状态经 ctx.ui.setState 发布。
@@ -19,37 +25,42 @@ import {
 } from './kugou.ts';
 import { createLoginSession, LOGIN_PHASE_LABEL, type LoginSession } from './login.ts';
 import { createRunner, PHASE_LABEL, type RunResult, type Runner } from './runner.ts';
+import {
+  createConceptRunner,
+  CONCEPT_PHASE_LABEL,
+  type ConceptRunResult,
+  type ConceptRunner,
+} from './concept-runner.ts';
+import {
+  CONCEPT_TOTAL_STEPS,
+  hasConceptAuth,
+  parseConceptAuthHeader,
+  type ConceptAuth,
+} from './concept.ts';
+import {
+  emptyDailyClaim,
+  markAttempt,
+  markClaimed,
+  msUntilNextLocalMidnight,
+  parseDailyClaim,
+  shouldAutoClaim,
+  type DailyClaimState,
+} from './daily.ts';
 
-const PLUGIN_VERSION = '1.0.0';
+const PLUGIN_VERSION = '1.0.1';
 const NET_TIMEOUT_MS = 25_000;
 /** 启动后延迟一点再跑：等宿主窗口与网络就绪，也不与启动动画抢资源 */
 const STARTUP_DELAY_MS = 4000;
-/** 已领取后的复查间隔（天卡每自然周一次，低频即可） */
-const RECHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+/** 标准版起跑相对概念版的额外错峰（ms）：两套请求族不在同一时刻发起 */
+const STD_STAGGER_MS = 6000;
+/** 兜底复查：正常情况下由跨天定时器触发，这里只防宿主休眠导致定时器漂移 */
+const RECHECK_INTERVAL_MS = 60 * 60 * 1000;
 
 const STORAGE_ACCOUNT = 'stdAccount';
 const STORAGE_DEVICE = 'stdDevice';
 const STORAGE_LAST_RUN = 'lastRun';
-
-interface StoredLastRun {
-  /** 上次运行完成时的自然日（YYYYMMDD），用于「今天已领过就不重复跑」 */
-  day: string;
-  claimed: boolean;
-  orderNo: string;
-  message: string;
-  finishedAt: number;
-}
-
-function todayCode(): string {
-  const now = new Date();
-  const month = now.getMonth() + 1;
-  const day = now.getDate();
-  return (
-    String(now.getFullYear()) +
-    (month < 10 ? '0' + month : String(month)) +
-    (day < 10 ? '0' + day : String(day))
-  );
-}
+const STORAGE_CONCEPT_RUN = 'conceptLastRun';
+const STORAGE_DAILY = 'dailyClaim';
 
 /** 服务端下发的 qrcode_img 是裸 base64 PNG，QML Image 需要完整 data URL */
 function qrImageSource(image: string): string {
@@ -81,7 +92,16 @@ export function activate(ctx: EchoPluginContext) {
   let dialogOpening = false;
   let account: StdAccount | null = null;
   let device: StdDevice | null = null;
-  let lastRun: StoredLastRun | null = null;
+  /** 概念版登录态（宿主 authSnapshot 解析结果，仅驻内存，账号切换即刷新） */
+  let conceptAuth: ConceptAuth | null = null;
+  let conceptRevision = '';
+  let conceptAuthWarned = false;
+  /** 概念版昵称：经宿主 userDetail 取一次，账号切换时清空重取 */
+  let conceptNickname = '';
+  /** 标准版二维码是否已被用户主动请求显示（未点「立即登录」不显示也不轮询） */
+  let stdLoginVisible = false;
+  /** 本地每日领取状态：跨天自动失效 */
+  let daily: DailyClaimState = emptyDailyClaim();
   const pendingSleeps = new Set<() => void>();
 
   // ---------- 传输层 ----------
@@ -113,31 +133,49 @@ export function activate(ctx: EchoPluginContext) {
   function publishPanel(): void {
     if (disposed) return;
     const result: RunResult = runner.result;
+    const concept: ConceptRunResult = conceptRunner.result;
     const loginState = login.state;
     ctx.ui.setState({
       version: PLUGIN_VERSION,
-      loggedIn: hasCredentials(account),
-      loginPhase: loginState.phase,
-      loginPhaseLabel: LOGIN_PHASE_LABEL[loginState.phase],
-      loginImage: qrImageSource(loginState.image),
-      loginUrl: loginState.url,
-      loginMessage: loginState.message,
-      nickname: account ? account.nickname || account.userid : '',
-      avatar: account ? account.avatar : '',
-      phase: result.phase,
-      phaseLabel: PHASE_LABEL[result.phase],
-      running: runner.running,
-      claimed: result.claimed,
-      done: result.done,
-      max: result.max,
-      steps: result.steps,
-      totalSteps: result.totalSteps,
-      coins: result.coins,
-      orderNo: result.orderNo,
-      message: result.message,
-      finishedAt: result.finishedAt,
-      lastDay: lastRun ? lastRun.day : '',
-      lastClaimed: lastRun ? lastRun.claimed : false,
+      // 身份板块：概念版看宿主登录态，标准版看插件自有会话
+      conceptLoggedIn: hasConceptAuth(conceptAuth),
+      conceptNickname,
+      conceptUserId: conceptAuth ? conceptAuth.userid : '',
+      stdLoggedIn: hasCredentials(account),
+      stdLoginVisible,
+      stdLoginPhase: loginState.phase,
+      stdLoginPhaseLabel: LOGIN_PHASE_LABEL[loginState.phase],
+      stdLoginImage: qrImageSource(loginState.image),
+      stdLoginUrl: loginState.url,
+      stdLoginMessage: loginState.message,
+      stdNickname: account ? account.nickname || '' : '',
+      stdUserId: account ? account.userid : '',
+      stdAvatar: account ? account.avatar : '',
+      // 概念版领取进度（9 步）
+      conceptPhase: concept.phase,
+      conceptPhaseLabel: CONCEPT_PHASE_LABEL[concept.phase],
+      conceptRunning: conceptRunner.running,
+      conceptClaimed: concept.claimed,
+      conceptAlreadyClaimed: concept.alreadyClaimed,
+      conceptSteps: concept.steps,
+      conceptTotalSteps: CONCEPT_TOTAL_STEPS,
+      conceptGainDays: concept.gainDays,
+      conceptExpiry: concept.expiry,
+      conceptMessage: concept.message,
+      conceptFinishedAt: concept.finishedAt,
+      // 豪华 VIP 领取进度（6 步）
+      stdPhase: result.phase,
+      stdPhaseLabel: PHASE_LABEL[result.phase],
+      stdRunning: runner.running,
+      stdClaimed: result.claimed,
+      stdDone: result.done,
+      stdMax: result.max,
+      stdSteps: result.steps,
+      stdTotalSteps: result.totalSteps,
+      stdCoins: result.coins,
+      stdOrderNo: result.orderNo,
+      stdMessage: result.message,
+      stdFinishedAt: result.finishedAt,
       panelOpen: pageOpen || dialogActive,
     });
   }
@@ -154,11 +192,12 @@ export function activate(ctx: EchoPluginContext) {
     onAuthorized: (authorizedAccount, authorizedDevice) => {
       account = authorizedAccount;
       device = authorizedDevice;
+      stdLoginVisible = false;
       void persistSession();
       void ctx.toast.success('酷狗标准版账号已登录');
       publishPanel();
       // 登录成功即开跑：这正是「启动自动领取」在首次使用时的形态
-      scheduleRun('login', 1200);
+      scheduleStdRun('login', 1200, true);
     },
   });
 
@@ -175,6 +214,26 @@ export function activate(ctx: EchoPluginContext) {
         if (!registration) finish();
       }),
     now: () => Date.now(),
+    random: () => Math.random(),
+    active: () => !disposed && ctx.active,
+    log: (message) => console.info('[std-vip-gift] ' + message),
+    publish: () => publishPanel(),
+  });
+
+  const conceptRunner: ConceptRunner = createConceptRunner({
+    send: (request) => send(request),
+    sleep: (ms) =>
+      new Promise<void>((resolve) => {
+        const finish = () => {
+          pendingSleeps.delete(finish);
+          resolve();
+        };
+        pendingSleeps.add(finish);
+        const registration = ctx.setTimer('sleep', Math.max(1, ms), false, finish);
+        if (!registration) finish();
+      }),
+    now: () => Date.now(),
+    random: () => Math.random(),
     active: () => !disposed && ctx.active,
     log: (message) => console.info('[std-vip-gift] ' + message),
     publish: () => publishPanel(),
@@ -193,16 +252,25 @@ export function activate(ctx: EchoPluginContext) {
     }
   }
 
-  async function persistLastRun(result: RunResult): Promise<void> {
-    lastRun = {
-      day: todayCode(),
-      claimed: result.claimed,
-      orderNo: result.orderNo,
-      message: result.message,
-      finishedAt: result.finishedAt,
-    };
+  async function persistDaily(): Promise<void> {
     try {
-      await awaitOperation(ctx.io.writeValue(STORAGE_LAST_RUN, lastRun as never));
+      await awaitOperation(ctx.io.writeValue(STORAGE_DAILY, daily as never));
+    } catch {
+      // 持久化失败只影响跨启动的去重，本次会话仍按内存状态工作
+    }
+  }
+
+  async function persistConceptRun(result: ConceptRunResult): Promise<void> {
+    try {
+      await awaitOperation(ctx.io.writeValue(STORAGE_CONCEPT_RUN, result as never));
+    } catch {
+      // 持久化失败不影响本次会话
+    }
+  }
+
+  async function persistStdRun(result: RunResult): Promise<void> {
+    try {
+      await awaitOperation(ctx.io.writeValue(STORAGE_LAST_RUN, result as never));
     } catch {
       // 持久化失败不影响本次会话
     }
@@ -214,17 +282,10 @@ export function activate(ctx: EchoPluginContext) {
       if (isAccount(storedAccount)) account = storedAccount;
       const storedDevice = await awaitOperation(ctx.io.readValue(STORAGE_DEVICE));
       if (isDevice(storedDevice)) device = storedDevice;
-      const storedLast = await awaitOperation(ctx.io.readValue(STORAGE_LAST_RUN));
-      if (storedLast && typeof storedLast === 'object') {
-        const record = storedLast as Record<string, unknown>;
-        lastRun = {
-          day: String(record.day ?? ''),
-          claimed: record.claimed === true,
-          orderNo: String(record.orderNo ?? ''),
-          message: String(record.message ?? ''),
-          finishedAt: Number(record.finishedAt) || 0,
-        };
-      }
+      // 上次结果直接回填：面板重开时不必重跑就能看到进度
+      runner.restore(await awaitOperation(ctx.io.readValue(STORAGE_LAST_RUN)));
+      conceptRunner.restore(await awaitOperation(ctx.io.readValue(STORAGE_CONCEPT_RUN)));
+      daily = parseDailyClaim(await awaitOperation(ctx.io.readValue(STORAGE_DAILY)));
     } catch {
       // 首次运行没有存储值
     }
@@ -232,25 +293,119 @@ export function activate(ctx: EchoPluginContext) {
     publishPanel();
   }
 
-  // ---------- 运行调度 ----------
+  // ---------- 概念版登录态：直接复用宿主会话 ----------
 
-  function scheduleRun(reason: string, delayMs: number): void {
-    const registration = ctx.setTimer('startup-run', Math.max(1, delayMs), false, () => {
-      void runOnce(reason);
-    });
-    if (!registration) void runOnce(reason);
+  /**
+   * 读取宿主逻辑 Authorization 头并解析成概念版鉴权。
+   * 与 auto-team-vip 同口径：kugouAuth 授权后 authSnapshot 与拦截链同名头一致；
+   * 未授权/未登录时抛错或返回空头，此时概念版功能降级为不可用，不影响标准版。
+   */
+  async function syncConceptAuth(): Promise<void> {
+    try {
+      const snapshot = await awaitOperation(ctx.kugou.authSnapshot());
+      const header = String(snapshot?.Authorization || '');
+      const revision = String(snapshot?.revision || '');
+      if (revision === conceptRevision && conceptAuth) return;
+      conceptRevision = revision;
+      const previousUserId = conceptAuth ? conceptAuth.userid : '';
+      conceptAuth = parseConceptAuthHeader(header);
+      // 换号即清昵称，避免把 A 号的昵称挂在 B 号上
+      if (!conceptAuth || conceptAuth.userid !== previousUserId) conceptNickname = '';
+      publishPanel();
+      if (conceptAuth && !conceptNickname) void loadConceptNickname();
+    } catch (error) {
+      // kugouAuth 未授权是常见状态（用户可在插件管理里撤销），只提示一次
+      if (!conceptAuthWarned) {
+        conceptAuthWarned = true;
+        console.warn(
+          '[std-vip-gift] concept auth unavailable: ' + String((error as Error)?.message || error),
+        );
+      }
+    }
   }
 
-  async function runOnce(reason: string): Promise<void> {
+  /** 概念版昵称：走宿主 kugouApi 的 userDetail，不额外消耗插件自己的请求签名 */
+  async function loadConceptNickname(): Promise<void> {
+    try {
+      const profile = await awaitOperation(ctx.kugou.request('userDetail', {}));
+      const nickname = profile && profile.nickname ? String(profile.nickname) : '';
+      if (nickname && nickname !== conceptNickname) {
+        conceptNickname = nickname;
+        publishPanel();
+      }
+    } catch (error) {
+      // 昵称只是展示信息：取不到就退回显示 userid，不影响领取
+      console.warn(
+        '[std-vip-gift] concept nickname unavailable: ' +
+          String((error as Error)?.message || error),
+      );
+    }
+  }
+
+  // ---------- 运行调度 ----------
+
+  /** 标准版：auto=true 时先查本地每日状态，今天领过就直接跳过 */
+  function scheduleStdRun(reason: string, delayMs: number, auto: boolean): void {
+    const registration = ctx.setTimer('std-run', Math.max(1, delayMs), false, () => {
+      void runStdOnce(reason, auto);
+    });
+    if (!registration) void runStdOnce(reason, auto);
+  }
+
+  function scheduleConceptRun(reason: string, delayMs: number, auto: boolean): void {
+    const registration = ctx.setTimer('concept-run', Math.max(1, delayMs), false, () => {
+      void runConceptOnce(reason, auto);
+    });
+    if (!registration) void runConceptOnce(reason, auto);
+  }
+
+  async function runConceptOnce(reason: string, auto: boolean): Promise<void> {
     if (disposed || !ctx.active) return;
-    if (!hasCredentials(account) || !device) {
-      // 未登录：面板显示二维码，不产生任何网关请求
-      publishPanel();
-      return;
+    // 未登录：不产生任何网关请求，也不进入 running 态
+    if (!hasConceptAuth(conceptAuth)) return;
+    if (conceptRunner.running) return;
+    const now = Date.now();
+    // 今天已领过（或刚失败过）：自动流程直接跳过，不再打任何领取接口
+    if (auto && !shouldAutoClaim(daily, 'concept', now)) return;
+    if (auto) {
+      daily = markAttempt(daily, 'concept', now);
+      void persistDaily();
+    }
+    const result = await conceptRunner.runWith(conceptAuth, reason);
+    if (disposed) return;
+    void persistConceptRun(result);
+    if (result.claimed) {
+      daily = markClaimed(daily, 'concept', Date.now());
+      void persistDaily();
+    }
+    publishPanel();
+    if (result.phase === 'done' && result.claimed) {
+      void ctx.toast.success(result.message || '已领取概念 VIP');
+    } else if (result.phase === 'failed') {
+      void ctx.toast.warning(result.message || '概念 VIP 领取失败，详见面板');
+    } else if (result.phase === 'skipped' && reason === 'manual') {
+      void ctx.toast.info(result.message || '本次未领取');
+    }
+  }
+
+  async function runStdOnce(reason: string, auto: boolean): Promise<void> {
+    if (disposed || !ctx.active) return;
+    // 未登录：不产生任何网关请求，也不进入 running 态
+    if (!hasCredentials(account) || !device) return;
+    if (runner.running) return;
+    const now = Date.now();
+    if (auto && !shouldAutoClaim(daily, 'std', now)) return;
+    if (auto) {
+      daily = markAttempt(daily, 'std', now);
+      void persistDaily();
     }
     const result = await runner.runWith(account, device, reason);
     if (disposed) return;
-    await persistLastRun(result);
+    void persistStdRun(result);
+    if (result.claimed) {
+      daily = markClaimed(daily, 'std', Date.now());
+      void persistDaily();
+    }
     publishPanel();
     if (result.phase === 'done' && result.claimed) {
       if (result.alreadyClaimed) {
@@ -265,6 +420,20 @@ export function activate(ctx: EchoPluginContext) {
     }
   }
 
+  /** 跨天调度：本地 0 点后自动恢复领取（每天一次） */
+  function scheduleMidnight(): void {
+    if (disposed) return;
+    const wait = msUntilNextLocalMidnight(Date.now()) + 2000;
+    const registration = ctx.setTimer('midnight', wait, false, () => {
+      if (disposed || !ctx.active) return;
+      // 0 点后立刻重排下一轮，并把两边的自动领取都放行
+      scheduleMidnight();
+      scheduleConceptRun('midnight', 1000, true);
+      scheduleStdRun('midnight', 1000 + STD_STAGGER_MS, true);
+    });
+    if (!registration) return;
+  }
+
   // ---------- 面板弹窗 ----------
 
   async function openPanelDialog(): Promise<void> {
@@ -276,7 +445,7 @@ export function activate(ctx: EchoPluginContext) {
         ctx.ui.showDialog({
           component: 'qml/PanelDialog.qml',
           width: 400,
-          title: '自动领豪华VIP',
+          title: '自动领取VIP',
           modal: true,
           closeOnMask: true,
         }),
@@ -290,6 +459,7 @@ export function activate(ctx: EchoPluginContext) {
       handle.closed.connect(() => {
         dialogHandle = null;
         dialogActive = false;
+        stdLoginVisible = false;
         // 关闭面板即停止二维码轮询，避免后台空转
         login.stop();
         publishPanel();
@@ -329,14 +499,16 @@ export function activate(ctx: EchoPluginContext) {
     }
   }
 
+  /**
+   * 打开面板：只同步登录态与展示上次结果，不自动领取。
+   * 领取由启动流程与跨天定时器负责；用户想立刻重跑就点「刷新领取」。
+   */
   function onPanelOpened(): void {
-    if (!hasCredentials(account)) {
+    void syncConceptAuth();
+    if (!hasCredentials(account) && stdLoginVisible) {
+      // 标准版未登录：只在用户已点「立即登录」时出码，打开面板本身不触发
       const phase = login.state.phase;
-      // 未登录/过期/失败时立即出码；等待中或已扫码则沿用现有二维码
       if (phase === 'idle' || phase === 'expired' || phase === 'failed') login.start();
-    } else if (!runner.running) {
-      // 有凭据时刷新一次：面板数据不该是几小时前的
-      void runOnce('panel_open');
     }
     publishPanel();
   }
@@ -346,12 +518,26 @@ export function activate(ctx: EchoPluginContext) {
   ctx.registerCommand('panel.opened', (args) => {
     pageOpen = args?.active !== false;
     if (pageOpen) onPanelOpened();
-    else login.stop();
+    else {
+      stdLoginVisible = false;
+      login.stop();
+    }
     return null;
   });
 
+  /** 用户点击「立即登录」：此时才在豪华 VIP 板块内出码 */
+  ctx.registerCommand('login-show', () => {
+    stdLoginVisible = true;
+    const phase = login.state.phase;
+    if (phase === 'idle' || phase === 'expired' || phase === 'failed') login.start();
+    publishPanel();
+    return { ok: true };
+  });
+
   ctx.registerCommand('qr-start', () => {
+    stdLoginVisible = true;
     login.start();
+    publishPanel();
     return { ok: true };
   });
 
@@ -365,7 +551,7 @@ export function activate(ctx: EchoPluginContext) {
   ctx.registerCommand('sign-out', () => {
     account = null;
     device = null;
-    lastRun = null;
+    stdLoginVisible = false;
     login.signOut();
     runner.reset();
     void (async () => {
@@ -378,41 +564,61 @@ export function activate(ctx: EchoPluginContext) {
       }
     })();
     void ctx.toast.info('已退出标准版账号');
-    // 退出后若面板仍开着，立刻重新出码
-    if (pageOpen || dialogActive) login.start();
+    // 退出后若面板仍开着，回到「点击立即登录」状态，不自动出码
+    publishPanel();
     return { ok: true };
   });
 
+  /** 豪华 VIP 手动刷新：不受本地每日状态限制 */
   ctx.registerCommand('claim-now', () => {
     if (!hasCredentials(account) || !device) {
-      void ctx.toast.warning('尚未登录，请使用标准版/概念版APP扫码登录');
+      void ctx.toast.warning('标准版尚未登录，请先点击「立即登录」');
       return { ok: false };
     }
     if (runner.running) {
       void ctx.toast.info('正在领取中，请稍候');
       return { ok: false };
     }
-    void runOnce('manual');
+    void runStdOnce('manual', false);
+    return { ok: true };
+  });
+
+  /** 概念 VIP 手动刷新：不受本地每日状态限制 */
+  ctx.registerCommand('concept-claim', () => {
+    if (!hasConceptAuth(conceptAuth)) {
+      void ctx.toast.warning('概念版尚未登录，请先在宿主中登录酷狗账号');
+      return { ok: false };
+    }
+    if (conceptRunner.running) {
+      void ctx.toast.info('正在领取中，请稍候');
+      return { ok: false };
+    }
+    void runConceptOnce('manual', false);
     return { ok: true };
   });
 
   // 调试用：从宿主控制台查看关键状态（QML 不调用）
   ctx.registerCommand('status', () => ({
     version: PLUGIN_VERSION,
-    loggedIn: hasCredentials(account),
-    loginPhase: login.state.phase,
-    phase: runner.result.phase,
-    running: runner.running,
-    lastDay: lastRun ? lastRun.day : '',
+    conceptLoggedIn: hasConceptAuth(conceptAuth),
+    conceptNickname,
+    conceptPhase: conceptRunner.result.phase,
+    conceptRunning: conceptRunner.running,
+    stdLoggedIn: hasCredentials(account),
+    stdLoginVisible,
+    stdPhase: runner.result.phase,
+    stdRunning: runner.running,
+    conceptDay: daily.conceptDay,
+    stdDay: daily.stdDay,
   }));
 
   // ---------- 注册界面 ----------
 
   ctx.ui.registerPage('panel', 'qml/VipPanel.qml');
   ctx.ui.registerTitlebarActionDefinition('open-panel', {
-    title: '自动领豪华VIP',
+    title: '自动领取VIP',
     icon: 'gift',
-    tooltip: '自动领豪华VIP',
+    tooltip: '自动领取VIP',
     defaultPlacement: 'toolbar',
     order: 101,
     onClick: () => {
@@ -424,17 +630,24 @@ export function activate(ctx: EchoPluginContext) {
 
   const ready = (async () => {
     await loadStored();
-    // 已登录就照常跑：流程自带幂等（本周已领 → done，未投放 → skipped），
-    // 不必依赖本地日期标记提前短路
-    scheduleRun('startup', STARTUP_DELAY_MS);
+    await syncConceptAuth();
+    // 启动时按本地每日状态决定是否真的领取：今天领过就什么都不发
+    scheduleConceptRun('startup', STARTUP_DELAY_MS, true);
+    scheduleStdRun('startup', STARTUP_DELAY_MS + STD_STAGGER_MS, true);
+    scheduleMidnight();
   })();
 
-  // 低频复查：天卡每自然周限 1 次，6 小时粒度足够，也不制造请求噪声
+  // 宿主账号切换/续期：重取快照，概念版请求立即跟上新 token
+  ctx.kugou.accountChanged.connect(() => {
+    conceptNickname = '';
+    void syncConceptAuth();
+  });
+
+  // 兜底复查：正常由跨天定时器触发，这里只防宿主休眠导致定时器漂移
   ctx.setTimer('recheck', RECHECK_INTERVAL_MS, true, () => {
     if (disposed || !ctx.active) return;
-    if (!hasCredentials(account) || !device) return;
-    if (runner.running) return;
-    void runOnce('recheck');
+    if (!conceptRunner.running) void runConceptOnce('recheck', true);
+    if (!runner.running) void runStdOnce('recheck', true);
   });
 
   ctx.onDispose(() => {
@@ -444,6 +657,9 @@ export function activate(ctx: EchoPluginContext) {
     for (const finish of Array.from(pendingSleeps)) finish();
     pendingSleeps.clear();
     pageOpen = false;
+    conceptAuth = null;
+    conceptNickname = '';
+    stdLoginVisible = false;
   });
 
   void ready;

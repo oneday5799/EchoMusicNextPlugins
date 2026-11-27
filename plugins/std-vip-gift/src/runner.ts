@@ -29,6 +29,9 @@ import {
 } from './kugou.ts';
 
 export interface Pacing {
+  /** 首次请求前的预热区间（ms）：避免「刚启动/刚登录就立刻打领取接口」的机器特征 */
+  warmupMinMs: number;
+  warmupMaxMs: number;
   /** 档间基础延迟下界（ms） */
   stepMinMs: number;
   /** 档间基础延迟上界（ms） */
@@ -43,13 +46,26 @@ export interface Pacing {
   hesitateProb: number;
   hesitateMinMs: number;
   hesitateMaxMs: number;
+  /** 微停顿概率与区间（ms）：介于档间与最小间隔之间的短停顿 */
+  microPauseProb: number;
+  microPauseMinMs: number;
+  microPauseMaxMs: number;
   /** 任意两次网关请求的最小间隔（ms） */
   minGapMinMs: number;
   minGapMaxMs: number;
+  /** 兑换天卡前的额外「核对」停顿（ms）：真人会先看一眼金币余额 */
+  exchangeMinMs: number;
+  exchangeMaxMs: number;
 }
 
-/** 与 KugouHelper module/_kg_pacing.js 同口径 */
+/**
+ * 与 KugouHelper module/_kg_pacing.js 同口径，并额外叠加两处随机性：
+ *   - 档间基础延迟按 0.6 次幂偏斜，多数集中在区间下段、少数接近上界（比均匀分布更像人）
+ *   - 每档之间独立重抽，不做「第 N 档固定 X 秒」的线性节奏
+ */
 export const DEFAULT_PACING: Pacing = {
+  warmupMinMs: 3000,
+  warmupMaxMs: 9000,
   stepMinMs: 4000,
   stepMaxMs: 8000,
   jitterMaxMs: 2500,
@@ -59,12 +75,19 @@ export const DEFAULT_PACING: Pacing = {
   hesitateProb: 0.2,
   hesitateMinMs: 1500,
   hesitateMaxMs: 5000,
+  microPauseProb: 0.18,
+  microPauseMinMs: 800,
+  microPauseMaxMs: 2600,
   minGapMinMs: 900,
   minGapMaxMs: 2200,
+  exchangeMinMs: 2500,
+  exchangeMaxMs: 7000,
 };
 
 /** 测试用零节奏：不发真实延时，也不抖动 */
 export const INSTANT_PACING: Pacing = {
+  warmupMinMs: 0,
+  warmupMaxMs: 0,
   stepMinMs: 0,
   stepMaxMs: 0,
   jitterMaxMs: 0,
@@ -74,14 +97,21 @@ export const INSTANT_PACING: Pacing = {
   hesitateProb: 0,
   hesitateMinMs: 0,
   hesitateMaxMs: 0,
+  microPauseProb: 0,
+  microPauseMinMs: 0,
+  microPauseMaxMs: 0,
   minGapMinMs: 0,
   minGapMaxMs: 0,
+  exchangeMinMs: 0,
+  exchangeMaxMs: 0,
 };
 
 export interface RunnerDeps {
   send(request: HttpRequest): Promise<HttpResponse>;
   sleep(ms: number): Promise<void>;
   now(): number;
+  /** 随机源：注入以便测试确定性（默认 Math.random） */
+  random?(): number;
   active(): boolean;
   log(message: string): void;
   publish(): void;
@@ -124,7 +154,30 @@ export interface Runner {
   readonly running: boolean;
   /** 用当前凭据运行；凭据缺失时立即返回且不产生请求 */
   runWith(account: StdAccount | null, device: StdDevice | null, reason: string): Promise<RunResult>;
+  /** 从存储恢复上次结果：面板重开时不必重跑就能展示进度 */
+  restore(value: unknown): void;
   reset(): void;
+}
+
+/** 从存储值安全还原上次结果（缺失或损坏时返回 null） */
+export function parseRunResult(value: unknown): RunResult | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  const phase = String(record.phase || 'idle');
+  const known = ['idle', 'checking', 'milestones', 'exchanging', 'done', 'skipped', 'failed'];
+  return {
+    phase: (known.indexOf(phase) >= 0 ? phase : 'idle') as Phase,
+    claimed: record.claimed === true,
+    alreadyClaimed: record.alreadyClaimed === true,
+    done: Math.max(0, Number(record.done) || 0),
+    max: Math.max(1, Number(record.max) || 5),
+    steps: Math.max(0, Number(record.steps) || 0),
+    totalSteps: Math.max(1, Number(record.totalSteps) || 6),
+    coins: Math.max(0, Number(record.coins) || 0),
+    orderNo: String(record.orderNo || ''),
+    message: String(record.message || ''),
+    finishedAt: Number(record.finishedAt) || 0,
+  };
 }
 
 function emptyResult(): RunResult {
@@ -145,14 +198,26 @@ function emptyResult(): RunResult {
 
 export function createRunner(deps: RunnerDeps): Runner {
   const pacing = deps.pacing ?? DEFAULT_PACING;
+  const random = deps.random ?? Math.random;
   let result = emptyResult();
   let running = false;
   let lastGapAt = 0;
+  /** 本轮是否已过预热（预热只在每次运行开头做一次） */
+  let warmed = false;
   /** 在途/排队中的运行：并发触发（启动 + 面板打开 + 手动）合并到同一次，不叠加请求 */
   let activeRun: Promise<RunResult> | null = null;
 
   function randomBetween(min: number, max: number): number {
-    return min + Math.random() * Math.max(0, max - min);
+    return min + random() * Math.max(0, max - min);
+  }
+
+  /**
+   * 偏斜随机：把均匀分布压向区间下段（幂 0.6 使 0.5 分位落在约 0.66 处）。
+   * 真人操作不是均匀分布——多数很快，偶尔拖很久；均匀分布本身就是一种机器特征。
+   */
+  function skewedBetween(min: number, max: number): number {
+    const t = Math.pow(random(), 0.6);
+    return min + t * Math.max(0, max - min);
   }
 
   /** 任意两次网关请求之间的最小间隔 */
@@ -162,16 +227,27 @@ export function createRunner(deps: RunnerDeps): Runner {
     lastGapAt = deps.now();
   }
 
-  /** 档间节奏：基础 4~8s + 0~2.5s 抖动，12% 长停顿，20% 犹豫 */
+  /** 档间节奏：偏斜基础延迟 + 抖动，另有微停顿/长停顿/犹豫三档叠加 */
   async function stepPacing(): Promise<void> {
-    let delay = randomBetween(pacing.stepMinMs, pacing.stepMaxMs);
-    delay += Math.random() * pacing.jitterMaxMs;
-    await deps.sleep(delay);
-    if (Math.random() < pacing.pauseProb) {
-      await deps.sleep(randomBetween(pacing.pauseMinMs, pacing.pauseMaxMs));
-    } else if (Math.random() < pacing.hesitateProb) {
+    await deps.sleep(
+      skewedBetween(pacing.stepMinMs, pacing.stepMaxMs) + random() * pacing.jitterMaxMs,
+    );
+    // 三档互斥，避免一次停顿叠出几分钟
+    if (random() < pacing.pauseProb) {
+      await deps.sleep(skewedBetween(pacing.pauseMinMs, pacing.pauseMaxMs));
+    } else if (random() < pacing.hesitateProb) {
       await deps.sleep(randomBetween(pacing.hesitateMinMs, pacing.hesitateMaxMs));
+    } else if (random() < pacing.microPauseProb) {
+      await deps.sleep(randomBetween(pacing.microPauseMinMs, pacing.microPauseMaxMs));
     }
+  }
+
+  /** 首轮预热：让第一批请求不紧跟插件启动/登录成功 */
+  async function warmup(): Promise<void> {
+    if (warmed) return;
+    warmed = true;
+    const ms = skewedBetween(pacing.warmupMinMs, pacing.warmupMaxMs);
+    if (ms > 0) await deps.sleep(ms);
   }
 
   function publish(phase: Phase, patch?: Partial<RunResult>): void {
@@ -200,7 +276,7 @@ export function createRunner(deps: RunnerDeps): Runner {
   }
 
   async function runFlow(account: StdAccount, device: StdDevice): Promise<RunResult> {
-    // ---- 1. 任务状态与资格 ----
+    // ---- 1. 预热 + 任务状态与资格 ----
     publish('checking', {
       claimed: false,
       alreadyClaimed: false,
@@ -209,6 +285,7 @@ export function createRunner(deps: RunnerDeps): Runner {
       coins: 0,
       orderNo: '',
     });
+    await warmup();
     let task = await fetchTaskState(account, device);
     if (!task.eligible) {
       // 11005 = 账号未投放本活动：重试无意义，直接终态
@@ -320,6 +397,10 @@ export function createRunner(deps: RunnerDeps): Runner {
       coins,
       message: '执行完成，正在领取豪华VIP…',
     });
+    // 兑换前先停一下再重查天卡状态：真人会先核对金币余额再点兑换，
+    // 也避免「最后一档提交成功 → 立刻兑换」这种紧贴的双请求特征
+    const settle = skewedBetween(pacing.exchangeMinMs, pacing.exchangeMaxMs);
+    if (settle > 0) await deps.sleep(settle);
     // 兑换前重查天卡状态：取服务端真实标价，并再确认一次可兑换
     const refreshEnvelope = await request(account, device, (a, d) =>
       buildGiftDetailRequest(a, d, task.giftId),
@@ -381,6 +462,12 @@ export function createRunner(deps: RunnerDeps): Runner {
     get running() {
       return running;
     },
+    restore(value: unknown): void {
+      const restored = parseRunResult(value);
+      if (!restored) return;
+      result = restored;
+      deps.publish();
+    },
     reset(): void {
       result = emptyResult();
       deps.publish();
@@ -389,19 +476,21 @@ export function createRunner(deps: RunnerDeps): Runner {
       // 已在跑（或刚排队）时直接复用同一次运行：返回同一个 Promise，
       // 调用方拿到的是本次运行的真实结果，也不会重复发出任何请求。
       if (activeRun) return activeRun;
+      // 未登录：立刻返回，且不占用 activeRun —— 否则面板每次轮询都会命中在途
+      // Promise，刷新按钮就一直处于 loading 状态。
+      if (!hasCredentials(account) || !device) {
+        publish('skipped', {
+          ...emptyResult(),
+          phase: 'skipped',
+          message: '标准版尚未登录，请点击「立即登录」扫码',
+          finishedAt: deps.now(),
+        });
+        return Promise.resolve(result);
+      }
       const next = (async () => {
         if (!deps.active()) return result;
-        if (!hasCredentials(account) || !device) {
-          // 未登录：重置上次结果，避免面板残留上一次的进度/金币
-          publish('skipped', {
-            ...emptyResult(),
-            phase: 'skipped',
-            message: '尚未登录，请使用标准版/概念版APP扫码登录',
-            finishedAt: deps.now(),
-          });
-          return result;
-        }
         running = true;
+        warmed = false;
         try {
           deps.log('run start: ' + reason);
           return await runFlow(account as StdAccount, device);

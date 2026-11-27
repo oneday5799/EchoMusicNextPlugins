@@ -9,20 +9,27 @@ import EchoMusic.Theme
 // 面板正文：页面（VipPanel）与主窗口弹窗（PanelDialog）共享的内容组件。
 // 数据来自插件 ui.state（entry.ts 发布），操作经插件命令回流到状态机。
 //
-// 两个形态：
-//   - 未登录：展示酷狗扫码登录二维码（服务端下发的 base64 PNG），扫码即自动开跑
-//   - 已登录：展示今日进度、天卡状态与上次结果，并提供「立即领取」「退出登录」
+// 三个板块（自上而下）：
+//   1. 身份信息：概念版 / 标准版两个登录状态标签
+//   2. 概念VIP领取进度：1 次听歌 + 8 次广告 = 9 步，复用宿主登录态
+//   3. 豪华VIP领取进度：5 档里程碑 + 兑换天卡 = 6 步，插件自带标准版扫码
+// 标准版未登录时豪华板块整体置灰，点「立即登录」后才在板块内出码。
 ColumnLayout {
     id: bodyRoot
 
     required property EchoPluginContext plugin
     readonly property var s: plugin.ui.state
-    readonly property bool loggedIn: !!(s && s.loggedIn)
-    readonly property bool running: !!(s && s.running)
-    readonly property string loginPhase: s ? String(s.loginPhase || '') : ''
-    readonly property bool qrVisible: !!s && !!s.loginImage
-    readonly property bool loginBusy: loginPhase === 'registering' || loginPhase === 'authorizing'
-    readonly property string phase: s ? String(s.phase || '') : ''
+
+    readonly property bool conceptLoggedIn: !!(s && s.conceptLoggedIn)
+    readonly property bool stdLoggedIn: !!(s && s.stdLoggedIn)
+    readonly property bool stdLoginVisible: !!(s && s.stdLoginVisible)
+    readonly property string stdLoginPhase: s ? String(s.stdLoginPhase || '') : ''
+    readonly property bool stdQrVisible: !!(s && s.stdLoginImage)
+    readonly property bool stdLoginBusy: stdLoginPhase === "registering" || stdLoginPhase === "authorizing"
+    readonly property string conceptPhase: s ? String(s.conceptPhase || '') : ''
+    readonly property string stdPhase: s ? String(s.stdPhase || '') : ''
+    readonly property bool conceptRunning: !!(s && s.conceptRunning)
+    readonly property bool stdRunning: !!(s && s.stdRunning)
 
     // 弹窗里宿主弹层已显示标题，仅页面显示正文大标题
     property bool showTitle: true
@@ -41,172 +48,77 @@ ColumnLayout {
         bodyRoot.plugin.executeCommand("panel.opened", { active: active });
     }
 
+    // 进度条分段：段数与主题样式在两个板块间完全一致，只有总步数不同
+    component StepBars: RowLayout {
+        id: bars
+        required property int total
+        required property int filled
+        Layout.fillWidth: true
+        spacing: 6
+        Repeater {
+            model: Math.max(1, bars.total)
+            delegate: Rectangle {
+                id: stepBar
+                required property int index
+                Layout.fillWidth: true
+                Layout.preferredHeight: 6
+                radius: 3
+                readonly property bool reached: stepBar.index < bars.filled
+                color: stepBar.reached ? Theme.accent : Theme.colors.mutedSurface
+            }
+        }
+    }
+
+    // 板块右上角的刷新按钮：宿主插件管理页同款（36×36 图标 + 悬浮提示）。
+    // 刷新中时让出图标、改显「spinner + 刷新中」，按钮宽度随之向左延伸，
+    // 避免 spinner 和刷新图标挤在同一个 36px 方块里。
+    component RefreshAction: EchoSoftButton {
+        id: refresh
+        required property string tooltip
+        readonly property string busyLabel: "刷新中"
+        implicitWidth: refresh.loading
+                       ? Math.max(84, Math.ceil(contentItem.implicitWidth + leftPadding + rightPadding))
+                       : 36
+        implicitHeight: 36
+        leftPadding: refresh.loading ? 12 : 0
+        rightPadding: refresh.loading ? 12 : 0
+        glyphSize: 14
+        glyph: refresh.loading ? "" : "refresh"
+        text: refresh.loading ? refresh.busyLabel : ""
+        display: refresh.loading ? AbstractButton.TextBesideIcon : AbstractButton.IconOnly
+        // 基类会按 enabled 压到 0.6：刷新中虽然不可点，但状态文案要保持清晰可读
+        opacity: refresh.loading ? 1 : (refresh.enabled ? 1 : 0.6)
+        Accessible.name: refresh.loading ? refresh.busyLabel : refresh.tooltip
+        EchoToolTip {
+            parent: refresh
+            text: refresh.tooltip
+            requestedVisible: refresh.hovered && refresh.enabled
+        }
+    }
+
     // ---------- 头部 ----------
 
-    RowLayout {
+    // 只有页面形态显示标题；不展示「领取中」等任何状态标签（进度行已表达运行态）
+    Label {
         Layout.fillWidth: true
-        visible: bodyRoot.showTitle || bodyRoot.running
-        spacing: 10
-        Label {
-            Layout.fillWidth: true
-            visible: bodyRoot.showTitle
-            text: "自动领豪华VIP"
-            font: Theme.font(17, Theme.boldWeight)
-            color: Theme.text
-            elide: Text.ElideRight
-        }
-        EchoTag {
-            visible: bodyRoot.running
-            text: "领取中"
-            tone: EchoTag.Accent
-        }
+        visible: bodyRoot.showTitle
+        text: "自动领取VIP"
+        font: Theme.font(17, Theme.boldWeight)
+        color: Theme.text
+        elide: Text.ElideRight
     }
 
-    // ---------- 未登录：扫码登录 ----------
+    // ---------- 身份信息：概念版 / 标准版 ----------
 
     Rectangle {
         Layout.fillWidth: true
-        visible: !bodyRoot.loggedIn
-        implicitHeight: loginBox.implicitHeight + 24
-        radius: Theme.cardRadius
-        color: Theme.colors.card
-        border.color: Theme.colors.subtleBorder
-
-        ColumnLayout {
-            id: loginBox
-            anchors.fill: parent
-            anchors.margins: 12
-            spacing: 10
-
-            Label {
-                Layout.fillWidth: true
-                text: bodyRoot.loginPhase === "waiting"
-                      ? "请用酷狗 APP 扫描二维码"
-                      : bodyRoot.loginPhase === "scanned"
-                        ? "已扫码，请在手机上确认登录"
-                        : bodyRoot.loginPhase === "expired"
-                          ? "二维码已过期"
-                          : bodyRoot.loginPhase === "failed"
-                            ? "二维码加载失败"
-                            : "正在生成登录二维码…"
-                font: Theme.font(13, Theme.semiboldWeight)
-                color: Theme.text
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.Wrap
-            }
-
-            // 二维码：服务端直接下发的 387×387 PNG（data URL）
-            Item {
-                Layout.alignment: Qt.AlignHCenter
-                Layout.preferredWidth: 196
-                Layout.preferredHeight: 196
-                visible: bodyRoot.qrVisible
-
-                Rectangle {
-                    anchors.fill: parent
-                    anchors.margins: -8
-                    radius: Theme.controlRadius
-                    color: "#ffffff"
-                }
-                Image {
-                    id: qrImage
-                    anchors.fill: parent
-                    source: bodyRoot.s ? String(bodyRoot.s.loginImage || "") : ""
-                    fillMode: Image.PreserveAspectFit
-                    smooth: false
-                    asynchronous: true
-                    cache: false
-                }
-                // 过期/失败时压一层遮罩，提示刷新
-                Rectangle {
-                    anchors.fill: parent
-                    visible: bodyRoot.loginPhase === "expired" || bodyRoot.loginPhase === "failed"
-                    radius: Theme.controlRadius
-                    color: Theme.withAlpha("#000000", 0.55)
-                    Label {
-                        anchors.centerIn: parent
-                        text: bodyRoot.loginPhase === "expired" ? "已过期" : "加载失败"
-                        font: Theme.font(13, Theme.semiboldWeight)
-                        color: "#ffffff"
-                    }
-                }
-                // 已扫码待确认：边框脉冲，表明轮询仍在进行
-                Rectangle {
-                    anchors.fill: parent
-                    radius: Theme.controlRadius
-                    color: "transparent"
-                    border.color: Theme.accent
-                    border.width: 2
-                    visible: bodyRoot.loginPhase === "scanned"
-                    // 动画独占 opacity：不再给该属性写常量，避免绑定与动画互相覆盖
-                    SequentialAnimation on opacity {
-                        running: bodyRoot.loginPhase === "scanned"
-                        loops: Animation.Infinite
-                        NumberAnimation { from: 0.75; to: 0.15; duration: 700; easing.type: Easing.InOutQuad }
-                        NumberAnimation { from: 0.15; to: 0.75; duration: 700; easing.type: Easing.InOutQuad }
-                    }
-                }
-            }
-
-            // 无图时（注册/出码阶段）用 spinner 占位
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.alignment: Qt.AlignHCenter
-                visible: !bodyRoot.qrVisible
-                spacing: 8
-                EchoSpinner {
-                    visible: bodyRoot.loginBusy
-                    Layout.preferredWidth: 14
-                    Layout.preferredHeight: 14
-                    color: Theme.secondaryText
-                }
-                Label {
-                    Layout.fillWidth: true
-                    text: bodyRoot.s && bodyRoot.s.loginMessage
-                          ? String(bodyRoot.s.loginMessage)
-                          : "首次使用需要登录：插件使用独立的标准版会话，与宿主账号互不影响"
-                    font: Theme.font(11, Theme.regularWeight)
-                    color: Theme.secondaryText
-                    wrapMode: Text.Wrap
-                    horizontalAlignment: Text.AlignHCenter
-                }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                Item { Layout.fillWidth: true }
-                EchoButton {
-                    text: bodyRoot.loginPhase === "expired" || bodyRoot.loginPhase === "failed"
-                          ? "重新获取"
-                          : "刷新二维码"
-                    accent: bodyRoot.loginPhase === "expired" || bodyRoot.loginPhase === "failed"
-                    loading: bodyRoot.loginBusy
-                    onClicked: bodyRoot.run("qr-start", {})
-                }
-                EchoButton {
-                    visible: bodyRoot.qrVisible
-                    text: "复制链接"
-                    accent: false
-                    onClicked: bodyRoot.run("qr-url", {})
-                }
-                Item { Layout.fillWidth: true }
-            }
-        }
-    }
-
-    // ---------- 已登录：进度与结果 ----------
-
-    Rectangle {
-        Layout.fillWidth: true
-        visible: bodyRoot.loggedIn
-        implicitHeight: accountBox.implicitHeight + 20
+        implicitHeight: identityBox.implicitHeight + 20
         radius: Theme.cardRadius
         color: Theme.colors.card
         border.color: Theme.colors.subtleBorder
 
         RowLayout {
-            id: accountBox
+            id: identityBox
             anchors.fill: parent
             anchors.margins: 10
             spacing: 10
@@ -215,9 +127,27 @@ ColumnLayout {
                 spacing: 4
                 Label {
                     Layout.fillWidth: true
-                    text: bodyRoot.s && bodyRoot.s.nickname
-                          ? String(bodyRoot.s.nickname)
-                          : "酷狗标准版账号"
+                    // 昵称优先取标准版（插件自有会话），未登录时退回概念版（宿主账号）；
+                    // 有昵称时统一附带酷狗 ID，便于用户确认是哪个号
+                    text: {
+                        const s = bodyRoot.s;
+                        let nickname = "";
+                        let userId = "";
+                        if (s && s.stdNickname) {
+                            nickname = String(s.stdNickname);
+                            userId = String(s.stdUserId || "");
+                        } else if (s && s.conceptNickname) {
+                            nickname = String(s.conceptNickname);
+                            userId = String(s.conceptUserId || "");
+                        }
+                        if (nickname) {
+                            return userId ? nickname + " (" + userId + ")" : nickname;
+                        }
+                        if (bodyRoot.conceptLoggedIn && s && s.conceptUserId) {
+                            return "酷狗账号 (" + String(s.conceptUserId) + ")";
+                        }
+                        return "未登录";
+                    }
                     font: Theme.font(13, Theme.semiboldWeight)
                     color: Theme.text
                     elide: Text.ElideRight
@@ -225,26 +155,27 @@ ColumnLayout {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 6
+                    // 概念版：宿主登录态，插件直接复用，不需要额外登录
                     EchoTag {
-                        // 已登录时登录流程早已结束（expired/failed 只属于二维码阶段），
-                        // 直接显示登录态，避免残留上一次出码的失败文案
-                        text: bodyRoot.loggedIn
-                              ? "已登录"
-                              : (bodyRoot.s && bodyRoot.s.loginPhaseLabel
-                                 ? String(bodyRoot.s.loginPhaseLabel)
-                                 : "未登录")
-                        tone: EchoTag.Muted
+                        text: bodyRoot.conceptLoggedIn ? "概念版 · 已登录" : "概念版 · 未登录"
+                        tone: bodyRoot.conceptLoggedIn ? EchoTag.Accent : EchoTag.Muted
                     }
+                    // 标准版：插件自带的独立会话
                     EchoTag {
-                        visible: bodyRoot.loggedIn && bodyRoot.phase === "done"
-                                 && !!bodyRoot.s && bodyRoot.s.claimed === true
-                        text: "已领取"
-                        tone: EchoTag.Accent
+                        text: bodyRoot.stdLoggedIn ? "标准版 · 已登录" : "标准版 · 未登录"
+                        tone: bodyRoot.stdLoggedIn ? EchoTag.Accent : EchoTag.Muted
                     }
                     Item { Layout.fillWidth: true }
                 }
             }
             EchoButton {
+                visible: !bodyRoot.stdLoggedIn
+                text: "立即登录"
+                accent: true
+                onClicked: bodyRoot.run("login-show", {})
+            }
+            EchoButton {
+                visible: bodyRoot.stdLoggedIn
                 text: "退出登录"
                 accent: false
                 onClicked: bodyRoot.run("sign-out", {})
@@ -252,17 +183,19 @@ ColumnLayout {
         }
     }
 
-    // 领取进度：5 档里程碑 + 兑换天卡，共 6 步
+    // ---------- 概念VIP领取进度：1 次听歌 + 8 次广告 = 9 步 ----------
+
     Rectangle {
         Layout.fillWidth: true
-        visible: bodyRoot.loggedIn
-        implicitHeight: progressBox.implicitHeight + 24
+        implicitHeight: conceptBox.implicitHeight + 24
         radius: Theme.cardRadius
         color: Theme.colors.card
         border.color: Theme.colors.subtleBorder
+        // 概念版未登录（宿主未登录或未授权）时整体置灰，与豪华板块同口径
+        opacity: bodyRoot.conceptLoggedIn ? 1 : 0.55
 
         ColumnLayout {
-            id: progressBox
+            id: conceptBox
             anchors.fill: parent
             anchors.margins: 12
             spacing: 10
@@ -271,61 +204,244 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 8
                 Label {
-                    text: "领取进度"
+                    text: "概念VIP领取进度"
                     font: Theme.font(13, Theme.semiboldWeight)
                     color: Theme.text
                 }
-                Item { Layout.fillWidth: true }
+                // 进度标签紧跟标题，右侧只留刷新按钮
                 EchoTag {
+                    Layout.minimumWidth: implicitWidth
                     text: {
                         if (!bodyRoot.s) return "";
-                        const total = Number(bodyRoot.s.totalSteps || 6);
-                        const steps = Math.min(total, Number(bodyRoot.s.steps || 0));
+                        const total = Number(bodyRoot.s.conceptTotalSteps || 9);
+                        const steps = Math.min(total, Number(bodyRoot.s.conceptSteps || 0));
                         return steps + " / " + total;
                     }
                     tone: EchoTag.Muted
                 }
+                Item { Layout.fillWidth: true }
+                RefreshAction {
+                    tooltip: "刷新领取"
+                    loading: bodyRoot.conceptRunning
+                    enabled: !loading && bodyRoot.conceptLoggedIn
+                    onClicked: bodyRoot.run("concept-claim", {})
+                }
             }
 
-            // 六段进度条：前 5 段是里程碑档位，最后一段是兑换天卡
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 6
-                Repeater {
-                    model: Math.max(1, Number(bodyRoot.s && bodyRoot.s.totalSteps
-                                              ? bodyRoot.s.totalSteps : 6))
-                    delegate: Rectangle {
-                        id: stepBar
-                        required property int index
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 6
-                        radius: 3
-                        readonly property bool reached: bodyRoot.s
-                                                        && stepBar.index < Number(bodyRoot.s.steps || 0)
-                        color: stepBar.reached ? Theme.accent : Theme.colors.mutedSurface
-                    }
-                }
+            // 九段进度条：1 次听歌领取 + 8 次看广告领取
+            StepBars {
+                total: Math.max(1, Number(bodyRoot.s && bodyRoot.s.conceptTotalSteps
+                                          ? bodyRoot.s.conceptTotalSteps : 9))
+                filled: Number(bodyRoot.s ? bodyRoot.s.conceptSteps || 0 : 0)
             }
 
             Label {
                 Layout.fillWidth: true
                 text: {
-                    const label = bodyRoot.s && bodyRoot.s.phaseLabel
-                                  ? String(bodyRoot.s.phaseLabel)
+                    if (!bodyRoot.conceptLoggedIn) return "概念版未登录，请先在宿主中登录酷狗账号";
+                    const label = bodyRoot.s && bodyRoot.s.conceptPhaseLabel
+                                  ? String(bodyRoot.s.conceptPhaseLabel)
                                   : "待运行";
-                    const detail = bodyRoot.s ? String(bodyRoot.s.message || "") : "";
+                    const detail = bodyRoot.s ? String(bodyRoot.s.conceptMessage || "") : "";
                     return detail ? label + "：" + detail : label;
                 }
                 font: Theme.font(12, Theme.regularWeight)
-                color: bodyRoot.phase === "failed" ? Theme.colors.warning : Theme.secondaryText
+                color: bodyRoot.conceptPhase === "failed" ? Theme.colors.warning : Theme.secondaryText
                 wrapMode: Text.Wrap
             }
+        }
+    }
 
-            EchoButton {
-                text: bodyRoot.running ? "领取中…" : "立即领取"
-                loading: bodyRoot.running
-                enabled: !bodyRoot.running
-                onClicked: bodyRoot.run("claim-now", {})
+    // ---------- 豪华VIP领取进度：5 档里程碑 + 兑换天卡 = 6 步 ----------
+
+    Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: stdBox.implicitHeight + 24
+        radius: Theme.cardRadius
+        color: Theme.colors.card
+        border.color: Theme.colors.subtleBorder
+        // 标准版未登录：整体置灰（二维码与刷新按钮都在板块内）
+        opacity: bodyRoot.stdLoggedIn || bodyRoot.stdLoginVisible ? 1 : 0.55
+
+        ColumnLayout {
+            id: stdBox
+            anchors.fill: parent
+            anchors.margins: 12
+            spacing: 10
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Label {
+                    text: "豪华VIP领取进度"
+                    font: Theme.font(13, Theme.semiboldWeight)
+                    color: Theme.text
+                }
+                // 进度标签紧跟标题，右侧只留刷新按钮
+                EchoTag {
+                    Layout.minimumWidth: implicitWidth
+                    text: {
+                        if (!bodyRoot.s) return "";
+                        const total = Number(bodyRoot.s.stdTotalSteps || 6);
+                        const steps = Math.min(total, Number(bodyRoot.s.stdSteps || 0));
+                        return steps + " / " + total;
+                    }
+                    tone: EchoTag.Muted
+                }
+                Item { Layout.fillWidth: true }
+                RefreshAction {
+                    tooltip: "刷新领取"
+                    loading: bodyRoot.stdRunning
+                    enabled: !loading && bodyRoot.stdLoggedIn
+                    onClicked: bodyRoot.run("claim-now", {})
+                }
+            }
+
+            // 未登录：点击「立即登录」后才在板块内出码
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: !bodyRoot.stdLoggedIn && bodyRoot.stdLoginVisible
+                spacing: 10
+
+                Label {
+                    Layout.fillWidth: true
+                    text: bodyRoot.stdLoginPhase === "waiting"
+                          ? "请用酷狗 APP 扫描二维码"
+                          : bodyRoot.stdLoginPhase === "scanned"
+                            ? "已扫码，请在手机上确认登录"
+                            : bodyRoot.stdLoginPhase === "expired"
+                              ? "二维码已过期"
+                              : bodyRoot.stdLoginPhase === "failed"
+                                ? "二维码加载失败"
+                                : "正在生成登录二维码…"
+                    font: Theme.font(12, Theme.semiboldWeight)
+                    color: Theme.text
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                }
+
+                // 二维码：服务端直接下发的 387×387 PNG（data URL）
+                Item {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: 176
+                    Layout.preferredHeight: 176
+                    visible: bodyRoot.stdQrVisible
+
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: -8
+                        radius: Theme.controlRadius
+                        color: "#ffffff"
+                    }
+                    Image {
+                        anchors.fill: parent
+                        source: bodyRoot.s ? String(bodyRoot.s.stdLoginImage || "") : ""
+                        fillMode: Image.PreserveAspectFit
+                        smooth: false
+                        asynchronous: true
+                        cache: false
+                    }
+                    // 过期/失败时压一层遮罩，提示刷新
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: bodyRoot.stdLoginPhase === "expired"
+                                 || bodyRoot.stdLoginPhase === "failed"
+                        radius: Theme.controlRadius
+                        color: Theme.withAlpha("#000000", 0.55)
+                        Label {
+                            anchors.centerIn: parent
+                            text: bodyRoot.stdLoginPhase === "expired" ? "已过期" : "加载失败"
+                            font: Theme.font(13, Theme.semiboldWeight)
+                            color: "#ffffff"
+                        }
+                    }
+                    // 已扫码待确认：边框脉冲，表明轮询仍在进行
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: Theme.controlRadius
+                        color: "transparent"
+                        border.color: Theme.accent
+                        border.width: 2
+                        visible: bodyRoot.stdLoginPhase === "scanned"
+                        SequentialAnimation on opacity {
+                            running: bodyRoot.stdLoginPhase === "scanned"
+                            loops: Animation.Infinite
+                            NumberAnimation { from: 0.75; to: 0.15; duration: 700; easing.type: Easing.InOutQuad }
+                            NumberAnimation { from: 0.15; to: 0.75; duration: 700; easing.type: Easing.InOutQuad }
+                        }
+                    }
+                }
+
+                // 无图时（注册/出码阶段）用 spinner 占位
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: !bodyRoot.stdQrVisible
+                    spacing: 8
+                    EchoSpinner {
+                        visible: bodyRoot.stdLoginBusy
+                        Layout.preferredWidth: 14
+                        Layout.preferredHeight: 14
+                        color: Theme.secondaryText
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: bodyRoot.s && bodyRoot.s.stdLoginMessage
+                              ? String(bodyRoot.s.stdLoginMessage)
+                              : "标准版需要单独登录：插件使用独立会话，与宿主账号互不影响"
+                        font: Theme.font(11, Theme.regularWeight)
+                        color: Theme.secondaryText
+                        wrapMode: Text.Wrap
+                        horizontalAlignment: Text.AlignHCenter
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Item { Layout.fillWidth: true }
+                    EchoButton {
+                        text: bodyRoot.stdLoginPhase === "expired" || bodyRoot.stdLoginPhase === "failed"
+                              ? "重新获取"
+                              : "刷新二维码"
+                        accent: bodyRoot.stdLoginPhase === "expired" || bodyRoot.stdLoginPhase === "failed"
+                        loading: bodyRoot.stdLoginBusy
+                        onClicked: bodyRoot.run("qr-start", {})
+                    }
+                    EchoButton {
+                        visible: bodyRoot.stdQrVisible
+                        text: "复制链接"
+                        accent: false
+                        onClicked: bodyRoot.run("qr-url", {})
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+            }
+
+            // 已登录：进度条 + 状态行
+            StepBars {
+                visible: bodyRoot.stdLoggedIn
+                total: Math.max(1, Number(bodyRoot.s && bodyRoot.s.stdTotalSteps
+                                          ? bodyRoot.s.stdTotalSteps : 6))
+                filled: Number(bodyRoot.s ? bodyRoot.s.stdSteps || 0 : 0)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: {
+                    if (!bodyRoot.stdLoggedIn) {
+                        return bodyRoot.stdLoginVisible
+                               ? "扫码登录后自动领取"
+                               : "标准版未登录，点击「立即登录」扫码领取";
+                    }
+                    const label = bodyRoot.s && bodyRoot.s.stdPhaseLabel
+                                  ? String(bodyRoot.s.stdPhaseLabel)
+                                  : "待运行";
+                    const detail = bodyRoot.s ? String(bodyRoot.s.stdMessage || "") : "";
+                    return detail ? label + "：" + detail : label;
+                }
+                font: Theme.font(12, Theme.regularWeight)
+                color: bodyRoot.stdPhase === "failed" ? Theme.colors.warning : Theme.secondaryText
+                wrapMode: Text.Wrap
             }
         }
     }

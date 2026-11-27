@@ -1,0 +1,424 @@
+// 概念版 VIP 领取状态机：1 次听歌领取 + 最多 8 次广告领取 = 9 步。
+//
+// 设计要点（与 runner.ts 的豪华 VIP 状态机同构，便于面板统一渲染）：
+//   - 全部依赖注入（send / sleep / now / random），Node 测试可直接跑真实协议解析
+//   - 内部捕获全部异常，永不向调用链抛出
+//   - 直接使用宿主登录态（ConceptAuth），不需要插件自行扫码
+//   - 节奏对齐 KugouHelper enhanced 结论：广告领取成功间隔 25~35s 随机 + 概率长停顿，
+//     首步前 3~7s 预热，任意两次请求间保留最小间隔
+//   - 串行化：并发触发合并为一次，不叠加请求
+
+import {
+  adClaimDelayMs,
+  buildAdClaimRequest,
+  buildListenClaimRequest,
+  buildVipDetailRequest,
+  CONCEPT_AD_MAX,
+  CONCEPT_TOTAL_STEPS,
+  hasConceptAuth,
+  parseAdClaimResponse,
+  parseListenClaimResponse,
+  parseVipDetailResponse,
+  type ConceptAuth,
+  type ConceptRequest,
+  type VipSnapshot,
+} from './concept.ts';
+import type { HttpResponse } from './kugou.ts';
+
+export interface ConceptPacing {
+  /** 首次领取前的预热区间（ms） */
+  warmupMinMs: number;
+  warmupMaxMs: number;
+  /** 广告领取间隔基础区间（ms） */
+  adMinMs: number;
+  adMaxMs: number;
+  /** 广告间隔之上的长停顿概率与区间（ms） */
+  pauseProb: number;
+  pauseMinMs: number;
+  pauseMaxMs: number;
+  /** 任意两次请求的最小间隔（ms） */
+  minGapMinMs: number;
+  minGapMaxMs: number;
+}
+
+/** 生产节奏：对齐 KugouHelper checkin 的 25~35s 广告间隔 */
+export const DEFAULT_CONCEPT_PACING: ConceptPacing = {
+  warmupMinMs: 3000,
+  warmupMaxMs: 7000,
+  adMinMs: 25_000,
+  adMaxMs: 35_000,
+  pauseProb: 0.12,
+  pauseMinMs: 8000,
+  pauseMaxMs: 20_000,
+  minGapMinMs: 1200,
+  minGapMaxMs: 2800,
+};
+
+/** 测试用零节奏 */
+export const INSTANT_CONCEPT_PACING: ConceptPacing = {
+  warmupMinMs: 0,
+  warmupMaxMs: 0,
+  adMinMs: 0,
+  adMaxMs: 0,
+  pauseProb: 0,
+  pauseMinMs: 0,
+  pauseMaxMs: 0,
+  minGapMinMs: 0,
+  minGapMaxMs: 0,
+};
+
+export type ConceptPhase =
+  'idle' | 'checking' | 'listening' | 'advertising' | 'done' | 'skipped' | 'failed';
+
+export interface ConceptRunResult {
+  phase: ConceptPhase;
+  /** 是否至少领到一次（听歌或广告） */
+  claimed: boolean;
+  /** 今日全部领取项都已完成（听歌已领 + 广告次数用尽） */
+  alreadyClaimed: boolean;
+  /** 已完成步数：1 听歌 + N 次广告 */
+  steps: number;
+  totalSteps: number;
+  /** 本次新增的概念 VIP 天数（按领取前后到期时间差计算，可为 0） */
+  gainDays: number;
+  /** 概念 VIP 当前到期时间（空串 = 未开通） */
+  expiry: string;
+  message: string;
+  finishedAt: number;
+}
+
+export const CONCEPT_PHASE_LABEL: { [key in ConceptPhase]: string } = {
+  idle: '待运行',
+  checking: '检查状态',
+  listening: '听歌领取',
+  advertising: '广告领取',
+  done: '已领取',
+  skipped: '已跳过',
+  failed: '失败',
+};
+
+export interface ConceptRunnerDeps {
+  send(request: ConceptRequest): Promise<HttpResponse>;
+  sleep(ms: number): Promise<void>;
+  now(): number;
+  random(): number;
+  active(): boolean;
+  log(message: string): void;
+  publish(): void;
+  pacing?: ConceptPacing;
+}
+
+export interface ConceptRunner {
+  readonly result: ConceptRunResult;
+  readonly running: boolean;
+  runWith(auth: ConceptAuth | null, reason: string): Promise<ConceptRunResult>;
+  /** 从存储恢复上次结果：面板重开时不必重跑就能展示进度 */
+  restore(value: unknown): void;
+  reset(): void;
+}
+
+/** 从存储值安全还原上次结果（缺失或损坏时回到空结果） */
+export function parseConceptRunResult(value: unknown): ConceptRunResult | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  const phase = String(record.phase || 'idle');
+  const known = ['idle', 'checking', 'listening', 'advertising', 'done', 'skipped', 'failed'];
+  return {
+    phase: (known.indexOf(phase) >= 0 ? phase : 'idle') as ConceptPhase,
+    claimed: record.claimed === true,
+    alreadyClaimed: record.alreadyClaimed === true,
+    steps: Math.min(CONCEPT_TOTAL_STEPS, Math.max(0, Number(record.steps) || 0)),
+    totalSteps: CONCEPT_TOTAL_STEPS,
+    gainDays: Number(record.gainDays) || 0,
+    expiry: String(record.expiry || ''),
+    message: String(record.message || ''),
+    finishedAt: Number(record.finishedAt) || 0,
+  };
+}
+
+function emptyResult(): ConceptRunResult {
+  return {
+    phase: 'idle',
+    claimed: false,
+    alreadyClaimed: false,
+    steps: 0,
+    totalSteps: CONCEPT_TOTAL_STEPS,
+    gainDays: 0,
+    expiry: '',
+    message: '',
+    finishedAt: 0,
+  };
+}
+
+/** 把到期时间解析成毫秒：兼容秒级/毫秒级时间戳与 'YYYY-MM-DD HH:mm:ss' */
+function expiryMs(value: string): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    // 10 位按秒、13 位按毫秒
+    return trimmed.length <= 10 ? num * 1000 : num;
+  }
+  const parsed = Date.parse(trimmed.replace(' ', 'T'));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** 计算本次新增天数：新到期 - 基准到期（基准无效时以当前时间为起点） */
+function gainDaysOf(before: string, after: string, nowMs: number): number {
+  const afterMs = expiryMs(after);
+  if (afterMs === null) return 0;
+  const beforeMs = expiryMs(before);
+  const base = beforeMs === null ? nowMs : beforeMs;
+  return Math.max(0, Math.round(((afterMs - base) / 86_400_000) * 10) / 10);
+}
+
+export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
+  const pacing = deps.pacing || DEFAULT_CONCEPT_PACING;
+  let result = emptyResult();
+  let running = false;
+  let queued: Promise<ConceptRunResult> | null = null;
+  /** 最近一次请求结束时间，用于保证最小间隔 */
+  let lastRequestAt = 0;
+
+  function publish(phase: ConceptPhase, patch?: Partial<ConceptRunResult>): void {
+    result = { ...result, phase, ...(patch || {}) };
+    result.totalSteps = CONCEPT_TOTAL_STEPS;
+    // 领取成功直接满格，避免「已领取但进度条不满」的错觉
+    if (result.claimed && phase === 'done') result.steps = CONCEPT_TOTAL_STEPS;
+    else result.steps = Math.min(CONCEPT_TOTAL_STEPS, Math.max(0, result.steps));
+    deps.publish();
+  }
+
+  /** 带最小间隔的请求：任意两次网关请求之间不出现亚秒级请求簇 */
+  async function request(auth: ConceptAuth, build: () => ConceptRequest): Promise<HttpResponse> {
+    if (lastRequestAt > 0) {
+      const gap =
+        pacing.minGapMinMs + Math.floor(deps.random() * (pacing.minGapMaxMs - pacing.minGapMinMs));
+      const elapsed = deps.now() - lastRequestAt;
+      if (gap > elapsed) await deps.sleep(gap - elapsed);
+    }
+    const response = await deps.send(build());
+    lastRequestAt = deps.now();
+    return response;
+  }
+
+  async function sleepRange(min: number, max: number): Promise<void> {
+    const span = Math.max(0, max - min);
+    const ms = min + Math.floor(deps.random() * span);
+    if (ms > 0) await deps.sleep(ms);
+  }
+
+  async function flow(auth: ConceptAuth | null, reason: string): Promise<ConceptRunResult> {
+    const credentials = auth as ConceptAuth;
+    result = emptyResult();
+    publish('checking', { message: '正在检查状态...' });
+    deps.log('concept run start: ' + reason);
+
+    // ---- 1. 基准快照（用于计算本次新增天数）----
+    let base: VipSnapshot = { concept: '', tvip: '', luxury: '', superVip: '' };
+    try {
+      const snapshotResponse = await request(credentials, () => buildVipDetailRequest(credentials));
+      base = parseVipDetailResponse(snapshotResponse);
+    } catch (error) {
+      // 快照失败不拦流程：领取动作本身有幂等保护
+      deps.log('concept vip detail unavailable: ' + String((error as Error)?.message || error));
+    }
+
+    // ---- 2. 预热 ----
+    await sleepRange(pacing.warmupMinMs, pacing.warmupMaxMs);
+    if (!deps.active()) {
+      publish('skipped', { message: '插件已停用，领取中断', finishedAt: deps.now() });
+      return result;
+    }
+
+    // ---- 3. 听歌领取（第 1 步）----
+    publish('listening', { steps: 0, message: '正在听歌领取...' });
+    let claimed = false;
+    let listenAlready = false;
+    try {
+      const listenResponse = await request(credentials, () => buildListenClaimRequest(credentials));
+      const listen = parseListenClaimResponse(listenResponse);
+      if (listen.ok) {
+        claimed = !listen.already;
+        listenAlready = listen.already;
+        publish('listening', {
+          steps: 1,
+          claimed,
+          message: listen.already ? '听歌领取今日已完成' : '听歌领取成功',
+        });
+      } else {
+        // 听歌失败不中断：广告次数仍可能有效
+        deps.log('concept listen claim failed: ' + listen.message);
+        publish('listening', { steps: 0, message: listen.message });
+      }
+    } catch (error) {
+      deps.log('concept listen claim error: ' + String((error as Error)?.message || error));
+      publish('listening', { steps: 0, message: '听歌领取异常' });
+    }
+
+    if (!deps.active()) {
+      publish('skipped', { message: '插件已停用，领取中断', finishedAt: deps.now() });
+      return result;
+    }
+
+    // ---- 4. 广告领取 ×8（第 2~9 步）----
+    let step = listenAlready || result.steps > 0 ? 1 : 0;
+    let adsDone = 0;
+    let exhausted = false;
+    let failed = false;
+    for (let i = 1; i <= CONCEPT_AD_MAX; i += 1) {
+      if (!deps.active()) break;
+      publish('advertising', {
+        steps: step,
+        message: '正在广告领取（' + i + '/' + CONCEPT_AD_MAX + '）...',
+      });
+      let stop = false;
+      try {
+        const adResponse = await request(credentials, () => buildAdClaimRequest(credentials));
+        const ad = parseAdClaimResponse(adResponse);
+        if (ad.ok && !ad.exhausted) {
+          claimed = true;
+          adsDone += 1;
+          step = Math.min(CONCEPT_TOTAL_STEPS, step + 1);
+          publish('advertising', {
+            steps: step,
+            claimed,
+            message: '广告领取已完成（' + i + '/' + CONCEPT_AD_MAX + '）',
+          });
+        } else if (ad.exhausted) {
+          exhausted = true;
+          step = Math.min(CONCEPT_TOTAL_STEPS, step + 1);
+          publish('advertising', { steps: step, message: ad.message });
+          stop = true;
+        } else {
+          failed = true;
+          publish('advertising', { steps: step, message: ad.message });
+          stop = true;
+        }
+      } catch (error) {
+        failed = true;
+        deps.log('concept ad claim error: ' + String((error as Error)?.message || error));
+        publish('advertising', { steps: step, message: '广告领取异常' });
+        stop = true;
+      }
+      if (stop) break;
+      if (i < CONCEPT_AD_MAX) {
+        // 25~35s 基础间隔 + 概率长停顿（KugouHelper enhanced 同口径）
+        const delay = adClaimDelayMs(deps.random);
+        deps.log('concept ad gap ' + delay + 'ms');
+        await deps.sleep(delay);
+      }
+    }
+
+    // ---- 5. 收尾：查最新到期时间并算增量 ----
+    let after: VipSnapshot = base;
+    try {
+      const finalResponse = await request(credentials, () => buildVipDetailRequest(credentials));
+      after = parseVipDetailResponse(finalResponse);
+    } catch (error) {
+      deps.log('concept vip detail refresh failed: ' + String((error as Error)?.message || error));
+    }
+    const gainDays = gainDaysOf(base.concept, after.concept, deps.now());
+
+    if (claimed) {
+      publish('done', {
+        claimed: true,
+        alreadyClaimed: false,
+        steps: CONCEPT_TOTAL_STEPS,
+        gainDays,
+        expiry: after.concept,
+        message: gainDays > 0 ? '已领取概念 VIP +' + gainDays + ' 天' : '已领取概念 VIP，任务完成',
+        finishedAt: deps.now(),
+      });
+      return result;
+    }
+    if (listenAlready && exhausted) {
+      publish('done', {
+        claimed: false,
+        alreadyClaimed: true,
+        steps: CONCEPT_TOTAL_STEPS,
+        gainDays,
+        expiry: after.concept,
+        message: '今天的概念VIP已经领取过了，不要重复领取',
+        finishedAt: deps.now(),
+      });
+      return result;
+    }
+    if (listenAlready || exhausted) {
+      // 部分完成：听歌已领或广告次数用尽，但仍有未完成项（通常是失败）
+      publish(failed ? 'failed' : 'done', {
+        claimed: false,
+        alreadyClaimed: false,
+        steps: step,
+        gainDays,
+        expiry: after.concept,
+        message: failed ? '部分领取失败，稍后重试' : '今日可领取项已完成',
+        finishedAt: deps.now(),
+      });
+      return result;
+    }
+    publish('failed', {
+      claimed: false,
+      steps: step,
+      gainDays,
+      expiry: after.concept,
+      message: '概念 VIP 领取失败，稍后重试',
+      finishedAt: deps.now(),
+    });
+    return result;
+  }
+
+  return {
+    get result() {
+      return result;
+    },
+    get running() {
+      return running;
+    },
+    runWith(auth: ConceptAuth | null, reason: string): Promise<ConceptRunResult> {
+      // 串行化：并发触发合并到同一轮
+      if (queued) return queued;
+      // 未登录：立刻返回，且不占用 queued —— 否则面板每次轮询都会命中在途
+      // Promise，刷新按钮就一直处于 loading 状态。
+      if (!hasConceptAuth(auth)) {
+        publish('skipped', {
+          ...emptyResult(),
+          phase: 'skipped',
+          message: '概念版尚未登录，请先在宿主中登录酷狗账号',
+          finishedAt: deps.now(),
+        });
+        return Promise.resolve(result);
+      }
+      running = true;
+      lastRequestAt = 0;
+      queued = (async () => {
+        try {
+          return await flow(auth, reason);
+        } catch (error) {
+          deps.log('concept flow crashed: ' + String((error as Error)?.message || error));
+          publish('failed', {
+            message: '领取流程异常：' + String((error as Error)?.message || error),
+            finishedAt: deps.now(),
+          });
+          return result;
+        } finally {
+          running = false;
+          queued = null;
+          deps.publish();
+        }
+      })();
+      return queued;
+    },
+    restore(value: unknown): void {
+      const restored = parseConceptRunResult(value);
+      if (!restored) return;
+      result = restored;
+      deps.publish();
+    },
+    reset(): void {
+      result = emptyResult();
+      lastRequestAt = 0;
+      deps.publish();
+    },
+  };
+}

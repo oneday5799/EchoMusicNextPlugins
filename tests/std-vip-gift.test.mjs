@@ -49,12 +49,49 @@ import {
   VIP_GIFT_ID,
   VIP_TASK_ID,
 } from '../plugins/std-vip-gift/src/kugou.ts';
-import { createRunner, INSTANT_PACING, PHASE_LABEL } from '../plugins/std-vip-gift/src/runner.ts';
+import {
+  createRunner,
+  INSTANT_PACING,
+  PHASE_LABEL,
+  parseRunResult,
+} from '../plugins/std-vip-gift/src/runner.ts';
+import {
+  adClaimDelayMs,
+  buildAdClaimRequest,
+  buildListenClaimRequest,
+  buildVipDetailRequest,
+  conceptSignature,
+  CONCEPT_AD_MAX,
+  CONCEPT_TOTAL_STEPS,
+  hasConceptAuth,
+  normalizeConceptAuth,
+  parseAdClaimResponse,
+  parseConceptAuthHeader,
+  parseListenClaimResponse,
+  parseVipDetailResponse,
+  warmupDelayMs,
+} from '../plugins/std-vip-gift/src/concept.ts';
+import {
+  CONCEPT_PHASE_LABEL,
+  createConceptRunner,
+  INSTANT_CONCEPT_PACING,
+} from '../plugins/std-vip-gift/src/concept-runner.ts';
 import {
   createLoginSession,
   QR_POLL_INTERVAL_MS,
   QR_TTL_MS,
 } from '../plugins/std-vip-gift/src/login.ts';
+import {
+  AUTO_RETRY_GAP_MS,
+  claimedToday,
+  emptyDailyClaim,
+  localDayCode,
+  markAttempt,
+  markClaimed,
+  msUntilNextLocalMidnight,
+  parseDailyClaim,
+  shouldAutoClaim,
+} from '../plugins/std-vip-gift/src/daily.ts';
 
 const STD_MODULUS = BigInt(
   '0x' +
@@ -768,7 +805,7 @@ test('runner short-circuits without credentials and issues no request', async ()
   const result = await runner.runWith(null, DEVICE, 'startup');
   assert.equal(result.phase, 'skipped');
   assert.equal(scripted.requests.length, 0);
-  assert.equal(result.message, '尚未登录，请使用标准版/概念版APP扫码登录');
+  assert.equal(result.message, '标准版尚未登录，请点击「立即登录」扫码');
   // 未登录必须把上一次的结果清空，否则面板会残留旧进度与金币
   assert.equal(result.claimed, false);
   assert.equal(result.alreadyClaimed, false);
@@ -1013,4 +1050,616 @@ test('a stale QR poll never publishes after a new flow starts', async () => {
   if (stalePoll) stalePoll.callback();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(harness.requests.length, before);
+});
+// ==================== 概念版 VIP（复用宿主登录态） ====================
+
+const CONCEPT_HEADER =
+  'token=CTOKEN;userid=88;KUGOU_API_MID=MID8;dfid=DFID8;uuid=UUID8;KUGOU_API_GUID=GUID8';
+
+test('concept auth header parsing mirrors the host Authorization format', () => {
+  const auth = parseConceptAuthHeader(CONCEPT_HEADER);
+  assert.ok(auth);
+  assert.equal(auth.token, 'CTOKEN');
+  assert.equal(auth.userid, '88');
+  assert.equal(auth.mid, 'MID8');
+  assert.equal(auth.dfid, 'DFID8');
+  assert.equal(auth.uuid, 'UUID8');
+  assert.equal(auth.guid, 'GUID8');
+  // 未登录时宿主头里只有设备字段，必须判为不可用
+  assert.equal(parseConceptAuthHeader('dfid=DFID8;mid=MID8'), null);
+  assert.equal(parseConceptAuthHeader(''), null);
+  assert.equal(parseConceptAuthHeader('token=;userid=88'), null);
+  assert.equal(hasConceptAuth(auth), true);
+  assert.equal(hasConceptAuth(null), false);
+});
+
+test('normalizeConceptAuth keeps device fields but requires token and userid', () => {
+  const auth = normalizeConceptAuth({ token: 'T', userid: 9, dfid: 'D', mid: 'M' });
+  assert.equal(auth.token, 'T');
+  assert.equal(auth.userid, '9');
+  assert.equal(auth.dfid, 'D');
+  assert.equal(auth.uuid, '');
+  assert.equal(normalizeConceptAuth({ token: '', userid: '9' }), null);
+  assert.equal(normalizeConceptAuth(null), null);
+});
+
+const CONCEPT_AUTH = {
+  token: 'CTOKEN',
+  userid: '88',
+  dfid: 'DFID8',
+  mid: 'MID8',
+  uuid: 'UUID8',
+  guid: 'GUID8',
+};
+
+test('concept listen request targets the youth endpoint with clientver 10566', () => {
+  const request = buildListenClaimRequest(CONCEPT_AUTH);
+  assert.equal(request.method, 'POST');
+  assert.equal(request.origin, 'gateway');
+  assert.ok(request.url.startsWith('https://gateway.kugou.com/youth/v2/report/listen_song?'));
+  const query = queryOf(request.url);
+  assert.equal(query.get('appid'), '3116');
+  assert.equal(query.get('srcappid'), '2919');
+  assert.equal(query.get('clientver'), '10566');
+  assert.equal(query.get('token'), 'CTOKEN');
+  assert.equal(query.get('userid'), '88');
+  assert.equal(query.get('mid'), 'MID8');
+  assert.equal(query.get('dfid'), 'DFID8');
+  // clienttime 为秒级（10 位），概念版动作族不用毫秒
+  assert.match(String(query.get('clienttime')), /^\d{10}$/);
+  assert.equal(JSON.parse(String(request.body)).mixsongid, '666075191');
+  assert.match(request.headers['User-Agent'], /ReportPlaySongToServerProtocol/);
+  // 签名必须覆盖原始 JSON 体（服务端按 md5(salt+params+body+salt) 校验）
+  const signed = {};
+  for (const [key, value] of query.entries()) {
+    if (key !== 'signature') signed[key] = value;
+  }
+  assert.equal(query.get('signature'), conceptSignature(signed, String(request.body)));
+});
+
+test('concept ad request reports a 30s play window ending now', () => {
+  const nowMs = 1_700_000_000_000;
+  const request = buildAdClaimRequest(CONCEPT_AUTH, nowMs);
+  assert.equal(request.method, 'POST');
+  assert.ok(request.url.startsWith('https://gateway.kugou.com/youth/v1/ad/play_report?'));
+  const query = queryOf(request.url);
+  assert.equal(query.get('appid'), '3116');
+  assert.equal(query.get('clientver'), '11440');
+  const body = JSON.parse(String(request.body));
+  assert.equal(body.ad_id, '12307537187');
+  assert.equal(body.play_end, nowMs);
+  assert.equal(body.play_start, nowMs - 30_000);
+  const signed = {};
+  for (const [key, value] of query.entries()) {
+    if (key !== 'signature') signed[key] = value;
+  }
+  assert.equal(query.get('signature'), conceptSignature(signed, String(request.body)));
+});
+
+test('concept vip detail request reads the concept business line', () => {
+  const request = buildVipDetailRequest(CONCEPT_AUTH);
+  assert.equal(request.method, 'GET');
+  assert.equal(request.origin, 'vip');
+  assert.ok(request.url.startsWith('https://kugouvip.kugou.com/v1/get_union_vip?'));
+  const query = queryOf(request.url);
+  assert.equal(query.get('busi_type'), 'concept');
+  assert.equal(query.get('appid'), '3116');
+  const signed = {};
+  for (const [key, value] of query.entries()) {
+    if (key !== 'signature') signed[key] = value;
+  }
+  assert.equal(query.get('signature'), conceptSignature(signed));
+});
+
+test('concept listen parsing treats 130012 as already claimed, not a failure', () => {
+  assert.deepEqual(parseListenClaimResponse({ ok: true, status: 200, data: { status: 1 } }), {
+    ok: true,
+    already: false,
+    message: '听歌领取成功',
+  });
+  const already = parseListenClaimResponse({
+    ok: true,
+    status: 200,
+    data: { status: 0, error_code: 130012 },
+  });
+  assert.equal(already.ok, true);
+  assert.equal(already.already, true);
+  const failed = parseListenClaimResponse({
+    ok: true,
+    status: 200,
+    data: { status: 0, error_code: 20006 },
+  });
+  assert.equal(failed.ok, false);
+  assert.match(failed.message, /20006/);
+  const transport = parseListenClaimResponse({
+    ok: false,
+    status: 0,
+    data: null,
+    error: 'timeout',
+  });
+  assert.equal(transport.ok, false);
+  assert.match(transport.message, /timeout/);
+});
+
+test('concept ad parsing treats 30002 as an exhausted daily quota', () => {
+  const ok = parseAdClaimResponse({ ok: true, status: 200, data: { status: 1 } });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.exhausted, false);
+  const exhausted = parseAdClaimResponse({
+    ok: true,
+    status: 200,
+    data: { status: 0, error_code: 30002 },
+  });
+  assert.equal(exhausted.ok, true);
+  assert.equal(exhausted.exhausted, true);
+  assert.match(exhausted.message, /次数已用完/);
+  const failed = parseAdClaimResponse({
+    ok: true,
+    status: 200,
+    data: { status: 0, error_code: 50000 },
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.exhausted, false);
+});
+
+test('concept vip detail parsing reads all four product types', () => {
+  const snapshot = parseVipDetailResponse({
+    ok: true,
+    status: 200,
+    data: {
+      status: 1,
+      data: {
+        busi_vip: [
+          { product_type: 'svip', is_vip: 1, vip_end_time: '2026-12-31 23:59:59' },
+          { product_type: 'tvip', is_vip: 1, vip_end_time: '2026-12-10 00:00:00' },
+          { product_type: 'svip', is_vip: 0, vip_end_time: '2020-01-01 00:00:00' },
+        ],
+        vip_type: 6,
+        vip_end_time: '2026-12-20 00:00:00',
+        user_type: 16,
+        su_vip_end_time: '2027-01-20 00:00:00',
+      },
+    },
+  });
+  assert.equal(snapshot.concept, '2026-12-31 23:59:59');
+  assert.equal(snapshot.tvip, '2026-12-10 00:00:00');
+  assert.equal(snapshot.luxury, '2026-12-20 00:00:00');
+  assert.equal(snapshot.superVip, '2027-01-20 00:00:00');
+  // 未开通：全部为空串
+  const empty = parseVipDetailResponse({ ok: true, status: 200, data: { status: 1, data: {} } });
+  assert.deepEqual(empty, { concept: '', tvip: '', luxury: '', superVip: '' });
+  // user_type 不含 bit16 时不判超级 VIP
+  const noSuper = parseVipDetailResponse({
+    ok: true,
+    status: 200,
+    data: { data: { user_type: 8, su_vip_end_time: '2027-01-20 00:00:00' } },
+  });
+  assert.equal(noSuper.superVip, '');
+});
+
+test('concept pacing keeps ad gaps inside the documented 25~35s window', () => {
+  for (let i = 0; i < 200; i += 1) {
+    const delay = adClaimDelayMs(() => Math.random());
+    assert.ok(delay >= 25_000, 'gap below the documented floor: ' + delay);
+    assert.ok(delay <= 35_000 + 20_000, 'gap above the documented ceiling: ' + delay);
+  }
+
+  // 依次喂入固定序列，逐位验证三次抽取的分工：
+  //   第 1 次抽基础区间、第 2 次抽是否长停顿、第 3 次抽长停顿长度
+  const sequence = (values) => {
+    let index = 0;
+    return () => values[index++ % values.length];
+  };
+  // 两端：无长停顿（第 2 次抽 0.99 ≥ 0.12）
+  assert.equal(adClaimDelayMs(sequence([0, 0.99])), 25_000);
+  assert.equal(adClaimDelayMs(sequence([0.999, 0.99])), 25_000 + Math.floor(0.999 * 10_000));
+  // 有长停顿（第 2 次抽 0 < 0.12）：基础 + 8~20s
+  assert.equal(adClaimDelayMs(sequence([0, 0, 0])), 25_000 + 8_000);
+  assert.equal(
+    adClaimDelayMs(sequence([0.999, 0, 0.999])),
+    25_000 + Math.floor(0.999 * 10_000) + 8_000 + Math.floor(0.999 * 12_000),
+  );
+  // 长停顿只在第 2 次抽取命中时发生，且恰好消耗 3 次随机数
+  let calls = 0;
+  adClaimDelayMs(() => {
+    calls += 1;
+    return 0;
+  });
+  assert.equal(calls, 3, 'a long pause must consume a third random draw');
+
+  for (let i = 0; i < 100; i += 1) {
+    const warm = warmupDelayMs(() => Math.random());
+    assert.ok(warm >= 3_000 && warm <= 6_999);
+  }
+  assert.equal(warmupDelayMs(sequence([0])), 3_000);
+  assert.equal(warmupDelayMs(sequence([0.999])), 3_000 + Math.floor(0.999 * 4_000));
+});
+
+test('concept step count is 1 listen + 8 ads', () => {
+  assert.equal(CONCEPT_AD_MAX, 8);
+  assert.equal(CONCEPT_TOTAL_STEPS, 9);
+});
+
+function createConceptHarness(responses) {
+  const scripted = { requests: [], bodies: [] };
+  let index = 0;
+  let clock = 1_700_000_000_000;
+  const runner = createConceptRunner({
+    send: async (request) => {
+      scripted.requests.push(request.url);
+      scripted.bodies.push(String(request.body || ''));
+      const handler = responses[Math.min(index, responses.length - 1)];
+      index += 1;
+      return { ok: true, status: 200, data: handler(request.url, String(request.body || '')) };
+    },
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    now: () => clock,
+    random: () => 0.5,
+    active: () => true,
+    log: () => {},
+    publish: () => {},
+    pacing: INSTANT_CONCEPT_PACING,
+  });
+  return { runner, scripted };
+}
+
+const CONCEPT_BASE_VIP = {
+  status: 1,
+  data: { busi_vip: [{ product_type: 'svip', is_vip: 1, vip_end_time: '2026-12-01 00:00:00' }] },
+};
+
+function conceptVipAfter(days) {
+  const base = Date.parse('2026-12-01T00:00:00');
+  const end = new Date(base + days * 86_400_000);
+  const pad = (n) => String(n).padStart(2, '0');
+  const text =
+    end.getFullYear() +
+    '-' +
+    pad(end.getMonth() + 1) +
+    '-' +
+    pad(end.getDate()) +
+    ' ' +
+    pad(end.getHours()) +
+    ':' +
+    pad(end.getMinutes()) +
+    ':' +
+    pad(end.getSeconds());
+  return {
+    status: 1,
+    data: { busi_vip: [{ product_type: 'svip', is_vip: 1, vip_end_time: text }] },
+  };
+}
+
+test('concept runner short-circuits without host credentials', async () => {
+  const { runner, scripted } = createConceptHarness([() => CONCEPT_BASE_VIP]);
+  const result = await runner.runWith(null, 'startup');
+  assert.equal(result.phase, 'skipped');
+  assert.equal(scripted.requests.length, 0, 'no request may be issued without host login');
+  assert.equal(result.claimed, false);
+  assert.equal(result.steps, 0);
+});
+
+test('concept runner claims the listen step and all eight ads', async () => {
+  const { runner, scripted } = createConceptHarness([
+    () => CONCEPT_BASE_VIP, // 基准快照
+    () => ({ status: 1 }), // 听歌
+    () => ({ status: 1 }), // 广告 ×8
+    () => CONCEPT_BASE_VIP, // 收尾快照
+  ]);
+  const result = await runner.runWith(CONCEPT_AUTH, 'startup');
+  assert.equal(result.phase, 'done');
+  assert.equal(result.claimed, true);
+  assert.equal(result.steps, CONCEPT_TOTAL_STEPS);
+  assert.equal(result.totalSteps, CONCEPT_TOTAL_STEPS);
+  const listens = scripted.requests.filter(
+    (url) => url.indexOf('/youth/v2/report/listen_song') >= 0,
+  );
+  const ads = scripted.requests.filter((url) => url.indexOf('/youth/v1/ad/play_report') >= 0);
+  assert.equal(listens.length, 1);
+  assert.equal(ads.length, 8);
+});
+
+test('concept runner stops the ad loop once the quota is exhausted', async () => {
+  const { runner, scripted } = createConceptHarness([
+    () => CONCEPT_BASE_VIP,
+    () => ({ status: 1 }),
+    () => ({ status: 1 }), // 第 1 次广告成功
+    () => ({ status: 0, error_code: 30002 }), // 第 2 次即用尽
+    () => CONCEPT_BASE_VIP,
+  ]);
+  const result = await runner.runWith(CONCEPT_AUTH, 'startup');
+  assert.equal(result.phase, 'done');
+  assert.equal(result.claimed, true);
+  assert.equal(scripted.requests.filter((url) => url.indexOf('/ad/play_report') >= 0).length, 2);
+});
+
+test('concept runner reports a fully completed day as already claimed', async () => {
+  const { runner } = createConceptHarness([
+    () => CONCEPT_BASE_VIP,
+    () => ({ status: 0, error_code: 130012 }), // 听歌已领
+    () => ({ status: 0, error_code: 30002 }), // 广告用尽
+    () => CONCEPT_BASE_VIP,
+  ]);
+  const result = await runner.runWith(CONCEPT_AUTH, 'startup');
+  assert.equal(result.phase, 'done');
+  assert.equal(result.claimed, false);
+  assert.equal(result.alreadyClaimed, true);
+  assert.equal(result.steps, CONCEPT_TOTAL_STEPS);
+  assert.match(result.message, /不要重复领取/);
+});
+
+test('concept runner keeps the ad loop alive after a listen failure', async () => {
+  const { runner, scripted } = createConceptHarness([
+    () => CONCEPT_BASE_VIP,
+    () => ({ status: 0, error_code: 20006 }), // 听歌失败
+    () => ({ status: 1 }), // 广告仍可领
+    () => CONCEPT_BASE_VIP,
+  ]);
+  const result = await runner.runWith(CONCEPT_AUTH, 'startup');
+  assert.equal(result.claimed, true);
+  assert.ok(scripted.requests.filter((url) => url.indexOf('/ad/play_report') >= 0).length >= 1);
+});
+
+test('concept runner computes the day gain from the two snapshots', async () => {
+  const { runner } = createConceptHarness([
+    () => CONCEPT_BASE_VIP,
+    () => ({ status: 1 }),
+    () => conceptVipAfter(1),
+  ]);
+  const result = await runner.runWith(CONCEPT_AUTH, 'startup');
+  assert.equal(result.claimed, true);
+  assert.equal(result.gainDays, 1);
+  assert.equal(result.expiry, '2026-12-02 00:00:00');
+  assert.match(result.message, /\+1 天/);
+});
+
+test('concept runner serializes concurrent triggers into one flow', async () => {
+  const { runner, scripted } = createConceptHarness([
+    () => CONCEPT_BASE_VIP,
+    () => ({ status: 0, error_code: 130012 }),
+    () => ({ status: 0, error_code: 30002 }),
+    () => CONCEPT_BASE_VIP,
+  ]);
+  const [first, second] = await Promise.all([
+    runner.runWith(CONCEPT_AUTH, 'startup'),
+    runner.runWith(CONCEPT_AUTH, 'panel_open'),
+  ]);
+  assert.equal(first.phase, 'done');
+  assert.equal(second.phase, 'done');
+  assert.equal(scripted.requests.length, 4, 'the second trigger must not duplicate requests');
+});
+
+test('concept runner survives a transport error on every request', async () => {
+  const runner = createConceptRunner({
+    send: async () => ({ ok: false, status: 0, data: null, error: 'offline' }),
+    sleep: async () => {},
+    now: () => 1_700_000_000_000,
+    random: () => 0.5,
+    active: () => true,
+    log: () => {},
+    publish: () => {},
+    pacing: INSTANT_CONCEPT_PACING,
+  });
+  const result = await runner.runWith(CONCEPT_AUTH, 'startup');
+  assert.equal(result.phase, 'failed');
+  assert.equal(result.claimed, false);
+  assert.ok(result.message.length > 0);
+});
+
+test('every concept phase has a Chinese label', () => {
+  for (const phase of [
+    'idle',
+    'checking',
+    'listening',
+    'advertising',
+    'done',
+    'skipped',
+    'failed',
+  ]) {
+    assert.ok(CONCEPT_PHASE_LABEL[phase], 'missing label for ' + phase);
+  }
+});
+
+// ==================== 本地每日领取状态（src/daily.ts） ====================
+
+test('localDayCode uses local calendar day with zero padding', () => {
+  assert.equal(localDayCode(new Date(2026, 0, 5, 0, 0, 0).getTime()), '20260105');
+  assert.equal(localDayCode(new Date(2026, 11, 31, 23, 59, 59).getTime()), '20261231');
+  // 跨本地 0 点即换日
+  assert.equal(localDayCode(new Date(2026, 0, 5, 23, 59, 59).getTime()), '20260105');
+  assert.equal(localDayCode(new Date(2026, 0, 6, 0, 0, 0).getTime()), '20260106');
+});
+
+test('claimedToday only matches the current local day', () => {
+  const today = new Date(2026, 4, 20, 12, 0, 0).getTime();
+  const state = markClaimed(emptyDailyClaim(), 'concept', today);
+  assert.equal(claimedToday(state, 'concept', today), true);
+  assert.equal(claimedToday(state, 'std', today), false);
+  // 次日 0 点后自动失效
+  const tomorrow = new Date(2026, 4, 21, 0, 0, 1).getTime();
+  assert.equal(claimedToday(state, 'concept', tomorrow), false);
+  assert.equal(claimedToday(null, 'concept', today), false);
+});
+
+test('shouldAutoClaim skips the day once claimed and backs off after a failed attempt', () => {
+  const now = new Date(2026, 4, 20, 9, 0, 0).getTime();
+  assert.equal(shouldAutoClaim(emptyDailyClaim(), 'std', now), true);
+  assert.equal(shouldAutoClaim(null, 'std', now), true);
+
+  // 失败后 30 分钟内不再自动尝试
+  const attempted = markAttempt(emptyDailyClaim(), 'std', now);
+  assert.equal(shouldAutoClaim(attempted, 'std', now + 1000), false);
+  assert.equal(shouldAutoClaim(attempted, 'std', now + AUTO_RETRY_GAP_MS - 1), false);
+  assert.equal(shouldAutoClaim(attempted, 'std', now + AUTO_RETRY_GAP_MS), true);
+  // 另一类不受影响
+  assert.equal(shouldAutoClaim(attempted, 'concept', now + 1000), true);
+
+  // 成功后当天不再自动领取
+  const claimed = markClaimed(attempted, 'std', now + AUTO_RETRY_GAP_MS);
+  assert.equal(claimedToday(claimed, 'std', now), true);
+  // 同一天内（即使退避间隔已过）也不再自动领取
+  assert.equal(shouldAutoClaim(claimed, 'std', now + 3600 * 1000), false);
+  const nextDay = new Date(2026, 4, 21, 0, 30, 0).getTime();
+  assert.equal(shouldAutoClaim(claimed, 'std', nextDay), true);
+});
+
+test('markAttempt keeps the claimed day untouched', () => {
+  const now = new Date(2026, 4, 20, 9, 0, 0).getTime();
+  const claimed = markClaimed(emptyDailyClaim(), 'concept', now);
+  const retried = markAttempt(claimed, 'concept', now + 5000);
+  assert.equal(retried.conceptDay, claimed.conceptDay);
+  assert.equal(retried.conceptAttemptAt, now + 5000);
+  assert.equal(claimedToday(retried, 'concept', now), true);
+});
+
+test('msUntilNextLocalMidnight lands on the next local 0:00', () => {
+  const late = new Date(2026, 4, 20, 23, 0, 0).getTime();
+  assert.equal(msUntilNextLocalMidnight(late), 3600 * 1000);
+  const midnight = new Date(2026, 4, 20, 0, 0, 0).getTime();
+  assert.equal(msUntilNextLocalMidnight(midnight), 24 * 3600 * 1000);
+  // 永远为正，避免定时器 0/负值
+  assert.ok(msUntilNextLocalMidnight(new Date(2026, 4, 20, 23, 59, 59, 999).getTime()) >= 1000);
+});
+
+test('parseDailyClaim tolerates missing or corrupted storage values', () => {
+  assert.deepEqual(parseDailyClaim(null), emptyDailyClaim());
+  assert.deepEqual(parseDailyClaim('garbage'), emptyDailyClaim());
+  const parsed = parseDailyClaim({
+    conceptDay: '20260520',
+    stdDay: 20260519,
+    conceptAttemptAt: '123',
+    stdAttemptAt: 'oops',
+  });
+  assert.equal(parsed.conceptDay, '20260520');
+  assert.equal(parsed.stdDay, '20260519');
+  assert.equal(parsed.conceptAttemptAt, 123);
+  assert.equal(parsed.stdAttemptAt, 0);
+});
+
+// ==================== 结果恢复（restore）与未登录短路 ====================
+
+test('parseRunResult rejects non-objects and normalizes unknown values', () => {
+  assert.equal(parseRunResult(null), null);
+  assert.equal(parseRunResult('done'), null);
+  const restored = parseRunResult({
+    phase: 'bogus',
+    claimed: 'yes',
+    done: -3,
+    max: 0,
+    steps: 99,
+    totalSteps: 0,
+    coins: 'x',
+  });
+  assert.equal(restored.phase, 'idle');
+  assert.equal(restored.claimed, false);
+  assert.equal(restored.done, 0);
+  assert.equal(restored.max, 5);
+  assert.equal(restored.totalSteps, 6);
+  assert.equal(restored.coins, 0);
+});
+
+test('std runner restores the last result without issuing requests', async () => {
+  let requests = 0;
+  let published = 0;
+  const runner = createRunner({
+    send: async () => {
+      requests += 1;
+      return { ok: false, status: 0, data: null, error: 'offline' };
+    },
+    sleep: async () => {},
+    now: () => 1_700_000_000_000,
+    active: () => true,
+    log: () => {},
+    publish: () => {
+      published += 1;
+    },
+    pacing: INSTANT_PACING,
+  });
+  runner.restore({
+    phase: 'done',
+    claimed: true,
+    done: 5,
+    max: 5,
+    steps: 6,
+    totalSteps: 6,
+    coins: 3000,
+    message: '已领取 1 天豪华 VIP',
+    finishedAt: 1_700_000_000_000,
+  });
+  assert.equal(runner.result.phase, 'done');
+  assert.equal(runner.result.steps, 6);
+  assert.equal(runner.result.coins, 3000);
+  assert.equal(published, 1);
+  assert.equal(requests, 0);
+  // 损坏值不应覆盖已有结果
+  runner.restore('garbage');
+  assert.equal(runner.result.phase, 'done');
+});
+
+test('std runner returns skipped immediately when unauthenticated without occupying running', async () => {
+  let requests = 0;
+  const runner = createRunner({
+    send: async () => {
+      requests += 1;
+      return { ok: false, status: 0, data: null, error: 'offline' };
+    },
+    sleep: async () => {},
+    now: () => 1_700_000_000_000,
+    active: () => true,
+    log: () => {},
+    publish: () => {},
+    pacing: INSTANT_PACING,
+  });
+  const result = await runner.runWith(null, null, 'panel_open');
+  assert.equal(result.phase, 'skipped');
+  assert.equal(result.claimed, false);
+  // 关键：立即返回且 running 已复位，否则面板刷新按钮会一直转
+  assert.equal(runner.running, false);
+  assert.equal(requests, 0);
+  const again = await runner.runWith(null, null, 'panel_open');
+  assert.equal(again.phase, 'skipped');
+  assert.equal(runner.running, false);
+});
+
+test('concept runner restores the last result and short-circuits when unauthenticated', async () => {
+  let requests = 0;
+  const runner = createConceptRunner({
+    send: async () => {
+      requests += 1;
+      return { ok: false, status: 0, data: null, error: 'offline' };
+    },
+    sleep: async () => {},
+    now: () => 1_700_000_000_000,
+    random: () => 0.5,
+    active: () => true,
+    log: () => {},
+    publish: () => {},
+    pacing: INSTANT_CONCEPT_PACING,
+  });
+  runner.restore({
+    phase: 'done',
+    claimed: true,
+    alreadyClaimed: false,
+    steps: 9,
+    totalSteps: 9,
+    gainDays: 1,
+    expiry: '2026-12-01',
+    message: '已领取概念 VIP +1 天',
+    finishedAt: 1_700_000_000_000,
+  });
+  assert.equal(runner.result.phase, 'done');
+  assert.equal(runner.result.steps, 9);
+  assert.equal(runner.result.expiry, '2026-12-01');
+
+  const result = await runner.runWith(null, 'startup');
+  assert.equal(result.phase, 'skipped');
+  assert.equal(runner.running, false);
+  assert.equal(requests, 0);
+
+  // 损坏值不应覆盖已有结果
+  runner.restore({ phase: 'nope', steps: -1 });
+  assert.equal(runner.result.phase, 'idle');
+  assert.equal(runner.result.steps, 0);
 });
