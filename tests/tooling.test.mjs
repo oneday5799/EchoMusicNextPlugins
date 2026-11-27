@@ -25,6 +25,7 @@ import {
 } from '../packages/tools/index.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { parse } from 'acorn';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 async function author(t) {
@@ -106,6 +107,37 @@ test('manifest compatibility, source-only index and comparator intersections', a
   manifest.requires.features.pop();
   manifest.entry = '../entry.mjs';
   await assert.rejects(validateManifest(manifest), /contained relative path/);
+});
+
+test('ECHO_MINIFY shrinks the entry while keeping the exported activate surface', async (t) => {
+  const { source, output } = await author(t);
+  const plain = await buildPluginArchive(source, output);
+  const plainEntry = await readFile(path.join(output, 'spectrum-visualizer', 'entry.mjs'), 'utf8');
+  const previous = process.env.ECHO_MINIFY;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ECHO_MINIFY;
+    else process.env.ECHO_MINIFY = previous;
+  });
+  process.env.ECHO_MINIFY = '1';
+  const minified = await buildPluginArchive(source, output);
+  const entryFile = path.join(output, 'spectrum-visualizer', 'entry.mjs');
+  const minifiedEntry = await readFile(entryFile, 'utf8');
+  assert.ok(minifiedEntry.length < plainEntry.length);
+  // 仍然是宿主可导入的 ES2016 模块，且 activate 仍以具名导出出现
+  const ast = parse(minifiedEntry, { ecmaVersion: 2016, sourceType: 'module' });
+  assert.ok(
+    ast.body.some(
+      (node) =>
+        node.type === 'ExportNamedDeclaration' &&
+        node.specifiers?.some((value) => value.exported.name === 'activate'),
+    ),
+  );
+  assert.equal((await validatePackage(minified.file)).id, 'spectrum-visualizer');
+  assert.notEqual(minified.sha256, plain.sha256);
+  // 关闭开关后恢复原产物字节，避免污染已发布哈希
+  delete process.env.ECHO_MINIFY;
+  const restored = await buildPluginArchive(source, output);
+  assert.equal(restored.sha256, plain.sha256);
 });
 
 test('echomod is a deterministic validated container and corrupted contents are rejected', async (t) => {

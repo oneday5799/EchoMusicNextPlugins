@@ -261,6 +261,10 @@ export async function buildPackage(source, outputRoot, { version } = {}) {
   const entry = await containedFile(source, config.entry);
   if (!/\.(ts|js|mjs)$/.test(entry)) throw new Error('Author entry must be .ts/.js/.mjs');
   typecheck(entry);
+  // ECHO_MINIFY=1 压缩入口包（标识符改名 + 去空白 + 常量内联）。不是加密：
+  // 宿主必须拿到可执行的 ES 源码，密钥也只能随包下发。默认关闭以保证可读的报错堆栈，
+  // 且未设置时产物字节不变，已有发布的 sha256 不受影响。
+  const minify = process.env.ECHO_MINIFY === '1' || process.env.ECHO_MINIFY === 'true';
   const result = await build({
     entryPoints: [entry],
     bundle: true,
@@ -272,6 +276,7 @@ export async function buildPackage(source, outputRoot, { version } = {}) {
     external: ['echo:plugin-sdk'],
     charset: 'utf8',
     legalComments: 'inline',
+    minify,
     logLevel: 'silent',
   });
   outputRoot = path.resolve(outputRoot);
