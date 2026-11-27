@@ -212,7 +212,15 @@ export function createRunner(deps: RunnerDeps): Runner {
     let task = await fetchTaskState(account, device);
     if (!task.eligible) {
       // 11005 = 账号未投放本活动：重试无意义，直接终态
-      publish('skipped', { claimed: false, message: task.message, finishedAt: deps.now() });
+      publish('skipped', {
+        claimed: false,
+        alreadyClaimed: false,
+        done: 0,
+        coins: 0,
+        orderNo: '',
+        message: task.message,
+        finishedAt: deps.now(),
+      });
       return result;
     }
     publish('checking', {
@@ -234,7 +242,9 @@ export function createRunner(deps: RunnerDeps): Runner {
     }
 
     // ---- 2. 天卡可用性预检（命中显式周/日上限就不白跑里程碑）----
-    const detailEnvelope = await request(account, device, (a, d) => buildGiftDetailRequest(a, d));
+    const detailEnvelope = await request(account, device, (a, d) =>
+      buildGiftDetailRequest(a, d, task.giftId),
+    );
     const detail = parseVipGiftDetail(detailEnvelope);
     if (
       detail.ok &&
@@ -242,8 +252,10 @@ export function createRunner(deps: RunnerDeps): Runner {
     ) {
       publish('skipped', {
         claimed: false,
+        alreadyClaimed: false,
         done: task.done,
         max: task.max,
+        coins: 0,
         message: '当前不可领取（' + describeGiftBlock(detail) + '）',
         finishedAt: deps.now(),
       });
@@ -309,7 +321,9 @@ export function createRunner(deps: RunnerDeps): Runner {
       message: '执行完成，正在领取豪华VIP…',
     });
     // 兑换前重查天卡状态：取服务端真实标价，并再确认一次可兑换
-    const refreshEnvelope = await request(account, device, (a, d) => buildGiftDetailRequest(a, d));
+    const refreshEnvelope = await request(account, device, (a, d) =>
+      buildGiftDetailRequest(a, d, task.giftId),
+    );
     const gift = parseVipGiftDetail(refreshEnvelope);
     if (!gift.ok) {
       publish('failed', { done, max, coins, message: gift.message, finishedAt: deps.now() });
@@ -327,7 +341,7 @@ export function createRunner(deps: RunnerDeps): Runner {
       return result;
     }
     const exchangeEnvelope = await request(account, device, (a, d) =>
-      buildGiftExchangeRequest(a, d, gift.coins),
+      buildGiftExchangeRequest(a, d, gift.coins, task.giftId),
     );
     const exchange = parseExchangeResponse(exchangeEnvelope);
     if (!exchange.ok) {
@@ -378,8 +392,10 @@ export function createRunner(deps: RunnerDeps): Runner {
       const next = (async () => {
         if (!deps.active()) return result;
         if (!hasCredentials(account) || !device) {
+          // 未登录：重置上次结果，避免面板残留上一次的进度/金币
           publish('skipped', {
-            claimed: false,
+            ...emptyResult(),
+            phase: 'skipped',
             message: '尚未登录，请使用标准版/概念版APP扫码登录',
             finishedAt: deps.now(),
           });

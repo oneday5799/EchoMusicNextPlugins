@@ -587,13 +587,6 @@ export function base64Decode(text: string): number[] {
   return out;
 }
 
-/** 十六进制串转字节数组 */
-export function hexToBytes(hex: string): number[] {
-  const out: number[] = [];
-  for (let i = 0; i + 1 < hex.length; i += 2) out.push(parseInt(hex.slice(i, i + 2), 16));
-  return out;
-}
-
 /** 字节数组转小写十六进制串 */
 export function bytesToHex(bytes: number[]): string {
   let hex = '';

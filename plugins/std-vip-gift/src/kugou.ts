@@ -11,7 +11,6 @@
 //   - 签名 = md5(salt + 升序"k=v"拼接 + [POST 原始 JSON 体] + salt)
 
 import {
-  base64Decode,
   base64Encode,
   bytesToHex,
   decryptRegistrationBody,
@@ -582,13 +581,14 @@ export function buildGiftExchangeRequest(
   account: StdAccount,
   device: StdDevice,
   coins: number,
+  giftId: number = VIP_GIFT_ID,
 ): HttpRequest {
   return buildCoinRequest({
     account,
     device,
     path: '/gift/excharge',
     params: { source: '71', appver: '1070' },
-    body: { gift_id: VIP_GIFT_ID, coins: Math.floor(coins) || 0, ad_claim: 1, taskid: VIP_TASK_ID },
+    body: { gift_id: giftId, coins: Math.floor(coins) || 0, ad_claim: 1, taskid: VIP_TASK_ID },
   });
 }
 
@@ -601,12 +601,17 @@ export function buildTaskInfoRequest(account: StdAccount, device: StdDevice): Ht
   });
 }
 
-export function buildGiftDetailRequest(account: StdAccount, device: StdDevice): HttpRequest {
+/** 礼品详情：giftId 取 /task/info 下发的商品 ID，避免服务端换商品后查错对象 */
+export function buildGiftDetailRequest(
+  account: StdAccount,
+  device: StdDevice,
+  giftId: number = VIP_GIFT_ID,
+): HttpRequest {
   return buildCoinRequest({
     account,
     device,
     path: '/gift/detail',
-    params: { gift_id: String(VIP_GIFT_ID) },
+    params: { gift_id: String(giftId) },
   });
 }
 
@@ -808,5 +813,3 @@ export function hasCredentials(account: StdAccount | null): boolean {
 export function deviceFromGuid(guid: string, dfid: string): StdDevice {
   return { guid, mid: midFromGuid(guid), dfid, uuid: guid };
 }
-
-export { base64Decode, midFromGuid, midFromToken };

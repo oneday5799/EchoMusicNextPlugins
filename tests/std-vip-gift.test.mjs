@@ -326,6 +326,12 @@ test('gift detail request queries the configured gift id', () => {
   const account = { token: 'TOKEN', userid: '42', nickname: 'n', avatar: '' };
   const query = queryOf(buildGiftDetailRequest(account, device).url);
   assert.equal(query.get('gift_id'), String(VIP_GIFT_ID));
+  // 服务端换商品时，查询与兑换都必须跟随 /task/info 下发的 gift_id
+  assert.equal(queryOf(buildGiftDetailRequest(account, device, 9999).url).get('gift_id'), '9999');
+  assert.equal(
+    JSON.parse(buildGiftExchangeRequest(account, device, 5000, 9999).body).gift_id,
+    9999,
+  );
 });
 
 test('submit and read families use distinct user agents', () => {
@@ -763,6 +769,28 @@ test('runner short-circuits without credentials and issues no request', async ()
   assert.equal(result.phase, 'skipped');
   assert.equal(scripted.requests.length, 0);
   assert.equal(result.message, '尚未登录，请使用标准版/概念版APP扫码登录');
+  // 未登录必须把上一次的结果清空，否则面板会残留旧进度与金币
+  assert.equal(result.claimed, false);
+  assert.equal(result.alreadyClaimed, false);
+  assert.equal(result.coins, 0);
+  assert.equal(result.done, 0);
+  assert.equal(result.steps, 0);
+});
+
+test('a later skip clears the claimed flags left by a previous run', async () => {
+  const { runner } = createHarness([
+    () => taskState(5, 2, 'ORD9'),
+    () => ({ status: 0, errcode: 11005, error: '' }),
+  ]);
+  const first = await runner.runWith(ACCOUNT, DEVICE, 'startup');
+  assert.equal(first.claimed, true);
+  assert.equal(first.steps, 6);
+  const second = await runner.runWith(ACCOUNT, DEVICE, 'manual');
+  assert.equal(second.phase, 'skipped');
+  assert.equal(second.claimed, false, 'stale claimed flag must not survive a skip');
+  assert.equal(second.alreadyClaimed, false);
+  assert.equal(second.steps, 0);
+  assert.equal(second.done, 0);
 });
 
 test('runner serializes concurrent runs into one flow', async () => {

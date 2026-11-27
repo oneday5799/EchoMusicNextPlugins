@@ -226,9 +226,13 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 6
                     EchoTag {
-                        text: bodyRoot.s && bodyRoot.s.loginPhaseLabel
-                              ? String(bodyRoot.s.loginPhaseLabel)
-                              : "已登录"
+                        // 已登录时登录流程早已结束（expired/failed 只属于二维码阶段），
+                        // 直接显示登录态，避免残留上一次出码的失败文案
+                        text: bodyRoot.loggedIn
+                              ? "已登录"
+                              : (bodyRoot.s && bodyRoot.s.loginPhaseLabel
+                                 ? String(bodyRoot.s.loginPhaseLabel)
+                                 : "未登录")
                         tone: EchoTag.Muted
                     }
                     EchoTag {
