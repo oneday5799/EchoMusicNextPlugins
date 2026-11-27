@@ -66,6 +66,7 @@ import {
   CONCEPT_AD_MAX,
   CONCEPT_TOTAL_STEPS,
   hasConceptAuth,
+  isVipActive,
   normalizeConceptAuth,
   parseAdClaimResponse,
   parseConceptAuthHeader,
@@ -73,6 +74,7 @@ import {
   parseListenClaimResponse,
   parseUpgradeResponse,
   parseVipDetailResponse,
+  parseVipExpiryMs,
   todayDayString,
   warmupDelayMs,
 } from '../plugins/std-vip-gift/src/concept.ts';
@@ -528,6 +530,46 @@ test('task info parsing reads gift exchange status and order number', () => {
   assert.equal(state.giftId, 3518);
 });
 
+test('task info parsing prefers the state-side max_done_count', () => {
+  // 参考 _std_coin.js 读的是 state.max_done_count ?? profile.max_done_count；
+  // 只回 state 时不能回落到默认 5 而取错第 5 档 extra_gift。
+  const fromState = parseVipTaskInfo({
+    ok: true,
+    status: 200,
+    errcode: 0,
+    error: '',
+    data: {
+      state: {
+        done_count: 5,
+        max_done_count: 6,
+        awards: [
+          { coins: 1000 },
+          { coins: 1000 },
+          { coins: 1000 },
+          { coins: 1000 },
+          { coins: 1000 },
+          { extra_gift: { gift_id: 4242, exchange_status: 1, exchange_order_no: 'ORD6' } },
+        ],
+      },
+      profile: {},
+    },
+  });
+  assert.equal(fromState.max, 6);
+  assert.equal(fromState.giftId, 4242);
+  assert.equal(fromState.exchangeStatus, 1);
+  assert.equal(fromState.orderNo, 'ORD6');
+
+  // 两侧都缺省时仍回落到 5
+  const fallback = parseVipTaskInfo({
+    ok: true,
+    status: 200,
+    errcode: 0,
+    error: '',
+    data: { state: { done_count: 1, awards: [{ coins: 1000 }] }, profile: {} },
+  });
+  assert.equal(fallback.max, 5);
+});
+
 test('gift detail parsing surfaces every documented block reason', () => {
   const blocked = parseVipGiftDetail({
     ok: true,
@@ -672,6 +714,35 @@ test('runner stops immediately when the account is not targeted (11005)', async 
   assert.equal(result.claimed, false);
   assert.equal(result.message, '该账号暂无领取资格');
   assert.equal(scripted.requests.length, 1, 'must not retry or continue');
+});
+
+test('std runner drops an in-flight run after sign-out and frees the run slot', async () => {
+  // 退出登录会调用 runner.reset()：在途流程必须立刻收口，
+  // 且运行标记要就地释放，否则重新登录后永远卡在 running。
+  const scripted = { requests: [] };
+  let runner = null;
+  runner = createRunner({
+    send: async (request) => {
+      scripted.requests.push(request.url);
+      if (scripted.requests.length === 1) runner.reset();
+      return { ok: true, status: 200, data: taskState(5, 2, 'ORD1') };
+    },
+    sleep: async () => {},
+    now: () => 1_700_000_000_000,
+    random: () => 0.5,
+    active: () => true,
+    log: () => {},
+    publish: () => {},
+    pacing: INSTANT_PACING,
+  });
+  const result = await runner.runWith(ACCOUNT, DEVICE, 'startup');
+  assert.ok(scripted.requests.length <= 1, 'must stop after the stale session is reset');
+  assert.equal(result.claimed, false);
+  assert.equal(runner.running, false, 'reset() must release the run slot');
+  // 新会话可以立即开始自己的领取
+  const again = await runner.runWith(ACCOUNT, DEVICE, 'login');
+  assert.equal(again.phase, 'done');
+  assert.equal(again.alreadyClaimed, true);
 });
 
 test('runner reports an already-claimed week without touching milestones', async () => {
@@ -1208,38 +1279,146 @@ test('concept ad parsing treats 30002 as an exhausted daily quota', () => {
   assert.equal(failed.exhausted, false);
 });
 
-test('concept vip detail parsing reads all four product types', () => {
-  const snapshot = parseVipDetailResponse({
-    ok: true,
-    status: 200,
-    data: {
-      status: 1,
+test('concept vip detail ignores records that already expired', () => {
+  const now = new Date(2026, 4, 20, 12, 0, 0).getTime();
+  // is_vip=1 但到期时间已过：不能当作当前持有（参考 vipSummary 的 isActive 口径）
+  const snapshot = parseVipDetailResponse(
+    {
+      ok: true,
+      status: 200,
       data: {
-        busi_vip: [
-          { product_type: 'svip', is_vip: 1, vip_end_time: '2026-12-31 23:59:59' },
-          { product_type: 'tvip', is_vip: 1, vip_end_time: '2026-12-10 00:00:00' },
-          { product_type: 'svip', is_vip: 0, vip_end_time: '2020-01-01 00:00:00' },
-        ],
-        vip_type: 6,
-        vip_end_time: '2026-12-20 00:00:00',
-        user_type: 16,
-        su_vip_end_time: '2027-01-20 00:00:00',
+        status: 1,
+        data: {
+          busi_vip: [
+            { product_type: 'svip', is_vip: 1, vip_end_time: '2026-01-01 00:00:00' },
+            { product_type: 'tvip', is_vip: 1, vip_end_time: '2026-05-19 00:00:00' },
+          ],
+          vip_type: 6,
+          vip_end_time: '2026-02-01 00:00:00',
+          user_type: 16,
+          su_vip_end_time: '2026-03-01 00:00:00',
+        },
       },
     },
-  });
+    now,
+  );
+  assert.deepEqual(snapshot, { concept: '', tvip: '', luxury: '', superVip: '' });
+
+  // 同一份数据在「到期时间还没到」的时钟下仍然有效
+  const early = parseVipDetailResponse(
+    {
+      ok: true,
+      status: 200,
+      data: {
+        data: {
+          busi_vip: [{ product_type: 'svip', is_vip: 1, vip_end_time: '2026-01-01 00:00:00' }],
+          vip_type: 6,
+          vip_end_time: '2026-02-01 00:00:00',
+          user_type: 16,
+          su_vip_end_time: '2026-03-01 00:00:00',
+        },
+      },
+    },
+    new Date(2025, 11, 1, 0, 0, 0).getTime(),
+  );
+  assert.equal(early.concept, '2026-01-01 00:00:00');
+  assert.equal(early.luxury, '2026-02-01 00:00:00');
+  assert.equal(early.superVip, '2026-03-01 00:00:00');
+});
+
+test('vip expiry helpers accept seconds, milliseconds and text dates', () => {
+  assert.equal(parseVipExpiryMs('1767225600'), 1_767_225_600_000);
+  assert.equal(parseVipExpiryMs('1767225600000'), 1_767_225_600_000);
+  assert.equal(parseVipExpiryMs('2026-01-01 00:00:00'), Date.parse('2026-01-01T00:00:00'));
+  assert.equal(parseVipExpiryMs(''), null);
+  assert.equal(parseVipExpiryMs('not-a-date'), null);
+  assert.equal(parseVipExpiryMs(undefined), null);
+
+  const now = 1_767_225_600_000;
+  assert.equal(isVipActive('1767225601', now), true);
+  assert.equal(isVipActive('1767225599', now), false);
+  assert.equal(isVipActive('', now), false);
+});
+
+test('concept gain treats an expired baseline as "start from now"', async () => {
+  // 基准快照是一条已过期的 is_vip=1 记录：基准必须被视为空，增量按当前时间算，
+  // 而不是拿陈旧的过期日当起点把 gainDays 算成几百天。
+  const now = 1_700_000_000_000; // 2023-11-14
+  const expiredBase = {
+    status: 1,
+    data: { busi_vip: [{ product_type: 'svip', is_vip: 1, vip_end_time: '2023-01-01 00:00:00' }] },
+  };
+  const after = new Date(now + 86_400_000);
+  const pad = (n) => String(n).padStart(2, '0');
+  const afterText =
+    after.getFullYear() +
+    '-' +
+    pad(after.getMonth() + 1) +
+    '-' +
+    pad(after.getDate()) +
+    ' ' +
+    pad(after.getHours()) +
+    ':' +
+    pad(after.getMinutes()) +
+    ':' +
+    pad(after.getSeconds());
+  const afterVip = {
+    status: 1,
+    data: { busi_vip: [{ product_type: 'svip', is_vip: 1, vip_end_time: afterText }] },
+  };
+  const { runner } = createConceptHarness([
+    () => expiredBase,
+    () => ({ status: 1 }),
+    () => afterVip,
+  ]);
+  const result = await runner.runWith(CONCEPT_AUTH, 'startup');
+  assert.equal(result.claimed, true);
+  assert.equal(result.gainDays, 1, 'expired baseline must not inflate the gain');
+});
+
+test('concept vip detail parsing reads all four product types', () => {
+  // 固定时钟：默认 nowMs=Date.now() 会让夹具里的未来日期随时间推移变成「已过期」
+  const now = new Date(2026, 0, 1, 0, 0, 0).getTime();
+  const snapshot = parseVipDetailResponse(
+    {
+      ok: true,
+      status: 200,
+      data: {
+        status: 1,
+        data: {
+          busi_vip: [
+            { product_type: 'svip', is_vip: 1, vip_end_time: '2026-12-31 23:59:59' },
+            { product_type: 'tvip', is_vip: 1, vip_end_time: '2026-12-10 00:00:00' },
+            { product_type: 'svip', is_vip: 0, vip_end_time: '2020-01-01 00:00:00' },
+          ],
+          vip_type: 6,
+          vip_end_time: '2026-12-20 00:00:00',
+          user_type: 16,
+          su_vip_end_time: '2027-01-20 00:00:00',
+        },
+      },
+    },
+    now,
+  );
   assert.equal(snapshot.concept, '2026-12-31 23:59:59');
   assert.equal(snapshot.tvip, '2026-12-10 00:00:00');
   assert.equal(snapshot.luxury, '2026-12-20 00:00:00');
   assert.equal(snapshot.superVip, '2027-01-20 00:00:00');
   // 未开通：全部为空串
-  const empty = parseVipDetailResponse({ ok: true, status: 200, data: { status: 1, data: {} } });
+  const empty = parseVipDetailResponse(
+    { ok: true, status: 200, data: { status: 1, data: {} } },
+    now,
+  );
   assert.deepEqual(empty, { concept: '', tvip: '', luxury: '', superVip: '' });
   // user_type 不含 bit16 时不判超级 VIP
-  const noSuper = parseVipDetailResponse({
-    ok: true,
-    status: 200,
-    data: { data: { user_type: 8, su_vip_end_time: '2027-01-20 00:00:00' } },
-  });
+  const noSuper = parseVipDetailResponse(
+    {
+      ok: true,
+      status: 200,
+      data: { data: { user_type: 8, su_vip_end_time: '2027-01-20 00:00:00' } },
+    },
+    now,
+  );
   assert.equal(noSuper.superVip, '');
 });
 
@@ -1379,6 +1558,40 @@ test('concept runner stops the ad loop once the quota is exhausted', async () =>
   assert.equal(result.phase, 'done');
   assert.equal(result.claimed, true);
   assert.equal(scripted.requests.filter((url) => url.indexOf('/ad/play_report') >= 0).length, 2);
+});
+
+test('concept runner abandons an in-flight run after an account switch', async () => {
+  // 换号时 entry 会调用 conceptRunner.reset()：在途流程必须立刻收口，
+  // 不能继续用旧账号 token 把剩余 8 次广告领完，也不能把旧进度写回面板。
+  const scripted = { requests: [] };
+  let runner = null;
+  let publishCount = 0;
+  runner = createConceptRunner({
+    send: async (request) => {
+      scripted.requests.push(request.url);
+      if (scripted.requests.length === 2) {
+        // 第二次请求（听歌领取）返回前模拟「宿主账号已切换」
+        runner.reset();
+      }
+      return { ok: true, status: 200, data: { status: 1 } };
+    },
+    sleep: async () => {},
+    now: () => 1_700_000_000_000,
+    random: () => 0.5,
+    active: () => true,
+    log: () => {},
+    publish: () => {
+      publishCount += 1;
+    },
+    pacing: INSTANT_CONCEPT_PACING,
+  });
+  const result = await runner.runWith(CONCEPT_AUTH, 'startup');
+  assert.ok(scripted.requests.length <= 2, 'must stop issuing requests with the stale token');
+  assert.equal(result.claimed, false);
+  assert.equal(result.phase, 'idle', 'stale run must not publish a result');
+  // reset() 释放了运行标记：新账号可以立即开始自己的领取
+  assert.equal(runner.running, false);
+  assert.ok(publishCount > 0, 'reset() itself still publishes the cleared state');
 });
 
 test('concept runner reports a fully completed day as already claimed', async () => {
@@ -1790,6 +2003,9 @@ test('concept runner reports bonus-only claims without marking quota steps compl
   assert.equal(result.phase, 'done');
   assert.equal(result.claimed, true);
   assert.equal(result.alreadyClaimed, false);
+  // 听歌已领（1 步）+ 广告配额用尽（1 步）= 2；bonus 不占 9 步配额，不能显示满格
+  assert.equal(result.steps, 2);
+  assert.ok(result.steps < CONCEPT_TOTAL_STEPS, 'bonus-only claim must not fill the quota bar');
   assert.ok(call >= 4, 'listen + ad + day vip + upgrade should all be attempted');
 });
 
@@ -1893,6 +2109,18 @@ test('backoff timer does not carry over to a different account', () => {
   assert.equal(shouldAutoClaim(state, 'std', now + 1000, '111'), false);
   // B 号换号后不受 A 号的退避影响
   assert.equal(shouldAutoClaim(state, 'std', now + 1000, '222'), true);
+});
+
+test('empty userid never becomes a wildcard daily owner', () => {
+  // 空串 owner 会被 claimedToday 当成「同账号」，一条无主记录就会挡住所有账号。
+  const now = new Date(2026, 4, 20, 9, 0, 0).getTime();
+  const state = markClaimed(emptyDailyClaim(), 'concept', now, '');
+  assert.equal(state.conceptUser, '', 'empty userid must not be written as an owner');
+  assert.equal(claimedToday(state, 'concept', now, '999'), true, 'legacy semantics still apply');
+  // 但下一次带真实 userid 的写入会补上归属
+  const owned = markClaimed(state, 'concept', now, '999');
+  assert.equal(owned.conceptUser, '999');
+  assert.equal(claimedToday(owned, 'concept', now, '111'), false);
 });
 
 test('legacy stored state without owner fields stays usable', () => {

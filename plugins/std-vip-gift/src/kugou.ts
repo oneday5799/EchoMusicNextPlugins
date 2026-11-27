@@ -686,7 +686,13 @@ export function parseVipTaskInfo(envelope: CoinEnvelope): VipTaskState {
   const state = asRecord(envelope.data.state);
   const profile = asRecord(envelope.data.profile);
   const done = Math.floor(asNumber(pick(state, ['done_count'], 0), 0));
-  const max = Math.floor(asNumber(pick(profile, ['max_done_count'], 5), 5)) || 5;
+  // 上限优先读 state（参考 _std_coin.js: `st.max_done_count ?? prof.max_done_count`）：
+  // 真实响应两侧都是 5，但只认 profile 会在服务端只回 state 时回落到默认值，
+  // 导致第 5 档 extra_gift（giftId/exchangeStatus）取错位置。
+  const max =
+    Math.floor(
+      asNumber(pick(state, ['max_done_count'], pick(profile, ['max_done_count'], 5)), 5),
+    ) || 5;
   const awards = Array.isArray(state.awards) ? state.awards : [];
   const unitCoins =
     Math.floor(asNumber(pick(awards[0], ['coins'], 1000), 1000)) > 0

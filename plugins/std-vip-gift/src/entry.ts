@@ -103,6 +103,16 @@ export function activate(ctx: EchoPluginContext) {
   /** 本地每日领取状态：跨天自动失效 */
   let daily: DailyClaimState = emptyDailyClaim();
   const pendingSleeps = new Set<() => void>();
+  /**
+   * 身份代际：概念版换号、标准版退出/重新登录时自增。
+   * runner.reset() 只保证旧流程不再发请求，但它的 Promise 仍会 resolve（返回共享的
+   * result 对象）；同一账号重新登录时 userid 比对无法区分新旧流程，这里用代际兜底，
+   * 避免把新流程的部分结果当成旧流程的完成结果落盘或弹提示。
+   */
+  let conceptEpoch = 0;
+  let stdEpoch = 0;
+  /** 概念版登录态是否已同步过：区分「启动首次同步」与「运行期换号」 */
+  let conceptSynced = false;
 
   // ---------- 传输层 ----------
 
@@ -190,6 +200,8 @@ export function activate(ctx: EchoPluginContext) {
     log: (message) => console.info('[std-vip-gift] ' + message),
     publish: () => publishPanel(),
     onAuthorized: (authorizedAccount, authorizedDevice) => {
+      // 扫码可能换了账号：身份代际自增，在途的旧会话结果不得再落盘
+      if (!account || account.userid !== authorizedAccount.userid) stdEpoch += 1;
       account = authorizedAccount;
       device = authorizedDevice;
       stdLoginVisible = false;
@@ -311,7 +323,8 @@ export function activate(ctx: EchoPluginContext) {
       const snapshot = await awaitOperation(ctx.kugou.authSnapshot());
       const header = String(snapshot?.Authorization || '');
       const revision = String(snapshot?.revision || '');
-      if (revision === conceptRevision && conceptAuth) return;
+      // 昵称为空时也允许重取：首次加载失败后不能在本次会话内永久放弃
+      if (revision === conceptRevision && conceptAuth && conceptNickname) return;
       conceptRevision = revision;
       const previousUserId = conceptAuth ? conceptAuth.userid : '';
       conceptAuth = parseConceptAuthHeader(header);
@@ -319,10 +332,19 @@ export function activate(ctx: EchoPluginContext) {
       const switched = !conceptAuth || conceptAuth.userid !== previousUserId;
       if (switched) {
         conceptNickname = '';
+        // 身份代际自增：让在途的旧流程结果被 entry 丢弃（同一账号重新登录也成立）
+        conceptEpoch += 1;
+        // reset() 会自增运行代际：旧账号的在途流程立即收口，不再用旧 token 发请求
         conceptRunner.reset();
       }
       publishPanel();
       if (conceptAuth && !conceptNickname) void loadConceptNickname();
+      // 运行期换到新账号：按该账号的本地状态补一次自动领取，不必等最长 1 小时的兜底复查。
+      // 首次同步（启动）不在这里调度——启动流程已单独排了 startup 那一轮，
+      // 重复注册同一个 timer id 会把 4s 的启动延迟覆盖成 2s。
+      const isFirstSync = !conceptSynced;
+      conceptSynced = true;
+      if (switched && conceptAuth && !isFirstSync) scheduleConceptRun('account', 2000, true);
     } catch (error) {
       // kugouAuth 未授权是常见状态（用户可在插件管理里撤销），只提示一次
       if (!conceptAuthWarned) {
@@ -383,8 +405,12 @@ export function activate(ctx: EchoPluginContext) {
       daily = markAttempt(daily, 'concept', now, userId);
       void persistDaily();
     }
+    const runEpoch = conceptEpoch;
     const result = await conceptRunner.runWith(conceptAuth, reason);
     if (disposed) return;
+    // 期间宿主换了账号（或重新登录）：这次结果属于旧账号，既不落盘也不提示
+    if (runEpoch !== conceptEpoch) return;
+    if (!conceptAuth || conceptAuth.userid !== userId) return;
     void persistConceptRun(result);
     // 今日全部领完（alreadyClaimed）同样要落本地状态：否则 30 分钟退避一过又会重打接口
     if (result.claimed || result.alreadyClaimed) {
@@ -415,8 +441,12 @@ export function activate(ctx: EchoPluginContext) {
       daily = markAttempt(daily, 'std', now, userId);
       void persistDaily();
     }
+    const runEpoch = stdEpoch;
     const result = await runner.runWith(account, device, reason);
     if (disposed) return;
+    // 期间用户退出了标准版登录（或换了账号）：结果属于旧会话，不落盘也不提示
+    if (runEpoch !== stdEpoch) return;
+    if (!account || account.userid !== userId) return;
     void persistStdRun(result);
     // 今日已领过（服务端 exchange_status=2）同样落本地状态，避免退避后重复请求
     if (result.claimed || result.alreadyClaimed) {
@@ -446,17 +476,15 @@ export function activate(ctx: EchoPluginContext) {
     // 夹到宿主上限内：0 点整时 msUntilNextLocalMidnight 正好是 24h，
     // 再加缓冲就会超过上限被 setTimer 拒绝，跨天定时器将永久失效。
     const wait = Math.min(MAX_TIMER_MS, msUntilNextLocalMidnight(Date.now()) + 2000);
-    const registration = ctx.setTimer('midnight', wait, false, () => {
+    ctx.setTimer('midnight', wait, false, () => {
       if (disposed || !ctx.active) return;
       // 0 点后立刻重排下一轮，并把两边的自动领取都放行
       scheduleMidnight();
       scheduleConceptRun('midnight', 1000, true);
       scheduleStdRun('midnight', 1000 + STD_STAGGER_MS, true);
     });
-    // 注册失败（上下文已停止接收）时退到 1 小时后重试，不要静默丢掉跨天恢复
-    if (!registration && !disposed) {
-      ctx.setTimer('midnight-retry', 60 * 60 * 1000, false, () => scheduleMidnight());
-    }
+    // 注册失败只可能是上下文已停止接收（interval 已夹在上限内），此时重试同样会失败，
+    // 真正的恢复由启动流程与 1 小时兜底复查负责，这里不再挂无效的 retry 链。
   }
 
   // ---------- 面板弹窗 ----------
@@ -484,9 +512,8 @@ export function activate(ctx: EchoPluginContext) {
       handle.closed.connect(() => {
         dialogHandle = null;
         dialogActive = false;
-        stdLoginVisible = false;
-        // 关闭面板即停止二维码轮询，避免后台空转
-        login.stop();
+        // 关闭弹窗：仅当页面也不可见时才停掉二维码轮询（两个界面共享登录会话）
+        hideLoginIfNoSurface();
         publishPanel();
       });
       publishPanel();
@@ -525,6 +552,16 @@ export function activate(ctx: EchoPluginContext) {
   }
 
   /**
+   * 页面与弹窗共用同一份二维码登录会话：只有两个界面都关掉时才停止轮询并隐藏，
+   * 否则关弹窗会把页面上正在显示的二维码一起清掉（反之亦然）。
+   */
+  function hideLoginIfNoSurface(): void {
+    if (pageOpen || dialogActive) return;
+    stdLoginVisible = false;
+    login.stop();
+  }
+
+  /**
    * 打开面板：只同步登录态与展示上次结果，不自动领取。
    * 领取由启动流程与跨天定时器负责；用户想立刻重跑就点「刷新领取」。
    */
@@ -543,10 +580,8 @@ export function activate(ctx: EchoPluginContext) {
   ctx.registerCommand('panel.opened', (args) => {
     pageOpen = args?.active !== false;
     if (pageOpen) onPanelOpened();
-    else {
-      stdLoginVisible = false;
-      login.stop();
-    }
+    // 页面被隐藏时，若弹窗还开着就保留二维码会话（两个界面共用同一份登录态）
+    else hideLoginIfNoSurface();
     return null;
   });
 
@@ -577,6 +612,8 @@ export function activate(ctx: EchoPluginContext) {
     account = null;
     device = null;
     stdLoginVisible = false;
+    // 身份代际自增：在途流程的旧结果不得在退出后落盘
+    stdEpoch += 1;
     login.signOut();
     runner.reset();
     void (async () => {

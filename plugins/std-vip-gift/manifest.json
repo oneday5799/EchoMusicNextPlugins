@@ -36,6 +36,6 @@
   "tags": ["VIP", "签到", "酷狗"],
   "distribution": {
     "artifact": "artifacts/std-vip-gift-1.0.1.echomod",
-    "sha256": "f2bf7a2206ad7858ec70b11369013e07190a6a9917d8b75a722acda8ff327fd6"
+    "sha256": "7e5ae038a373b3f78c6ee128ef910cb8ba4e810bb7f814f94b45a4121a5ef9f6"
   }
 }

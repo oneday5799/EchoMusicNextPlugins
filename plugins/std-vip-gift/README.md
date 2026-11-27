@@ -36,7 +36,7 @@
    - `30002`：今日次数用尽，正常终态
    - 间隔 25~35 秒随机，12% 概率追加 8~20 秒长停顿
 4. 额外奖励（不占 9 步配额）：
-   - `GET /youth/v1/recharge/receive_vip_listen_song` 单日概念 VIP（`131001` = 今日已领）
+   - `POST /youth/v1/recharge/receive_vip_listen_song` 单日概念 VIP（`131001` = 今日已领）
    - `POST /youth/v1/listen_song/upgrade_vip_reward` 畅听 VIP → 概念 VIP（`297000`/`51002` = 无需升级）
 5. 复查 VIP 明细，按到期时间差计算本次新增天数
 

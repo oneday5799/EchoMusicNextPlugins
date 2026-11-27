@@ -13,7 +13,7 @@
 // 端点与判定口径对齐 KugouHelper（checkin/lib/_kg_checkin.js）：
 //   - POST /youth/v2/report/listen_song           听歌领取，130012 = 今日已领
 //   - POST /youth/v1/ad/play_report               看广告领取 ×8，30002 = 今日次数用尽
-//   - GET  /youth/v1/recharge/receive_vip_listen_song 单日概念 VIP，131001 = 今日已领
+//   - POST /youth/v1/recharge/receive_vip_listen_song 单日概念 VIP，131001 = 今日已领
 //   - POST /youth/v1/listen_song/upgrade_vip_reward   畅听→概念升级，297000/51002 = 无需升级
 //   - GET  https://kugouvip.kugou.com/v1/get_union_vip   四类 VIP 到期（领取前后对比）
 //
@@ -246,8 +246,8 @@ export function todayDayString(nowMs?: number): string {
 }
 
 /**
- * 构造单日概念 VIP 领取请求：GET /youth/v1/recharge/receive_vip_listen_song
- * （KugouHelper youth_day_vip.js；131001 = 今日已领）
+ * 构造单日概念 VIP 领取请求：POST /youth/v1/recharge/receive_vip_listen_song
+ * （KugouHelper youth_day_vip.js 为 post；131001 = 今日已领）
  */
 export function buildDayVipClaimRequest(auth: ConceptAuth, nowMs?: number): ConceptRequest {
   const params = baseParams(auth);
@@ -401,8 +401,36 @@ export function parseUpgradeResponse(response: HttpResponse): UpgradeResult {
   return { ok: false, noReward: false, message: failureText('VIP 升级失败', code, body) };
 }
 
+/**
+ * 把到期时间解析成毫秒：兼容秒级/毫秒级时间戳与 'YYYY-MM-DD HH:mm:ss'。
+ * 无法解析返回 null（参考 KugouHelper parseVipTime 同口径）。
+ */
+export function parseVipExpiryMs(value: unknown): number | null {
+  if (value === undefined || value === null) return null;
+  const text = String(value).trim();
+  if (!text) return null;
+  if (/^\d+$/.test(text)) {
+    const num = Number(text);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    // 10 位按秒、13 位按毫秒
+    return text.length <= 10 ? num * 1000 : num;
+  }
+  const parsed = Date.parse(text.replace(' ', 'T'));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * 到期时间是否仍然有效（可解析且晚于 now）。
+ * 参考 vipSummary 的 isActive：`is_vip=1` 只说明「开通过」，已过期的记录不能当作
+ * 当前持有 —— 否则领取前的基准快照会取到陈旧到期日，gainDays 被虚高。
+ */
+export function isVipActive(value: unknown, nowMs: number): boolean {
+  const ms = parseVipExpiryMs(value);
+  return ms !== null && ms > nowMs;
+}
+
 /** 从 busi_vip 数组里取某产品类型的到期时间（is_vip=1 且未过期才算有效） */
-function expiryOf(busiVip: unknown, productType: string): string {
+function expiryOf(busiVip: unknown, productType: string, nowMs: number): string {
   if (!Array.isArray(busiVip)) return '';
   for (const item of busiVip) {
     if (!item || typeof item !== 'object') continue;
@@ -411,6 +439,7 @@ function expiryOf(busiVip: unknown, productType: string): string {
     if (Number(record.is_vip) !== 1) continue;
     const end = record.vip_end_time;
     if (end === undefined || end === null) continue;
+    if (!isVipActive(end, nowMs)) continue;
     return String(end);
   }
   return '';
@@ -418,9 +447,13 @@ function expiryOf(busiVip: unknown, productType: string): string {
 
 /**
  * 解析 VIP 明细：概念/畅听看 busi_vip，豪华看顶层 vip_type=6，超级看 user_type bit16。
- * 判定规则对齐 KugouHelper vipSummary 与宿主 accountVip.ts。
+ * 判定规则对齐 KugouHelper vipSummary 与宿主 accountVip.ts：四类都要求「到期时间
+ * 可解析且晚于 now」，已过期记录一律视为未开通（空串）。
+ *
+ * @param nowMs 判定「未过期」的基准时间，默认当前时间；测试可注入固定时钟
  */
-export function parseVipDetailResponse(response: HttpResponse): VipSnapshot {
+export function parseVipDetailResponse(response: HttpResponse, nowMs?: number): VipSnapshot {
+  const now = nowMs === undefined ? Date.now() : nowMs;
   const body = bodyOf(response);
   const data =
     body.data && typeof body.data === 'object' && !Array.isArray(body.data)
@@ -428,19 +461,24 @@ export function parseVipDetailResponse(response: HttpResponse): VipSnapshot {
       : body;
   const busiVip = data.busi_vip;
   const snapshot: VipSnapshot = {
-    concept: expiryOf(busiVip, 'svip'),
-    tvip: expiryOf(busiVip, 'tvip'),
+    concept: expiryOf(busiVip, 'svip', now),
+    tvip: expiryOf(busiVip, 'tvip', now),
     luxury: '',
     superVip: '',
   };
   // 豪华 VIP：顶层 vip_type=6，到期取 vip_end_time
-  if (Number(data.vip_type) === 6 && data.vip_end_time !== undefined) {
-    snapshot.luxury = String(data.vip_end_time || '');
+  if (Number(data.vip_type) === 6 && isVipActive(data.vip_end_time, now)) {
+    snapshot.luxury = String(data.vip_end_time);
   }
   // 超级 VIP：user_type 第 16 位置位，到期取 su_vip_end_time
   const userType = Number(data.user_type);
-  if (Number.isFinite(userType) && userType > 0 && (userType & 16) !== 0) {
-    snapshot.superVip = String(data.su_vip_end_time || '');
+  if (
+    Number.isFinite(userType) &&
+    userType > 0 &&
+    (userType & 16) !== 0 &&
+    isVipActive(data.su_vip_end_time, now)
+  ) {
+    snapshot.superVip = String(data.su_vip_end_time);
   }
   return snapshot;
 }

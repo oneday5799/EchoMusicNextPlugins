@@ -84,6 +84,17 @@ export function shouldAutoClaim(
   return nowMs - attemptAt >= AUTO_RETRY_GAP_MS;
 }
 
+/**
+ * 把 userId 归一成存储用的 owner。
+ * 空串与 undefined 一样视为「无归属」：否则空串会被 claimedToday 当成「同账号」，
+ * 让一条无主记录挡住所有账号的自动领取。
+ */
+function ownerOf(userId: string | undefined): string | undefined {
+  if (userId === undefined) return undefined;
+  const text = String(userId).trim();
+  return text ? text : undefined;
+}
+
 /** 记录一次自动尝试（不改变「已领取」标记） */
 export function markAttempt(
   state: DailyClaimState | null,
@@ -92,7 +103,7 @@ export function markAttempt(
   userId?: string,
 ): DailyClaimState {
   const base = state || emptyDailyClaim();
-  const owner = userId === undefined ? undefined : String(userId);
+  const owner = ownerOf(userId);
   return kind === 'concept'
     ? {
         ...base,
@@ -111,7 +122,7 @@ export function markClaimed(
 ): DailyClaimState {
   const base = state || emptyDailyClaim();
   const day = localDayCode(nowMs);
-  const owner = userId === undefined ? undefined : String(userId);
+  const owner = ownerOf(userId);
   return kind === 'concept'
     ? {
         ...base,

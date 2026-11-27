@@ -23,6 +23,7 @@ import {
   parseListenClaimResponse,
   parseUpgradeResponse,
   parseVipDetailResponse,
+  parseVipExpiryMs,
   type ConceptAuth,
   type ConceptRequest,
   type VipSnapshot,
@@ -156,23 +157,19 @@ function emptyResult(): ConceptRunResult {
 
 /** 把到期时间解析成毫秒：兼容秒级/毫秒级时间戳与 'YYYY-MM-DD HH:mm:ss' */
 function expiryMs(value: string): number | null {
-  if (!value) return null;
-  const trimmed = value.trim();
-  if (/^\d+$/.test(trimmed)) {
-    const num = Number(trimmed);
-    // 10 位按秒、13 位按毫秒
-    return trimmed.length <= 10 ? num * 1000 : num;
-  }
-  const parsed = Date.parse(trimmed.replace(' ', 'T'));
-  return Number.isFinite(parsed) ? parsed : null;
+  return parseVipExpiryMs(value);
 }
 
-/** 计算本次新增天数：新到期 - 基准到期（基准无效时以当前时间为起点） */
+/**
+ * 计算本次新增天数：新到期 - 基准到期。
+ * 基准无效或已经过期时以当前时间为起点（与参考 vipSummary 的 isActive 口径一致），
+ * 避免用一条陈旧的过期记录当基准把增量算得虚高。
+ */
 function gainDaysOf(before: string, after: string, nowMs: number): number {
   const afterMs = expiryMs(after);
   if (afterMs === null) return 0;
   const beforeMs = expiryMs(before);
-  const base = beforeMs === null ? nowMs : beforeMs;
+  const base = beforeMs === null || beforeMs <= nowMs ? nowMs : beforeMs;
   return Math.max(0, Math.round(((afterMs - base) / 86_400_000) * 10) / 10);
 }
 
@@ -183,13 +180,26 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
   let queued: Promise<ConceptRunResult> | null = null;
   /** 最近一次请求结束时间，用于保证最小间隔 */
   let lastRequestAt = 0;
+  /**
+   * 运行代际：reset()（换号 / 退出 / 重新登录）时自增。
+   * 在途流程发现代际变化后立即收口，不再用旧账号 token 继续请求，
+   * 也不再把旧账号的进度写回面板。
+   */
+  let generation = 0;
 
   function publish(phase: ConceptPhase, patch?: Partial<ConceptRunResult>): void {
     result = { ...result, phase, ...(patch || {}) };
     result.totalSteps = CONCEPT_TOTAL_STEPS;
-    // 领取成功直接满格，避免「已领取但进度条不满」的错觉
-    if (result.claimed && phase === 'done') result.steps = CONCEPT_TOTAL_STEPS;
-    else result.steps = Math.min(CONCEPT_TOTAL_STEPS, Math.max(0, result.steps));
+    if (patch && patch.steps !== undefined) {
+      // 调用方显式给了步数就尊重它：bonus-only（听歌已领 + 广告配额用尽 + 单日
+      // VIP 当天首次成功）只该显示已完成项，不能因为 claimed=true 就假装 9 步全满。
+      result.steps = Math.min(CONCEPT_TOTAL_STEPS, Math.max(0, patch.steps));
+    } else if (result.claimed && phase === 'done') {
+      // 兜底：真正领满却没传步数时直接满格，避免「已领取但进度条不满」的错觉
+      result.steps = CONCEPT_TOTAL_STEPS;
+    } else {
+      result.steps = Math.min(CONCEPT_TOTAL_STEPS, Math.max(0, result.steps));
+    }
     deps.publish();
   }
 
@@ -214,15 +224,26 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
 
   async function flow(auth: ConceptAuth | null, reason: string): Promise<ConceptRunResult> {
     const credentials = auth as ConceptAuth;
+    const flowGeneration = generation;
+    /** 本轮是否仍然有效：插件存活且期间没有换号/重置 */
+    const alive = () => deps.active() && flowGeneration === generation;
+    /**
+     * 本轮专用发布：换号/重置（代际变化）后旧流程的结果一律丢弃，
+     * 既不覆盖面板也不污染新账号的进度。
+     */
+    const emit = (phase: ConceptPhase, patch?: Partial<ConceptRunResult>): void => {
+      if (flowGeneration !== generation) return;
+      publish(phase, patch);
+    };
     result = emptyResult();
-    publish('checking', { message: '正在检查状态...' });
+    emit('checking', { message: '正在检查状态...' });
     deps.log('concept run start: ' + reason);
 
     // ---- 1. 基准快照（用于计算本次新增天数）----
     let base: VipSnapshot = { concept: '', tvip: '', luxury: '', superVip: '' };
     try {
       const snapshotResponse = await request(credentials, () => buildVipDetailRequest(credentials));
-      base = parseVipDetailResponse(snapshotResponse);
+      base = parseVipDetailResponse(snapshotResponse, deps.now());
     } catch (error) {
       // 快照失败不拦流程：领取动作本身有幂等保护
       deps.log('concept vip detail unavailable: ' + String((error as Error)?.message || error));
@@ -230,13 +251,14 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
 
     // ---- 2. 预热 ----
     await sleepRange(pacing.warmupMinMs, pacing.warmupMaxMs);
-    if (!deps.active()) {
-      publish('skipped', { message: '插件已停用，领取中断', finishedAt: deps.now() });
+    if (!alive()) {
+      // 插件停用 → 提示中断；换号/重置 → 静默收口，不发布旧账号结果
+      emit('skipped', { message: '插件已停用，领取中断', finishedAt: deps.now() });
       return result;
     }
 
     // ---- 3. 听歌领取（第 1 步）----
-    publish('listening', { steps: 0, message: '正在听歌领取...' });
+    emit('listening', { steps: 0, message: '正在听歌领取...' });
     let claimed = false;
     let listenAlready = false;
     try {
@@ -245,7 +267,7 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
       if (listen.ok) {
         claimed = !listen.already;
         listenAlready = listen.already;
-        publish('listening', {
+        emit('listening', {
           steps: 1,
           claimed,
           message: listen.already ? '听歌领取今日已完成' : '听歌领取成功',
@@ -253,15 +275,15 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
       } else {
         // 听歌失败不中断：广告次数仍可能有效
         deps.log('concept listen claim failed: ' + listen.message);
-        publish('listening', { steps: 0, message: listen.message });
+        emit('listening', { steps: 0, message: listen.message });
       }
     } catch (error) {
       deps.log('concept listen claim error: ' + String((error as Error)?.message || error));
-      publish('listening', { steps: 0, message: '听歌领取异常' });
+      emit('listening', { steps: 0, message: '听歌领取异常' });
     }
 
-    if (!deps.active()) {
-      publish('skipped', { message: '插件已停用，领取中断', finishedAt: deps.now() });
+    if (!alive()) {
+      emit('skipped', { message: '插件已停用，领取中断', finishedAt: deps.now() });
       return result;
     }
 
@@ -271,8 +293,8 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
     let exhausted = false;
     let failed = false;
     for (let i = 1; i <= CONCEPT_AD_MAX; i += 1) {
-      if (!deps.active()) break;
-      publish('advertising', {
+      if (!alive()) break;
+      emit('advertising', {
         steps: step,
         message: '正在广告领取（' + i + '/' + CONCEPT_AD_MAX + '）...',
       });
@@ -284,7 +306,7 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
           claimed = true;
           adsDone += 1;
           step = Math.min(CONCEPT_TOTAL_STEPS, step + 1);
-          publish('advertising', {
+          emit('advertising', {
             steps: step,
             claimed,
             message: '广告领取已完成（' + i + '/' + CONCEPT_AD_MAX + '）',
@@ -292,17 +314,17 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
         } else if (ad.exhausted) {
           exhausted = true;
           step = Math.min(CONCEPT_TOTAL_STEPS, step + 1);
-          publish('advertising', { steps: step, message: ad.message });
+          emit('advertising', { steps: step, message: ad.message });
           stop = true;
         } else {
           failed = true;
-          publish('advertising', { steps: step, message: ad.message });
+          emit('advertising', { steps: step, message: ad.message });
           stop = true;
         }
       } catch (error) {
         failed = true;
         deps.log('concept ad claim error: ' + String((error as Error)?.message || error));
-        publish('advertising', { steps: step, message: '广告领取异常' });
+        emit('advertising', { steps: step, message: '广告领取异常' });
         stop = true;
       }
       if (stop) break;
@@ -318,8 +340,8 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
     // 这两项与听歌/广告配额无关：即使 9 步全部领完，它们仍可能当天首次成功。
     // 因此单独记 bonusClaimed，避免把「配额早已领完」的当天误标成刚领取。
     let bonusClaimed = false;
-    if (deps.active()) {
-      publish('advertising', { steps: step, message: '正在领取单日概念VIP…' });
+    if (alive()) {
+      emit('advertising', { steps: step, message: '正在领取单日概念VIP…' });
       try {
         const dayResponse = await request(credentials, () => buildDayVipClaimRequest(credentials));
         const day = parseDayVipResponse(dayResponse);
@@ -328,8 +350,8 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
       } catch (error) {
         deps.log('concept day vip error: ' + String((error as Error)?.message || error));
       }
-      if (deps.active()) {
-        publish('advertising', { steps: step, message: '正在检查畅听VIP升级…' });
+      if (alive()) {
+        emit('advertising', { steps: step, message: '正在检查畅听VIP升级…' });
         try {
           const upgradeResponse = await request(credentials, () =>
             buildVipUpgradeRequest(credentials),
@@ -345,18 +367,27 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
 
     // ---- 6. 收尾：查最新到期时间并算增量 ----
     let after: VipSnapshot = base;
-    try {
-      const finalResponse = await request(credentials, () => buildVipDetailRequest(credentials));
-      after = parseVipDetailResponse(finalResponse);
-    } catch (error) {
-      deps.log('concept vip detail refresh failed: ' + String((error as Error)?.message || error));
+    if (alive()) {
+      try {
+        const finalResponse = await request(credentials, () => buildVipDetailRequest(credentials));
+        after = parseVipDetailResponse(finalResponse, deps.now());
+      } catch (error) {
+        deps.log(
+          'concept vip detail refresh failed: ' + String((error as Error)?.message || error),
+        );
+      }
+    }
+    if (flowGeneration !== generation) {
+      // 期间已换号/重置：结果属于旧账号，既不发布也不计入每日状态
+      return result;
     }
     const gainDays = gainDaysOf(base.concept, after.concept, deps.now());
 
     if (claimed || bonusClaimed) {
-      publish('done', {
+      emit('done', {
         claimed: true,
         alreadyClaimed: false,
+        // 只有真正领满 9 步才满格；bonus-only（听歌/广告都没新增）保持实际步数
         steps: claimed ? CONCEPT_TOTAL_STEPS : step,
         gainDays,
         expiry: after.concept,
@@ -366,7 +397,7 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
       return result;
     }
     if (listenAlready && exhausted) {
-      publish('done', {
+      emit('done', {
         claimed: false,
         alreadyClaimed: true,
         steps: CONCEPT_TOTAL_STEPS,
@@ -379,7 +410,7 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
     }
     if (listenAlready || exhausted) {
       // 部分完成：听歌已领或广告次数用尽，但仍有未完成项（通常是失败）
-      publish(failed ? 'failed' : 'done', {
+      emit(failed ? 'failed' : 'done', {
         claimed: false,
         alreadyClaimed: false,
         steps: step,
@@ -390,7 +421,7 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
       });
       return result;
     }
-    publish('failed', {
+    emit('failed', {
       claimed: false,
       steps: step,
       gainDays,
@@ -424,20 +455,27 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
       }
       running = true;
       lastRequestAt = 0;
+      const runGeneration = generation;
       queued = (async () => {
         try {
           return await flow(auth, reason);
         } catch (error) {
           deps.log('concept flow crashed: ' + String((error as Error)?.message || error));
-          publish('failed', {
-            message: '领取流程异常：' + String((error as Error)?.message || error),
-            finishedAt: deps.now(),
-          });
+          // 换号/重置后崩掉的旧流程不得覆盖新账号的结果
+          if (runGeneration === generation) {
+            publish('failed', {
+              message: '领取流程异常：' + String((error as Error)?.message || error),
+              finishedAt: deps.now(),
+            });
+          }
           return result;
         } finally {
-          running = false;
-          queued = null;
-          deps.publish();
+          // 只有仍属当前代际的运行才能收尾：reset() 之后旧流程不得清掉新账号的运行标记
+          if (runGeneration === generation) {
+            running = false;
+            queued = null;
+            deps.publish();
+          }
         }
       })();
       return queued;
@@ -449,6 +487,13 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
       deps.publish();
     },
     reset(): void {
+      // 代际自增：在途流程看到代际变化后立即收口，不再用旧账号 token 发请求，
+      // 也不再把它已领到的旧进度写回面板（换号/退出场景）。
+      // 运行标记在这里就地释放：旧流程的 finally 因代际不符不会再动它们，
+      // 若不清空会让新账号的自动领取被永久挡在 running 之外。
+      generation += 1;
+      running = false;
+      queued = null;
       result = emptyResult();
       lastRequestAt = 0;
       deps.publish();

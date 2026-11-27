@@ -206,6 +206,12 @@ export function createRunner(deps: RunnerDeps): Runner {
   let warmed = false;
   /** 在途/排队中的运行：并发触发（启动 + 面板打开 + 手动）合并到同一次，不叠加请求 */
   let activeRun: Promise<RunResult> | null = null;
+  /**
+   * 运行代际：reset()（退出登录 / 重新登录）时自增。
+   * 在途流程发现代际变化后立即收口，不再用旧账号 token 继续请求，
+   * 也不再把旧账号的进度写回面板。
+   */
+  let generation = 0;
 
   function randomBetween(min: number, max: number): number {
     return min + random() * Math.max(0, max - min);
@@ -276,8 +282,16 @@ export function createRunner(deps: RunnerDeps): Runner {
   }
 
   async function runFlow(account: StdAccount, device: StdDevice): Promise<RunResult> {
+    const flowGeneration = generation;
+    /** 本轮是否仍然有效：插件存活且期间没有退出登录/重置 */
+    const alive = () => deps.active() && flowGeneration === generation;
+    /** 本轮专用发布：换号/退出后旧流程的结果一律丢弃 */
+    const emit = (phase: Phase, patch?: Partial<RunResult>): void => {
+      if (flowGeneration !== generation) return;
+      publish(phase, patch);
+    };
     // ---- 1. 预热 + 任务状态与资格 ----
-    publish('checking', {
+    emit('checking', {
       claimed: false,
       alreadyClaimed: false,
       message: '正在检查状态...',
@@ -287,9 +301,10 @@ export function createRunner(deps: RunnerDeps): Runner {
     });
     await warmup();
     let task = await fetchTaskState(account, device);
+    if (flowGeneration !== generation) return result;
     if (!task.eligible) {
       // 11005 = 账号未投放本活动：重试无意义，直接终态
-      publish('skipped', {
+      emit('skipped', {
         claimed: false,
         alreadyClaimed: false,
         done: 0,
@@ -300,13 +315,13 @@ export function createRunner(deps: RunnerDeps): Runner {
       });
       return result;
     }
-    publish('checking', {
+    emit('checking', {
       done: task.done,
       max: task.max,
       message: '今日进度 ' + task.done + '/' + task.max + ' 档',
     });
     if (task.exchangeStatus === 2) {
-      publish('done', {
+      emit('done', {
         claimed: true,
         alreadyClaimed: true,
         done: task.done,
@@ -323,11 +338,12 @@ export function createRunner(deps: RunnerDeps): Runner {
       buildGiftDetailRequest(a, d, task.giftId),
     );
     const detail = parseVipGiftDetail(detailEnvelope);
+    if (flowGeneration !== generation) return result;
     if (
       detail.ok &&
       (detail.weekExceeded || detail.dayLimitHit || detail.userLimitHit || detail.intervalExceeded)
     ) {
-      publish('skipped', {
+      emit('skipped', {
         claimed: false,
         alreadyClaimed: false,
         done: task.done,
@@ -344,10 +360,10 @@ export function createRunner(deps: RunnerDeps): Runner {
     let done = task.done;
     const max = task.max;
     if (done < max) {
-      publish('milestones', { done, max, message: '开始执行（' + done + '/' + max + '）' });
+      emit('milestones', { done, max, message: '开始执行（' + done + '/' + max + '）' });
       for (let tier = done; tier < max; tier += 1) {
-        if (!deps.active()) {
-          publish('failed', {
+        if (!alive()) {
+          emit('failed', {
             done,
             max,
             coins,
@@ -357,17 +373,19 @@ export function createRunner(deps: RunnerDeps): Runner {
           return result;
         }
         await stepPacing();
+        if (flowGeneration !== generation) return result;
         const sec = Math.floor(deps.now() / 1000);
         const submitEnvelope = await request(account, device, (a, d) =>
           buildVipSubmitRequest(a, d, task.unitCoins, sec),
         );
+        if (flowGeneration !== generation) return result;
         const award = parseSubmitAward(submitEnvelope);
         if (!submitEnvelope.ok || award <= 0) {
           const why =
             (submitEnvelope.errcode ? '（' + submitEnvelope.errcode + '）' : '') ||
             submitEnvelope.error ||
             '空响应';
-          publish('failed', {
+          emit('failed', {
             done,
             max,
             coins,
@@ -378,7 +396,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         }
         coins += award;
         done = tier + 1;
-        publish('milestones', {
+        emit('milestones', {
           done,
           max,
           coins,
@@ -387,11 +405,12 @@ export function createRunner(deps: RunnerDeps): Runner {
       }
       // 复查确认进度真正到 5（服务端去重，done_count 不会超上限）
       task = await fetchTaskState(account, device);
+      if (flowGeneration !== generation) return result;
       if (task.eligible) done = Math.max(done, task.done);
     }
 
     // ---- 4. 天卡兑换 ----
-    publish('exchanging', {
+    emit('exchanging', {
       done,
       max,
       coins,
@@ -401,17 +420,19 @@ export function createRunner(deps: RunnerDeps): Runner {
     // 也避免「最后一档提交成功 → 立刻兑换」这种紧贴的双请求特征
     const settle = skewedBetween(pacing.exchangeMinMs, pacing.exchangeMaxMs);
     if (settle > 0) await deps.sleep(settle);
+    if (flowGeneration !== generation) return result;
     // 兑换前重查天卡状态：取服务端真实标价，并再确认一次可兑换
     const refreshEnvelope = await request(account, device, (a, d) =>
       buildGiftDetailRequest(a, d, task.giftId),
     );
+    if (flowGeneration !== generation) return result;
     const gift = parseVipGiftDetail(refreshEnvelope);
     if (!gift.ok) {
-      publish('failed', { done, max, coins, message: gift.message, finishedAt: deps.now() });
+      emit('failed', { done, max, coins, message: gift.message, finishedAt: deps.now() });
       return result;
     }
     if (!gift.canExchange) {
-      publish('skipped', {
+      emit('skipped', {
         claimed: false,
         done,
         max,
@@ -424,9 +445,10 @@ export function createRunner(deps: RunnerDeps): Runner {
     const exchangeEnvelope = await request(account, device, (a, d) =>
       buildGiftExchangeRequest(a, d, gift.coins, task.giftId),
     );
+    if (flowGeneration !== generation) return result;
     const exchange = parseExchangeResponse(exchangeEnvelope);
     if (!exchange.ok) {
-      publish(exchange.alreadyClaimed ? 'done' : 'failed', {
+      emit(exchange.alreadyClaimed ? 'done' : 'failed', {
         claimed: exchange.alreadyClaimed,
         // 61016 = 服务端判定已兑换过：同样走「今天已经领取过了」的提示
         alreadyClaimed: exchange.alreadyClaimed,
@@ -441,8 +463,9 @@ export function createRunner(deps: RunnerDeps): Runner {
 
     // ---- 5. 验证到账 ----
     const verify = await fetchTaskState(account, device);
+    if (flowGeneration !== generation) return result;
     const orderNo = exchange.orderNo || verify.orderNo;
-    publish('done', {
+    emit('done', {
       claimed: true,
       alreadyClaimed: false,
       done: verify.eligible ? verify.done : done,
@@ -469,6 +492,12 @@ export function createRunner(deps: RunnerDeps): Runner {
       deps.publish();
     },
     reset(): void {
+      // 代际自增：在途流程看到代际变化后立即收口，不再用旧账号 token 发请求，
+      // 也不再把旧账号的进度写回面板（退出登录/重新登录场景）。
+      // 运行标记就地释放：旧流程的 finally 因代际不符不会再动它们。
+      generation += 1;
+      running = false;
+      activeRun = null;
       result = emptyResult();
       deps.publish();
     },
@@ -487,6 +516,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         });
         return Promise.resolve(result);
       }
+      const runGeneration = generation;
       const next = (async () => {
         if (!deps.active()) return result;
         running = true;
@@ -497,11 +527,16 @@ export function createRunner(deps: RunnerDeps): Runner {
         } catch (error) {
           const message = String((error as Error)?.message || error);
           deps.log('run failed: ' + message);
-          publish('failed', { message: '领取流程异常：' + message, finishedAt: deps.now() });
+          // 退出/换号后崩掉的旧流程不得覆盖新账号的结果
+          if (runGeneration === generation) {
+            publish('failed', { message: '领取流程异常：' + message, finishedAt: deps.now() });
+          }
           return result;
         } finally {
-          running = false;
-          activeRun = null;
+          if (runGeneration === generation) {
+            running = false;
+            activeRun = null;
+          }
         }
       })();
       activeRun = next;
