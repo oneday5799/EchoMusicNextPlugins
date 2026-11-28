@@ -53,11 +53,14 @@
 ## 快速到底
 
 `ui.parts.contribute` 在 `scroll.container` 上挂一层前景装饰，按钮与宿主「回到顶部」同款
-（36×36、`EchoIconButton` + `EchoDashedFrame`），位置 `right 12 / bottom 60`——在「回到顶部」
-（bottom 16）正上方，不重叠。滚动超过 300 且未到底时淡入，点击调用 `part.invoke('bottom')`。
+（36×36、`EchoIconButton` + `EchoDashedFrame`、hover 位移反馈），位置 `right 12 / bottom 60`——
+在「回到顶部」（bottom 16）正上方，不重叠。与宿主一样用 `Loader` 按需创建：滚动超过 300 且未
+到底时淡入，退出后销毁；点击调用 `part.invoke('bottom')`。
 
 ## 兼容性
 
 - `requires.hostVersion: >=0.1.3`，`sdkVersion: >=1.0.0 <2.0.0`。
 - 需要 `kugouApi` 能力（仅用于读取会员档位）；未登录时按无 VIP 计算。
 - 所有开关状态通过 `ctx.io` 持久化，重启后恢复。
+- 停用再启用会重置会话内状态（当前曲目、点击去重窗口、节流时间戳），会员请求以启用轮次
+  校验，旧请求的回调不会写入新会话的缓存。

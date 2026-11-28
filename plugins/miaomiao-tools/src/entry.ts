@@ -36,6 +36,8 @@ const MODE_LIST_LOOP = 0;
 let desired: Settings = normalizeSettings(DEFAULT_SETTINGS);
 let writes: Promise<unknown> = Promise.resolve();
 let disposed = false;
+/** 每次 activate 递增；异步回调用它判断自己是否属于当前这一轮启用。 */
+let generation = 0;
 let vipCache: VipCache = normalizeVipCache(null);
 let vipRequest: Promise<void> | null = null;
 let effectiveTier: EffectiveTier = 'none';
@@ -130,6 +132,7 @@ const loadVipDetail = (ctx: EchoPluginContext): void => {
   const account = ctx.kugou.account;
   if (!account || !account.loggedIn) return;
   const userId = account.userId;
+  const round = generation;
   const now = Date.now();
   if (
     vipCache.userId === userId &&
@@ -141,8 +144,8 @@ const loadVipDetail = (ctx: EchoPluginContext): void => {
   }
   const request = awaitOperation(ctx.kugou.request('userVipDetail', {}))
     .then((detail) => {
-      // 请求在途时可能已经切换账号；旧账号的档位不能写进新账号的缓存。
-      if (disposed || ctx.kugou.account.userId !== userId) return;
+      // 请求在途时可能停用/重新启用或切换账号；旧一轮的结果不能写进当前缓存。
+      if (round !== generation || disposed || ctx.kugou.account.userId !== userId) return;
       vipCache = normalizeVipCache({
         userId,
         fetchedAt: Date.now(),
@@ -210,6 +213,12 @@ const registerSingleClick = (ctx: EchoPluginContext): EchoPluginRegistration | n
 
 export function activate(ctx: EchoPluginContext) {
   disposed = false;
+  generation += 1;
+  // 插件可能在同一次会话里被停用再启用；上一轮的曲目/节流状态必须丢弃，
+  // 否则新会话的第一首歌会被旧 seq 或旧时间戳误判。
+  activeTrack = null;
+  lastActivated = { key: '', at: 0 };
+  previewTickAt = 0;
   return Promise.all([
     awaitOperation(ctx.io.readValue(STORAGE_KEY)),
     awaitOperation(ctx.io.readValue(VIP_STORAGE_KEY)),
@@ -308,5 +317,9 @@ export function activate(ctx: EchoPluginContext) {
 
 export function deactivate() {
   disposed = true;
-  writes = Promise.resolve();
+  // 保留 writes 链：停用前在途的写入必须先于下次启用的写入落盘，否则旧值会覆盖新值。
+  // 允许下次启用重新发起会员查询；旧请求的回调会因 disposed/userId 校验自行作废。
+  vipRequest = null;
+  activeTrack = null;
+  previewTickAt = 0;
 }

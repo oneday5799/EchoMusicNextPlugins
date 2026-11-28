@@ -34,6 +34,6 @@
   "tags": ["播放", "工具", "体验"],
   "distribution": {
     "artifact": "artifacts/miaomiao-tools-1.0.0.echomod",
-    "sha256": "02bb2bb9cd39c0fe1f2caa0fda84009b0e25b1f7593ef981b45e1e355bf05b4c"
+    "sha256": "4fc5536de373e6fd6917b127b3785aab3fcf44c450351cfd7f16cff3dc70e17a"
   }
 }

@@ -234,7 +234,8 @@ ColumnLayout {
                 }
                 EchoSelect {
                     objectName: "miaomiaoVipTierSelect"
-                    Layout.preferredWidth: 168
+                    Layout.preferredWidth: Math.min(168, settingsRoot.width * 0.42)
+                    Layout.minimumWidth: 0
                     colors: Theme.floating
                     value: settingsRoot.vipTier
                     options: [
