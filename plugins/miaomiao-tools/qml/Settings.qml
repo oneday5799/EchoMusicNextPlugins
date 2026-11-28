@@ -1,0 +1,301 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
+import EchoMusic.PluginSdk
+import EchoMusic.Controls
+import EchoMusic.Theme
+
+ColumnLayout {
+    id: settingsRoot
+    objectName: "miaomiaoToolsSettings"
+
+    required property EchoPluginContext plugin
+
+    readonly property var s: plugin.ui.state
+    readonly property bool singleClick: settingsRoot.s.singleClick === true
+    readonly property bool nextPreview: settingsRoot.s.nextPreview === true
+    readonly property bool completionExp: settingsRoot.s.completionExp === true
+    readonly property bool quickToBottom: settingsRoot.s.quickToBottom === true
+    readonly property string vipTier: typeof settingsRoot.s.vipTier === "string" ? settingsRoot.s.vipTier : "auto"
+
+    spacing: 14
+
+    function run(command: string, args: var): void {
+        plugin.executeCommand(command, args);
+    }
+
+    // ── 概览 ──
+    Rectangle {
+        Layout.fillWidth: true
+        radius: 16
+        color: Theme.floating.elevated
+        border.color: Theme.floatingBorder
+        implicitHeight: overviewBody.implicitHeight + 28
+
+        RowLayout {
+            id: overviewBody
+            anchors.fill: parent
+            anchors.margins: 14
+            spacing: 14
+
+            Rectangle {
+                Layout.preferredWidth: 52
+                Layout.preferredHeight: 52
+                radius: 16
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop {
+                        position: 0
+                        color: "#7b5cff"
+                    }
+                    GradientStop {
+                        position: 1
+                        color: "#35c2ff"
+                    }
+                }
+                Label {
+                    anchors.centerIn: parent
+                    text: "妙"
+                    font: Theme.font(24, 700)
+                    color: "#f7ffffff"
+                }
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 4
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("妙妙小工具")
+                    font: Theme.font(13, 700)
+                    color: Theme.floatingText
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("四个独立开关，按需开启；关闭后不产生任何额外行为。")
+                    font: Theme.font(12, Theme.regularWeight)
+                    color: Theme.floatingSecondaryText
+                    wrapMode: Text.Wrap
+                }
+            }
+        }
+    }
+
+    // ── 开关：单击播放 ──
+    Rectangle {
+        Layout.fillWidth: true
+        radius: 16
+        color: Theme.floating.elevated
+        border.color: Theme.floatingBorder
+        implicitHeight: singleClickBody.implicitHeight + 28
+
+        RowLayout {
+            id: singleClickBody
+            anchors.fill: parent
+            anchors.margins: 14
+            spacing: 12
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: 3
+                Label {
+                    text: qsTr("单击播放")
+                    font: Theme.font(13, Theme.semiboldWeight)
+                    color: Theme.floatingText
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("歌曲列表里点一下就开始播放，不用再点播放按钮或双击。")
+                    font: Theme.font(12, Theme.regularWeight)
+                    color: Theme.floatingSecondaryText
+                    wrapMode: Text.Wrap
+                }
+            }
+            EchoSwitch {
+                objectName: "miaomiaoSingleClickSwitch"
+                checked: settingsRoot.singleClick
+                Accessible.name: qsTr("单击播放")
+                onToggled: settingsRoot.run("miaomiao.patch", { singleClick: checked })
+            }
+        }
+    }
+
+    // ── 开关：切歌预告 ──
+    Rectangle {
+        Layout.fillWidth: true
+        radius: 16
+        color: Theme.floating.elevated
+        border.color: Theme.floatingBorder
+        implicitHeight: previewBody.implicitHeight + 28
+
+        RowLayout {
+            id: previewBody
+            anchors.fill: parent
+            anchors.margins: 14
+            spacing: 12
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: 3
+                Label {
+                    text: qsTr("切歌预告")
+                    font: Theme.font(13, Theme.semiboldWeight)
+                    color: Theme.floatingText
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("结束前 5 秒提示下一首。随机播放无法预测，顺序播放到末尾不提示。")
+                    font: Theme.font(12, Theme.regularWeight)
+                    color: Theme.floatingSecondaryText
+                    wrapMode: Text.Wrap
+                }
+            }
+            EchoSwitch {
+                objectName: "miaomiaoNextPreviewSwitch"
+                checked: settingsRoot.nextPreview
+                Accessible.name: qsTr("切歌预告")
+                onToggled: settingsRoot.run("miaomiao.patch", { nextPreview: checked })
+            }
+        }
+    }
+
+    // ── 开关：完播经验 ──
+    Rectangle {
+        Layout.fillWidth: true
+        radius: 16
+        color: Theme.floating.elevated
+        border.color: Theme.floatingBorder
+        implicitHeight: expBody.implicitHeight + 28
+
+        ColumnLayout {
+            id: expBody
+            anchors.fill: parent
+            anchors.margins: 14
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    spacing: 3
+                    Label {
+                        text: qsTr("完播经验")
+                        font: Theme.font(13, Theme.semiboldWeight)
+                        color: Theme.floatingText
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("一首歌正常播完时提示本次预计增加的经验值。")
+                        font: Theme.font(12, Theme.regularWeight)
+                        color: Theme.floatingSecondaryText
+                        wrapMode: Text.Wrap
+                    }
+                }
+                EchoSwitch {
+                    objectName: "miaomiaoCompletionExpSwitch"
+                    checked: settingsRoot.completionExp
+                    Accessible.name: qsTr("完播经验")
+                    onToggled: settingsRoot.run("miaomiao.patch", { completionExp: checked })
+                }
+            }
+
+            EchoDivider {
+                Layout.fillWidth: true
+                lineColor: Theme.withAlpha(Theme.floatingText, 0.12)
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    spacing: 3
+                    Label {
+                        text: qsTr("会员档位")
+                        font: Theme.font(13, Theme.semiboldWeight)
+                        color: Theme.floatingText
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: settingsRoot.vipTier === "auto"
+                            ? qsTr("自动识别当前账号的会员倍率。")
+                            : qsTr("手动指定倍率，仅在自动识别不准时使用。")
+                        font: Theme.font(12, Theme.regularWeight)
+                        color: Theme.floatingSecondaryText
+                        wrapMode: Text.Wrap
+                    }
+                }
+                EchoSelect {
+                    objectName: "miaomiaoVipTierSelect"
+                    Layout.preferredWidth: 168
+                    colors: Theme.floating
+                    value: settingsRoot.vipTier
+                    options: [
+                        { "label": qsTr("自动识别"), "value": "auto" },
+                        { "label": qsTr("无 VIP / 畅听"), "value": "none" },
+                        { "label": qsTr("概念 / 豪华 VIP"), "value": "concept" },
+                        { "label": qsTr("超级 VIP"), "value": "super" },
+                        { "label": qsTr("年概念 / 年豪华"), "value": "annual-concept" },
+                        { "label": qsTr("年超级 VIP"), "value": "annual-super" }
+                    ]
+                    onValueEdited: next => settingsRoot.run("miaomiao.patch", { vipTier: String(next) })
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("经验 = 播放分钟数 × 倍率：无 VIP / 畅听 ×1，概念 / 豪华 ×1.5，超级 ×2，年概念 / 年豪华 ×2，年超级 ×2.5。")
+                font: Theme.font(11, Theme.regularWeight)
+                color: Theme.floatingSecondaryText
+                wrapMode: Text.Wrap
+            }
+        }
+    }
+
+    // ── 开关：快速到底 ──
+    Rectangle {
+        Layout.fillWidth: true
+        radius: 16
+        color: Theme.floating.elevated
+        border.color: Theme.floatingBorder
+        implicitHeight: bottomBody.implicitHeight + 28
+
+        RowLayout {
+            id: bottomBody
+            anchors.fill: parent
+            anchors.margins: 14
+            spacing: 12
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: 3
+                Label {
+                    text: qsTr("快速到底")
+                    font: Theme.font(13, Theme.semiboldWeight)
+                    color: Theme.floatingText
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("在「回到顶部」上方加一个按钮，一键滚到页面底部。")
+                    font: Theme.font(12, Theme.regularWeight)
+                    color: Theme.floatingSecondaryText
+                    wrapMode: Text.Wrap
+                }
+            }
+            EchoSwitch {
+                objectName: "miaomiaoQuickToBottomSwitch"
+                checked: settingsRoot.quickToBottom
+                Accessible.name: qsTr("快速到底")
+                onToggled: settingsRoot.run("miaomiao.patch", { quickToBottom: checked })
+            }
+        }
+    }
+}

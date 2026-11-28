@@ -9,7 +9,8 @@
     "plugins/webdav-backup",
     "plugins/github-accelerate",
     "plugins/folia-lyrics-skin",
-    "plugins/std-vip-gift"
+    "plugins/std-vip-gift",
+    "plugins/miaomiao-tools"
   ],
   "nativeShaderPlugins": ["folia-lyrics-skin"]
 }
