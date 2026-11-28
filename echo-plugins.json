@@ -46,6 +46,11 @@
     {
       "id": "folia-lyrics-skin",
       "path": "plugins/folia-lyrics-skin"
+    },
+    {
+      "id": "github-accelerate",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/github-accelerate"
     }
   ]
 }
