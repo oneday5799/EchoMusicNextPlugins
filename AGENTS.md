@@ -1,13 +1,13 @@
 # AGENTS.md —— 插件开发与发布规范
 
-面向 AI 代理与贡献者。本文件同时适用于 `local`（开发线）与 `main`（发布线/默认分支）。
+面向 AI 代理与贡献者。本文件同时适用于 `test`（开发线）与 `main`（发布线/默认分支）。
 
 ## 分支模型
 
 | 分支 | 角色 |
 | --- | --- |
 | `main`（默认） | 发布分支：基于上游最新基线 + **每个插件的每个发布版本一个自包含提交**（版本更新 = 新增提交，不重写历史）；安装源指向这里 |
-| `local` | 插件活跃开发分支；新插件在此开发、测试、构建；定期 merge upstream |
+| `test` | 插件活跃开发分支；新插件在此开发、测试、构建；定期 merge upstream |
 | `upstream` | `hoowhoami/EchoMusicNextPlugins`（上游基线） |
 | `feat/*` / `wip/*` | 实验分支，不合入 main |
 
@@ -16,7 +16,7 @@
 **核心变化：`.echomod` 包不进 Git，改为 GitHub Releases 附件。**
 
 - `plugins/<id>/` 在 main 上**只保留 `manifest.json` 与 `icon.svg`**；`src/`、`qml/`、`LICENSE`、
-  `plugin.config.json`、`README.md` 等源码与配套文件仅存在于 local（构建包 `.echomod` 自含运行所需全部内容）。
+  `plugin.config.json`、`README.md` 等源码与配套文件仅存在于 test（构建包 `.echomod` 自含运行所需全部内容）。
 - `manifest.json` 的 `distribution.artifact` 指向 HTTPS Release URL：
   `https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/<id>-v<version>/<id>-<version>.echomod`
   （沿用上游 tag 命名 `<id>-v<version>`，附件名 `<id>-<version>.echomod`；历史版本包保留不删）。
@@ -25,7 +25,7 @@
 - `echo-plugins.json`（schema2）只收录稳定定位：`id`、`repo`（作者 GitHub）、可选 `path`/`ref`；
   省略 `repo` 表示同仓，安装时从作者默认分支取 manifest，再按 manifest 的 Release URL 下载包。
 
-## 在 local 上开发插件
+## 在 test 上开发插件
 
 1. **先同步上游**：`git fetch upstream && git merge upstream/main`。
    冲突原则：`echo-plugins.json` / `echo-plugin.build.json` 取并集；README、docs、packages、tests
@@ -41,9 +41,9 @@
 
 4. 测试：`npm test`；新插件应配套 `tests/<id>.test.mjs`。
 
-## 发布流程：local → GitHub Releases → main
+## 发布流程：test → GitHub Releases → main
 
-1. 确认 local 已合并最新 `upstream/main`，插件版本冻结，`npm test` 全绿。
+1. 确认 test 已合并最新 `upstream/main`，插件版本冻结，`npm test` 全绿。
 2. **先上传包到 Release**（包地址必须可下载后再提交 manifest）：
 
    ```bash
@@ -61,7 +61,7 @@
 
    ```bash
    git checkout main
-   git checkout local -- plugins/<id>/manifest.json plugins/<id>/icon.svg
+   git checkout test -- plugins/<id>/manifest.json plugins/<id>/icon.svg
    # 仅首次收录的插件：在 echo-plugins.json 末尾追加登记（同提交）：
    # { "id": "<id>", "repo": "https://github.com/oneday5799/EchoMusicNextPlugins", "path": "plugins/<id>" }
    git commit -m "feat: add <id> plugin"
@@ -85,7 +85,7 @@
 
 ## 与上游同步
 
-local 与 main 都用 `git merge upstream/main`；`echo-plugins.json` / `echo-plugin.build.json`
+test 与 main 都用 `git merge upstream/main`；`echo-plugins.json` / `echo-plugin.build.json`
 冲突按并集解决，其余以「不改共享文件」为原则。
 
 ## 环境备注
