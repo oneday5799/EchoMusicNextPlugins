@@ -56,6 +56,11 @@
       "id": "std-vip-gift",
       "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
       "path": "plugins/std-vip-gift"
+    },
+    {
+      "id": "miaomiao-tools",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/miaomiao-tools"
     }
   ]
 }
