@@ -15,6 +15,12 @@ import {
   shouldPreview,
   toArray,
 } from '../plugins/miaomiao-tools/src/settings.ts';
+import {
+  parseClimaxSegments,
+  pickSpeedInterval,
+  shouldJumpToStart,
+  shouldSkipClimax,
+} from '../plugins/miaomiao-tools/src/speedrun.ts';
 
 const NOW = Date.parse('2026-11-28T12:00:00');
 const days = (value) => value * 86400000;
@@ -207,4 +213,76 @@ test('long memberships are treated as annual, manual override wins', () => {
   assert.equal(resolveTier(annualSuper, NOW, 'none'), 'none');
   assert.equal(resolveTier(null, NOW, 'annual-super'), 'annual-super');
   assert.equal(resolveTier({ user_type_code: 16 }, NOW, 'auto'), 'none');
+});
+
+// ── 速刷模式 ──
+
+test('settings expose the speedrun switch and normalize strictly', () => {
+  assert.equal(DEFAULT_SETTINGS.speedrun, false);
+  assert.equal(normalizeSettings({ speedrun: true }).speedrun, true);
+  assert.equal(normalizeSettings({ speedrun: 'yes' }).speedrun, false);
+  assert.equal(normalizeSettings({}).speedrun, false);
+});
+
+test('climax segments parse from arrays, wrappers and string units', () => {
+  // songClimax 约定输出：毫秒区间数组。
+  assert.deepEqual(parseClimaxSegments([{ start_ms: 61000, end_ms: 92000 }]), [
+    { startMs: 61000, endMs: 92000 },
+  ]);
+  // 字符串毫秒与 start_time/end_time 字段名同样接受。
+  assert.deepEqual(parseClimaxSegments([{ start_time: '60000', end_time: '90000' }]), [
+    { startMs: 60000, endMs: 90000 },
+  ]);
+  assert.deepEqual(parseClimaxSegments({ data: [{ start_ms: 1, end_ms: 2 }] }), [
+    { startMs: 1, endMs: 2 },
+  ]);
+  // 未知 hash 返回 [{}]：解析成空数组，按无高潮处理。
+  assert.deepEqual(parseClimaxSegments([{}]), []);
+  assert.deepEqual(parseClimaxSegments(null), []);
+  assert.deepEqual(parseClimaxSegments([{ start_ms: 5, end_ms: 5 }]), []);
+  assert.deepEqual(parseClimaxSegments([{ start_ms: 9, end_ms: 2 }]), []);
+});
+
+test('pickSpeedInterval keeps the earliest segment and validates against the live duration', () => {
+  const segments = [
+    { startMs: 10000, endMs: 20000 },
+    { startMs: 61000, endMs: 92000 },
+    { startMs: 150000, endMs: 180000 },
+  ];
+  // 多段高潮取最早一段（对齐宿主进度条上第一组标记，即通常意义的副歌）。
+  assert.deepEqual(pickSpeedInterval(segments, 0), { startMs: 10000, endMs: 20000 });
+  assert.deepEqual(pickSpeedInterval(segments, 100000), { startMs: 10000, endMs: 20000 });
+  // 与宿主 PlaybackClimaxModel 同款校验：start<=0 与起点越界的区间丢弃。
+  assert.deepEqual(
+    pickSpeedInterval(
+      [
+        { startMs: 0, endMs: 92000 },
+        { startMs: 61000, endMs: 92000 },
+      ],
+      100000,
+    ),
+    { startMs: 61000, endMs: 92000 },
+  );
+  // 结束点超出时长时截断。
+  assert.deepEqual(pickSpeedInterval([{ startMs: 90000, endMs: 120000 }], 100000), {
+    startMs: 90000,
+    endMs: 100000,
+  });
+  assert.equal(pickSpeedInterval([{ startMs: 150000, endMs: 180000 }], 100000), null);
+  assert.equal(pickSpeedInterval([{ startMs: 0, endMs: 5000 }], 0), null);
+  assert.equal(pickSpeedInterval([], 60000), null);
+});
+
+test('skip fires at the chorus end and jumps only before the chorus start', () => {
+  const segment = { startMs: 61000, endMs: 92000 };
+  assert.equal(shouldSkipClimax(91900, segment), false);
+  assert.equal(shouldSkipClimax(92000, segment), true);
+  assert.equal(shouldSkipClimax(120000, segment), true);
+  assert.equal(shouldSkipClimax(Number.NaN, segment), false);
+  assert.equal(shouldJumpToStart(0, segment), true);
+  assert.equal(shouldJumpToStart(60000, segment), true);
+  assert.equal(shouldJumpToStart(60700, segment), true);
+  // 200ms 容差内不重复跳转，避免在跳转点附近抖动。
+  assert.equal(shouldJumpToStart(60900, segment), false);
+  assert.equal(shouldJumpToStart(70000, segment), false);
 });

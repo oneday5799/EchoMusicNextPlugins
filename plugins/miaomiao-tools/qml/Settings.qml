@@ -17,6 +17,7 @@ ColumnLayout {
     readonly property bool nextPreview: settingsRoot.s.nextPreview === true
     readonly property bool completionExp: settingsRoot.s.completionExp === true
     readonly property bool quickToBottom: settingsRoot.s.quickToBottom === true
+    readonly property bool speedrun: settingsRoot.s.speedrun === true
     readonly property string vipTier: typeof settingsRoot.s.vipTier === "string" ? settingsRoot.s.vipTier : "auto"
 
     spacing: 14
@@ -72,7 +73,7 @@ ColumnLayout {
                 }
                 Label {
                     Layout.fillWidth: true
-                    text: qsTr("四个独立开关，按需开启；关闭后不产生任何额外行为。")
+                    text: qsTr("五个独立开关，按需开启；关闭后不产生任何额外行为。")
                     font: Theme.font(12, Theme.regularWeight)
                     color: Theme.floatingSecondaryText
                     wrapMode: Text.Wrap
@@ -296,6 +297,46 @@ ColumnLayout {
                 checked: settingsRoot.quickToBottom
                 Accessible.name: qsTr("快速到底")
                 onToggled: settingsRoot.run("miaomiao.patch", { quickToBottom: checked })
+            }
+        }
+    }
+
+    // ── 开关：速刷模式 ──
+    Rectangle {
+        Layout.fillWidth: true
+        radius: 16
+        color: Theme.floating.elevated
+        border.color: Theme.floatingBorder
+        implicitHeight: speedrunBody.implicitHeight + 28
+
+        RowLayout {
+            id: speedrunBody
+            anchors.fill: parent
+            anchors.margins: 14
+            spacing: 12
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: 3
+                Label {
+                    text: qsTr("速刷模式")
+                    font: Theme.font(13, Theme.semiboldWeight)
+                    color: Theme.floatingText
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("开启后播放页右侧出现「速刷」按钮，点击后开启速刷模式。")
+                    font: Theme.font(12, Theme.regularWeight)
+                    color: Theme.floatingSecondaryText
+                    wrapMode: Text.Wrap
+                }
+            }
+            EchoSwitch {
+                objectName: "miaomiaoSpeedrunSwitch"
+                checked: settingsRoot.speedrun
+                Accessible.name: qsTr("速刷模式")
+                onToggled: settingsRoot.run("miaomiao.patch", { speedrun: checked })
             }
         }
     }

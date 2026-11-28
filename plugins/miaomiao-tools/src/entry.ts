@@ -3,6 +3,7 @@ import {
   type EchoPluginContext,
   type EchoPluginRegistration,
   type JsonValue,
+  type PlaybackSnapshot,
 } from 'echo:plugin-sdk';
 import {
   DEFAULT_SETTINGS,
@@ -23,6 +24,16 @@ import {
   type Settings,
   type VipCache,
 } from './settings';
+import {
+  SPEEDRUN_CACHE_LIMIT,
+  SPEEDRUN_SEEK_ATTEMPTS,
+  SPEEDRUN_SEEK_RETRY_MS,
+  parseClimaxSegments,
+  pickSpeedInterval,
+  shouldJumpToStart,
+  shouldSkipClimax,
+  type SpeedInterval,
+} from './speedrun';
 
 const STORAGE_KEY = 'settings';
 const VIP_STORAGE_KEY = 'vip-cache';
@@ -43,7 +54,7 @@ let vipRequest: Promise<void> | null = null;
 let effectiveTier: EffectiveTier = 'none';
 
 interface ActiveTrack {
-  seq: string;
+  identity: string;
   durationMs: number;
   previewShown: boolean;
 }
@@ -51,6 +62,28 @@ interface ActiveTrack {
 let activeTrack: ActiveTrack | null = null;
 let lastActivated = { key: '', at: 0 };
 let previewTickAt = 0;
+
+/** 速刷模式的会话内开关：只在播放页按钮上切换，不持久化，重启后默认关闭。 */
+let speedrunActive = false;
+/** 速刷数据缓存：hash → 高潮区间列表（空数组表示该曲目没有高潮数据）；可跨启用轮次复用。 */
+const climaxCache = new Map<string, SpeedInterval[]>();
+/** 在途的 songClimax 拉取，按 hash 去重；不同曲目并发互不阻塞，避免快速切歌时新歌等满重试节流。 */
+const climaxPending = new Set<string>();
+
+interface SpeedTrack {
+  /** 绑定曲目的身份（track.id，空时用 hash 兜底）；跨歌换绑靠它与实时快照比对。 */
+  identity: string;
+  hash: string;
+  segments: SpeedInterval[];
+  /** 起播跳转已尝试的次数；加载期不发起 seek 也不消耗预算，起播后按节流重试。 */
+  seekAttempts: number;
+  lastSeekAt: number;
+  skipped: boolean;
+  /** 本曲目高潮数据的最近一次拉取时间，失败重试按它节流。 */
+  lastFetchAt: number;
+}
+
+let speedTrack: SpeedTrack | null = null;
 
 const clone = (value: Settings): Record<string, JsonValue> => ({ ...value });
 
@@ -86,12 +119,25 @@ const activeQueueIndex = (ctx: EchoPluginContext): number => {
   return -1;
 };
 
-const snapshotTrack = (ctx: EchoPluginContext): { seq: string; durationMs: number } | null => {
+/**
+ * 曲目身份：track.id 优先、hash 兜底。宿主 clock.trackSeq 恒为 "0"
+ * （PlaybackService 从不自增 m_sequence），不能用于区分曲目，
+ * 绑定与去重一律比对曲目自身字段。
+ */
+const trackIdentity = (snapshot: PlaybackSnapshot | null | undefined): string => {
+  if (!snapshot || !snapshot.hasTrack) return '';
+  const id = String(snapshot.track?.id ?? '');
+  return id || String(snapshot.track?.hash ?? '');
+};
+
+const snapshotTrack = (ctx: EchoPluginContext): { identity: string; durationMs: number } | null => {
   const snapshot = ctx.player.snapshot;
   if (!snapshot || !snapshot.hasTrack) return null;
-  const seq = String(snapshot.clock?.trackSeq ?? '');
   const durationMs = Number(snapshot.durationMs);
-  return { seq, durationMs: Number.isFinite(durationMs) ? durationMs : 0 };
+  return {
+    identity: trackIdentity(snapshot),
+    durationMs: Number.isFinite(durationMs) ? durationMs : 0,
+  };
 };
 
 const rememberTrack = (ctx: EchoPluginContext): void => {
@@ -100,11 +146,11 @@ const rememberTrack = (ctx: EchoPluginContext): void => {
     activeTrack = null;
     return;
   }
-  if (activeTrack && activeTrack.seq === track.seq) {
+  if (activeTrack && activeTrack.identity === track.identity) {
     if (track.durationMs > 0) activeTrack.durationMs = track.durationMs;
     return;
   }
-  activeTrack = { seq: track.seq, durationMs: track.durationMs, previewShown: false };
+  activeTrack = { identity: track.identity, durationMs: track.durationMs, previewShown: false };
   previewTickAt = 0;
 };
 
@@ -193,6 +239,161 @@ const showCompletionExperience = (ctx: EchoPluginContext): void => {
   void ctx.toast.success(experienceMessage(points), { durationMs: 3000 });
 };
 
+// ── 速刷模式：每首歌从高潮段起播，高潮结束后自动切下一首 ──
+
+const statePayload = (ctx: EchoPluginContext): Record<string, JsonValue> => ({
+  ...clone(desired),
+  speedrunActive,
+});
+
+const currentTrackIdentity = (ctx: EchoPluginContext): string => trackIdentity(ctx.player.snapshot);
+
+/** 用「当前」曲目时长从缓存的区间列表里挑出本曲目实际使用的高潮段。 */
+const pickedSegment = (ctx: EchoPluginContext, track: SpeedTrack): SpeedInterval | null => {
+  const durationMs = Number(ctx.player.snapshot?.durationMs);
+  return pickSpeedInterval(track.segments, Number.isFinite(durationMs) ? durationMs : 0);
+};
+
+const jumpToClimaxStart = (ctx: EchoPluginContext): void => {
+  const track = speedTrack;
+  if (!track || !speedrunActive || disposed) return;
+  const snapshot = ctx.player.snapshot;
+  if (!snapshot || !snapshot.hasTrack) return;
+  if (currentTrackIdentity(ctx) !== track.identity) return;
+  // 加载期宿主会静默丢弃 seek（PlaybackService::seek 在 m_loading 时直接返回），
+  // 此时既不发起也不消耗重试预算，等起播后的 timeupdate 再试。
+  if (snapshot.loading || snapshot.displayState === 'loading') return;
+  const segment = pickedSegment(ctx, track);
+  if (!segment) return;
+  const position = Number(snapshot.positionMs);
+  if (!shouldJumpToStart(Number.isFinite(position) ? position : -1, segment)) return;
+  track.seekAttempts += 1;
+  track.lastSeekAt = Date.now();
+  void awaitOperation(ctx.player.seek(segment.startMs)).then(
+    () => undefined,
+    () => undefined,
+  );
+};
+
+const fetchClimax = (ctx: EchoPluginContext, hash: string): void => {
+  if (disposed || climaxPending.has(hash) || !ctx.active) return;
+  const round = generation;
+  climaxPending.add(hash);
+  const request = awaitOperation(ctx.kugou.request('songClimax', { hash }))
+    .then((response) => {
+      if (round !== generation || disposed) return;
+      const segments = parseClimaxSegments(response);
+      // Map 保持插入序，超限时淘汰最旧的 hash。
+      climaxCache.delete(hash);
+      climaxCache.set(hash, segments);
+      while (climaxCache.size > SPEEDRUN_CACHE_LIMIT) {
+        const oldest = climaxCache.keys().next().value;
+        if (oldest === undefined) break;
+        climaxCache.delete(oldest);
+      }
+      if (speedTrack && speedTrack.hash === hash) {
+        speedTrack.segments = segments;
+        jumpToClimaxStart(ctx);
+      }
+      return undefined;
+    })
+    .then(
+      () => undefined,
+      () => undefined,
+    );
+  void request.then(() => {
+    climaxPending.delete(hash);
+  });
+};
+
+const beginSpeedTrack = (ctx: EchoPluginContext): void => {
+  speedTrack = null;
+  if (!speedrunActive || disposed || !ctx.active) return;
+  const snapshot = ctx.player.snapshot;
+  const hash = String(snapshot?.track?.hash ?? '');
+  if (!snapshot || !snapshot.hasTrack || !/^[0-9a-fA-F]{32}$/.test(hash)) return;
+  speedTrack = {
+    identity: trackIdentity(snapshot),
+    hash,
+    segments: climaxCache.get(hash) ?? [],
+    seekAttempts: 0,
+    lastSeekAt: 0,
+    skipped: false,
+    lastFetchAt: Date.now(),
+  };
+  if (speedTrack.segments.length > 0) jumpToClimaxStart(ctx);
+  else fetchClimax(ctx, hash);
+};
+
+const runSpeedTick = (ctx: EchoPluginContext): void => {
+  if (!speedrunActive || disposed) return;
+  const identity = currentTrackIdentity(ctx);
+  if (!identity) {
+    speedTrack = null;
+    return;
+  }
+  // 绑定与实时快照按曲目身份逐拍核对：trackchange 时序再怎么飘，
+  // 最迟到下一次 timeupdate 也会换绑到当前曲目。
+  if (!speedTrack || speedTrack.identity !== identity) {
+    beginSpeedTrack(ctx);
+    return;
+  }
+  const track = speedTrack;
+  if (track.segments.length === 0) {
+    // 数据拉取失败时按 10s 节流重试；确认过没有高潮数据的曲目不再重试。
+    if (
+      !climaxCache.has(track.hash) &&
+      !climaxPending.has(track.hash) &&
+      Date.now() - track.lastFetchAt >= 10000
+    ) {
+      track.lastFetchAt = Date.now();
+      fetchClimax(ctx, track.hash);
+    }
+    return;
+  }
+  const snapshot = ctx.player.snapshot;
+  const position = Number(snapshot?.positionMs);
+  const finitePosition = Number.isFinite(position) ? position : -1;
+  const segment = pickedSegment(ctx, track);
+  if (!segment) return;
+  if (shouldJumpToStart(finitePosition, segment)) {
+    // 回到高潮起点之前（单曲循环重播 / 手动回退）：重新允许跳转与切歌。
+    track.skipped = false;
+  } else if (!shouldSkipClimax(finitePosition, segment)) {
+    // 跳转已落地（位于所选高潮段内）：重置重试预算，重播时还能再跳。
+    track.seekAttempts = 0;
+  }
+  // 加载期 seek 会被宿主忽略（曲目仍停在 0 附近），起播后按节流重试几次。
+  if (
+    track.seekAttempts < SPEEDRUN_SEEK_ATTEMPTS &&
+    shouldJumpToStart(finitePosition, segment) &&
+    Date.now() - track.lastSeekAt >= SPEEDRUN_SEEK_RETRY_MS
+  ) {
+    jumpToClimaxStart(ctx);
+    return;
+  }
+  if (!track.skipped && shouldSkipClimax(finitePosition, segment)) {
+    track.skipped = true;
+    void awaitOperation(ctx.player.next()).then(
+      () => undefined,
+      () => undefined,
+    );
+  }
+};
+
+const setSpeedrunActive = (ctx: EchoPluginContext, active: boolean): void => {
+  if (speedrunActive === active) return;
+  speedrunActive = active;
+  speedTrack = null;
+  if (ctx.active) ctx.ui.setState(statePayload(ctx));
+  if (active) {
+    beginSpeedTrack(ctx);
+    void ctx.toast.info('速刷模式已开启：每首歌从高潮段播放', { durationMs: 3000 });
+  } else {
+    void ctx.toast.info('已退出速刷模式', { durationMs: 3000 });
+  }
+};
+
 const registerSingleClick = (ctx: EchoPluginContext): EchoPluginRegistration | null => {
   return ctx.ui.parts.observe(
     'single-click',
@@ -219,6 +420,9 @@ export function activate(ctx: EchoPluginContext) {
   activeTrack = null;
   lastActivated = { key: '', at: 0 };
   previewTickAt = 0;
+  // 速刷是会话内开关：重新启用后回到未激活态；hash 键的高潮缓存可复用。
+  speedrunActive = false;
+  speedTrack = null;
   return Promise.all([
     awaitOperation(ctx.io.readValue(STORAGE_KEY)),
     awaitOperation(ctx.io.readValue(VIP_STORAGE_KEY)),
@@ -227,12 +431,17 @@ export function activate(ctx: EchoPluginContext) {
     vipCache = normalizeVipCache(storedVip);
     if (!ctx.active) return;
     refreshTier(ctx);
-    ctx.ui.setState(clone(desired));
+    ctx.ui.setState(statePayload(ctx));
 
     const save = (value: Record<string, JsonValue>) => {
       desired = normalizeSettings(value);
       refreshTier(ctx);
-      const snapshot = clone(desired);
+      // 开关被关掉时连会话内的速刷激活态一起退出，避免按钮隐藏了模式还在跑。
+      if (!desired.speedrun) {
+        speedrunActive = false;
+        speedTrack = null;
+      }
+      const snapshot = statePayload(ctx);
       const next = writes
         .then(() => awaitOperation(ctx.io.writeValue(STORAGE_KEY, snapshot)))
         .then(() => {
@@ -246,6 +455,10 @@ export function activate(ctx: EchoPluginContext) {
     ctx.registerCommand('miaomiao.get', () => clone(desired));
     ctx.registerCommand('miaomiao.patch', (args) => save({ ...desired, ...args }));
     ctx.registerCommand('miaomiao.reset', () => save(clone(normalizeSettings(DEFAULT_SETTINGS))));
+    ctx.registerCommand('miaomiao.speedrun', (args) => {
+      setSpeedrunActive(ctx, !!(args as Record<string, unknown> | undefined)?.active);
+      return undefined;
+    });
 
     if (!ctx.ui.registerSettings('qml/Settings.qml')) throw new Error('无法注册设置面板');
 
@@ -260,6 +473,17 @@ export function activate(ctx: EchoPluginContext) {
     );
     if (!contribution) throw new Error(ctx.ui.parts.errorMessage);
 
+    const speedrunContribution = ctx.ui.parts.contribute(
+      'speed-run',
+      { role: 'playback.page' },
+      {
+        operation: 'insert',
+        position: 'foreground',
+        component: 'qml/SpeedRun.qml',
+      },
+    );
+    if (!speedrunContribution) throw new Error(ctx.ui.parts.errorMessage);
+
     // 观察不到歌曲行（旧宿主）时该开关静默不生效，其余功能继续可用。
     registerSingleClick(ctx);
 
@@ -267,6 +491,7 @@ export function activate(ctx: EchoPluginContext) {
       'miaomiao-preview',
       'timeupdate',
       () => {
+        runSpeedTick(ctx);
         if (!desired.nextPreview || !activeTrack) return;
         showPreview(ctx);
       },
@@ -278,6 +503,7 @@ export function activate(ctx: EchoPluginContext) {
       'trackchange',
       () => {
         rememberTrack(ctx);
+        beginSpeedTrack(ctx);
       },
       true,
     );
@@ -322,4 +548,8 @@ export function deactivate() {
   vipRequest = null;
   activeTrack = null;
   previewTickAt = 0;
+  // 速刷是会话内状态；在途的高潮请求回调会因 generation/disposed 校验自行作废。
+  speedrunActive = false;
+  speedTrack = null;
+  climaxPending.clear();
 }

@@ -36,6 +36,7 @@ export const DEFAULT_SETTINGS = {
   nextPreview: false,
   completionExp: false,
   quickToBottom: false,
+  speedrun: false,
   vipTier: 'auto' as VipTierSetting,
 };
 
@@ -44,6 +45,7 @@ export type Settings = {
   nextPreview: boolean;
   completionExp: boolean;
   quickToBottom: boolean;
+  speedrun: boolean;
   vipTier: VipTierSetting;
 } & Record<string, JsonValue>;
 
@@ -57,6 +59,7 @@ export const normalizeSettings = (value: unknown): Settings => {
     nextPreview: source.nextPreview === true,
     completionExp: source.completionExp === true,
     quickToBottom: source.quickToBottom === true,
+    speedrun: source.speedrun === true,
     vipTier: isTierSetting(source.vipTier) ? source.vipTier : DEFAULT_SETTINGS.vipTier,
   };
 };
