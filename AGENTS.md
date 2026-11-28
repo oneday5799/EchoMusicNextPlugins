@@ -7,7 +7,7 @@
 
 | 分支 | 角色 |
 | --- | --- |
-| `main`（默认） | 发布分支：upstream 基线 + **每个插件的每个发布版本一个自包含提交**（版本更新 = 新增提交，不重写历史）；安装源指向这里 |
+| `main`（默认） | 发布分支：upstream 基线 + **每个插件的每个发布版本一个自包含提交**（版本更新 = 新增提交，不重写历史）；安装源指向这里。`plugins/<id>/` 只保留 `manifest.json` 与 `icon.svg`，**不上传源码** |
 | `main2` | 完整开发历史（原 main），仅归档 |
 | `local` | 新插件开发、试验；定期 merge upstream |
 | `upstream` | `hoowhoami/EchoMusicNextPlugins` |
@@ -34,17 +34,21 @@
 
 ## 发布流程：local → main（核心）
 
-原则：**main 上每个插件的每个发布版本一个自包含提交（版本更新 = 新增提交，不重写历史）**；除插件目录、
-其构建包、`echo-plugins.json` 一条新登记（仅新插件首次发布）外，
-不得改动任何上游文件（README.md、docs/、tests/、packages/、echo-plugin.build.json、其他索引条目）。
+原则：**main 上每个插件的每个发布版本一个自包含提交（版本更新 = 新增提交，不重写历史）**；**发布不含源码**：
+main 上 `plugins/<id>/` 只保留 `manifest.json` 与 `icon.svg`，`src/`、`qml/`、`LICENSE`、
+`plugin.config.json`、`README.md` 等源码与配套文件仅存在于 local（构建包 `.echomod` 自含运行所需
+全部内容）。除插件登记文件（即上述两个文件）、其构建包、`echo-plugins.json` 一条新登记
+（仅新插件首次发布）外，不得改动任何上游文件（README.md、docs/、tests/、packages/、
+echo-plugin.build.json、其他索引条目）。
 
 1. 确认 local 已合并最新 `upstream/main`，插件版本冻结，`npm test` 全绿。
 2. 在 main 上创建单个提交（文件从 local 检出）：
 
    ```bash
    git checkout main
-   git checkout local -- plugins/<id>
+   git checkout local -- plugins/<id>/manifest.json plugins/<id>/icon.svg
    git checkout local -- artifacts/<id>-<version>.echomod
+   # 注意：不要整目录检出 plugins/<id>，源码（src/、qml/ 等）不得进入 main。
    # 新插件：编辑 echo-plugins.json，在 plugins 数组末尾追加一条登记：
    # { "id": "<id>", "repo": "https://github.com/oneday5799/EchoMusicNextPlugins", "path": "plugins/<id>" }
    git commit -m "feat: add <id> plugin"
@@ -62,8 +66,8 @@
    ```
 
 6. **插件版本更新 = 在 main 新增一个自包含提交**（不新增 `echo-plugins.json` 条目）：检出新版
-   插件目录与新构建包，并删除旧版本构建包（manifest 只指向当前版本），提交信息如
-   `feat: update <id> plugin to <version>`；**不重写该插件已有的提交**，保持线性历史。
+   `manifest.json` / `icon.svg` 与新构建包，并删除旧版本构建包（manifest 只指向当前版本），
+   提交信息如 `feat: update <id> plugin to <version>`；**不重写该插件已有的提交**，保持线性历史。
    仅当需要修正已推送提交本身的错误（补包、改哈希、补登记）时才重写该提交及其后的插件提交
    （local-music 类后续提交会被重放），用 `--force-with-lease` 推送；重写前先建 `backup/*` 分支。
 
@@ -76,4 +80,6 @@ local 与 main 都用 `git merge upstream/main`；`echo-plugins.json` / `echo-pl
 
 直连 GitHub 失败：`git -c http.proxy=http://127.0.0.1:7890 <cmd>`；
 `schannel` 握手失败：追加 `-c http.sslBackend=openssl`；
-Node 侧联网脚本（如 `npm run check:published`）设 `HTTPS_PROXY=http://127.0.0.1:7890`。
+Node 侧联网脚本（如 `npm run check:published`）设 `HTTPS_PROXY=http://127.0.0.1:7890`，
+Node ≥ 24 还需 `NODE_USE_ENV_PROXY=1`（原生 fetch 默认不读代理环境变量）；
+`check:published` / `npm test` 另需 `ECHO_QSB` 指向 Qt 6.12.1 的 `qsb.exe`。
