@@ -19,4 +19,4 @@
 
 命令（管理页/`executeCommand` 可用）：`open-detail` 参数 `{ name, resourceId }`，导航到宿主详情页，供皮肤内部使用。
 
-构建：仓库根执行 `npm run build`；生成 `dist/apple-music-style-1.0.0.echomod`。通过插件管理面板安装，或使用 `--plugin-dir` 加载构建目录。SDK 保持 1.0.0，插件版本 1.0.0。
+构建：仓库根执行 `npm run build`；生成 `dist/apple-music-style-1.0.1.echomod`。通过插件管理面板安装，或使用 `--plugin-dir` 加载构建目录。SDK 保持 1.0.0，插件版本 1.0.1（1.0.1 起 qml/amll/base 模块经构建转译为 ES2016，满足包校验的 ES2016 基线）。

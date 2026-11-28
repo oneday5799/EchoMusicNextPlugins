@@ -31,5 +31,6 @@
     "qml/icons/play.svg",
     "qml/icons/pause.svg",
     "qml/icons/loop.svg"
-  ]
+  ],
+  "modules": ["qml"]
 }
