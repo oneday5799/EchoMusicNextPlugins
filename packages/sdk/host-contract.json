@@ -174,7 +174,6 @@
     "lyrics.resolvers",
     "lyrics.write",
     "playback.audioSource",
-    "playback.favorites",
     "playback.queues",
     "lifecycle",
     "operations",
@@ -1918,67 +1917,6 @@
       ],
       "properties": []
     },
-    "EchoPluginFavoriteProvider": {
-      "enums": [],
-      "methods": [
-        {
-          "name": "activeChanged",
-          "parameters": [],
-          "returnType": "void",
-          "signal": true
-        },
-        {
-          "name": "invalidate",
-          "parameters": ["QString"],
-          "returnType": "bool",
-          "signal": false
-        },
-        {
-          "name": "invalidate",
-          "parameters": [],
-          "returnType": "bool",
-          "signal": false
-        },
-        {
-          "name": "dispose",
-          "parameters": [],
-          "returnType": "void",
-          "signal": false
-        }
-      ],
-      "properties": [
-        {
-          "constant": false,
-          "name": "active",
-          "type": "bool",
-          "writable": false
-        },
-        {
-          "constant": true,
-          "name": "key",
-          "type": "QString",
-          "writable": false
-        },
-        {
-          "constant": true,
-          "name": "revision",
-          "type": "QString",
-          "writable": false
-        }
-      ]
-    },
-    "EchoPluginFavorites": {
-      "enums": [],
-      "methods": [
-        {
-          "name": "registerProvider",
-          "parameters": ["QString", "QJSValue"],
-          "returnType": "EchoMusic::EchoPluginFavoriteProvider*",
-          "signal": false
-        }
-      ],
-      "properties": []
-    },
     "EchoPluginFiles": {
       "enums": [],
       "methods": [
@@ -3016,12 +2954,6 @@
           "constant": true,
           "name": "audioSource",
           "type": "EchoMusic::EchoPluginAudioSource*",
-          "writable": false
-        },
-        {
-          "constant": true,
-          "name": "favorites",
-          "type": "EchoMusic::EchoPluginFavorites*",
           "writable": false
         },
         {

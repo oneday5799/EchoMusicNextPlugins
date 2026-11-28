@@ -111,26 +111,6 @@ export function parsePublication(published, entry) {
   return { ...entry, ...distribution, manifest, artifactUrl };
 }
 
-// Official packages use one immutable release per plugin version.
-export function releaseLocation(repo, manifest) {
-  const owner = repository(repo);
-  parseEntry({ id: manifest.id, repo });
-  if (
-    typeof manifest.version !== 'string' ||
-    !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(
-      manifest.version,
-    )
-  )
-    throw new Error('Expected a plugin SemVer');
-  const tag = `${manifest.id}-v${manifest.version}`;
-  const name = `${manifest.id}-${manifest.version}.echomod`;
-  return {
-    tag,
-    name,
-    artifact: `https://github.com/${owner}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`,
-  };
-}
-
 export async function readIndex(root, sourceRepo) {
   if (!sourceRepo) {
     try {
@@ -184,7 +164,7 @@ export async function publicationEntry(file, options) {
   parsePublication(publication, { id: manifest.id, repository: 'author/repository', ref: 'HEAD' });
   return publication;
 }
-export async function downloadPublication(url, limit, fetcher = fetch) {
+async function download(url, limit, fetcher) {
   for (let redirects = 0; redirects <= 8; redirects++) {
     const target = new URL(url);
     if (target.protocol !== 'https:' || target.username || target.password || target.hash)
@@ -235,13 +215,11 @@ export async function checkPublished(root, { sourceRepo, fetcher = fetch, scope 
     for (const entry of selected) {
       try {
         const resolved = parsePublication(
-          JSON.parse(
-            (await downloadPublication(entry.manifestUrl, 256 * 1024, fetcher)).toString('utf8'),
-          ),
+          JSON.parse((await download(entry.manifestUrl, 256 * 1024, fetcher)).toString('utf8')),
           entry,
         );
         const manifest = await validateManifest(resolved.manifest);
-        const bytes = await downloadPublication(resolved.artifactUrl, 128 * 1024 * 1024, fetcher);
+        const bytes = await download(resolved.artifactUrl, 128 * 1024 * 1024, fetcher);
         if (createHash('sha256').update(bytes).digest('hex') !== resolved.sha256)
           throw new Error(`Published SHA-256 mismatch: ${entry.id}`);
         const file = path.join(directory, `${entry.id}.echomod`);

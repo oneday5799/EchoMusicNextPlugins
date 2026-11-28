@@ -27,9 +27,7 @@ echo-plugin index-entry dist/my-plugin-1.0.0.echomod \
   --repo https://github.com/author/my-plugin --path my-plugin
 ```
 
-命令只生成本地文件，不上传或推送。`prepare-index` 在 `dist/` 生成包和 `dist/publications/<pluginId>.json` 候选清单，保留源码 manifest 的现有发布信息，仅更新索引定位并保留第三方条目；`check-index` 离线校验定位，`check-published` 校验远端 manifest、包哈希和完整清单。
-
-官方包由手动 CI 上传 GitHub Releases，完成公开下载校验后提交作者 manifest；包不提交到 Git。首次迁移保留旧包原始字节和 Git 历史，详见[发布指南](../../docs/plugin-packages.md#官方-release-发布)。
+命令只生成本地文件，不上传或推送。`prepare-index` 自动准备本仓库的包与作者 manifest 并保留第三方定位；`check-index` 离线校验定位，`check-published` 校验远端 manifest、包哈希和完整清单。
 
 `check-published --scope official|third-party|all` 按作者仓库选择校验范围，默认 `all`；源仓库来自 `echo-plugin.build.json.repository` 或 `--repo`。官方构建与第三方发布校验使用独立的手动 Actions，第三方失败不阻塞官方打包。
 
@@ -37,6 +35,6 @@ echo-plugin index-entry dist/my-plugin-1.0.0.echomod \
 
 GPU 着色器可在 plugin.config.json 的 shaders 中声明 source/output/target（rhi 或 quick），由匹配宿主 Qt 版本的 qsb 编译并验证跨后端包。设置 ECHO_QSB 或将 qsb 放入 PATH。编译失败保留旧产物，发布信息与包仍执行哈希校验。详见[GPU 绘图](../../docs/graphics.md)。
 
-打包时可设置 `ECHO_NATIVE_SHADER_PACKS` 导入完整三端着色器缓存，并以 `ECHO_SHADER_PACK_TOOL` 指定 Qt6.12.1 的原生合并/校验工具。声明在本地构建清单 `nativeShaderPlugins` 中的插件，发布准备缺少完整缓存会失败；工具与编译器不进入运行包。见[原生着色器预编译](../../docs/graphics.md#原生着色器预编译)。
+打包时可设置 `ECHO_NATIVE_SHADER_PACKS` 导入完整三端着色器缓存，并以 `ECHO_SHADER_PACK_TOOL` 指定 Qt6.12.0 的原生合并/校验工具。声明在本地构建清单 `nativeShaderPlugins` 中的插件，发布准备缺少完整缓存会失败；工具与编译器不进入运行包。见[原生着色器预编译](../../docs/graphics.md#原生着色器预编译)。
 
-`test-host --suite favorites` 保留真实宿主契约/包启动检查，定向执行自定义曲目收藏的生产底栏、页内状态同步与取消回归；完整 SDK 验收仍使用默认 `all`。
+入口包默认保留注释与原始标识符，便于读取宿主记录的异常堆栈。设置 `ECHO_MINIFY=1` 后构建会压缩入口模块（标识符改名、去空白、常量内联），体积约减半；它只是提高逆向门槛，不是加密——宿主必须拿到可直接执行的 ES 源码，解密密钥也只能随包下发。压缩改变产物字节，需要重新执行 `publish-manifest` 刷新 `sha256`；未设置该变量时产物字节不变，不影响已发布版本。

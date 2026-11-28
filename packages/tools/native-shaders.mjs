@@ -16,9 +16,8 @@ import {
   rm,
   copyFile,
 } from 'node:fs/promises';
-import { loadContract } from './contract.mjs';
-const execute = promisify(execFile);
-const { qtVersion } = await loadContract();
+const execute = promisify(execFile),
+  qtVersion = '6.12.0';
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const tool = () => process.env.ECHO_SHADER_PACK_TOOL || 'echo-plugin-shader-pack';
 const run = (command, args, options = {}) =>

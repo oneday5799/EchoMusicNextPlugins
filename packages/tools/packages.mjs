@@ -22,7 +22,7 @@ import { sdkRoot, readJson, loadContract, rangeContains } from './contract.mjs';
 import { packPluginArchive, unpackPluginArchive } from './archives.mjs';
 import { dependencyOrder } from './dependencies.mjs';
 import { bakeShaders, validateShader } from './shaders.mjs';
-import { readIndex, indexEntry, publicationEntry, parseEntry, releaseLocation } from './index.mjs';
+import { readIndex, indexEntry, publicationEntry, parseEntry } from './index.mjs';
 
 const maximumBytes = 128 * 1024 * 1024;
 const validateSchema = new Ajv({ allErrors: true, strict: true }).compile(
@@ -216,6 +216,9 @@ function typecheck(entry) {
     types: [],
     allowJs: true,
     checkJs: true,
+    // Relative .ts imports keep `node --test` type-stripping resolvable; esbuild
+    // handles them natively and noEmit makes the extension-only import legal.
+    allowImportingTsExtensions: true,
   });
   const diagnostics = ts.getPreEmitDiagnostics(program);
   if (diagnostics.length)
@@ -258,6 +261,10 @@ export async function buildPackage(source, outputRoot, { version } = {}) {
   const entry = await containedFile(source, config.entry);
   if (!/\.(ts|js|mjs)$/.test(entry)) throw new Error('Author entry must be .ts/.js/.mjs');
   typecheck(entry);
+  // ECHO_MINIFY=1 压缩入口包（标识符改名 + 去空白 + 常量内联）。不是加密：
+  // 宿主必须拿到可执行的 ES 源码，密钥也只能随包下发。默认关闭以保证可读的报错堆栈，
+  // 且未设置时产物字节不变，已有发布的 sha256 不受影响。
+  const minify = process.env.ECHO_MINIFY === '1' || process.env.ECHO_MINIFY === 'true';
   const result = await build({
     entryPoints: [entry],
     bundle: true,
@@ -269,6 +276,7 @@ export async function buildPackage(source, outputRoot, { version } = {}) {
     external: ['echo:plugin-sdk'],
     charset: 'utf8',
     legalComments: 'inline',
+    minify,
     logLevel: 'silent',
   });
   outputRoot = path.resolve(outputRoot);
@@ -418,12 +426,11 @@ export async function prepareIndex(root) {
       );
   }
   const destinations = await buildIndex(root);
-  const publications = path.join(root, 'dist/publications');
-  await mkdir(publications, { recursive: true });
+  await mkdir(path.join(root, 'artifacts'), { recursive: true });
   for (let i = 0; i < sources.length; ++i) {
     const { manifest, source } = sources[i];
     const filename = `${manifest.id}-${manifest.version}.echomod`;
-    const { artifact } = releaseLocation(config.repository, manifest);
+    const artifact = `artifacts/${filename}`;
     const file = path.join(root, 'dist', filename);
     const entry = await indexEntry(file, {
       repo: config.repository,
@@ -437,9 +444,10 @@ export async function prepareIndex(root) {
     if (entry.ref && entry.ref !== 'HEAD') portable.ref = entry.ref;
     if (previous >= 0) published.original.plugins[previous] = portable;
     else published.original.plugins.push(portable);
+    await writeFile(path.join(root, artifact), await readFile(file));
     const publication = await publicationEntry(file, { artifact });
-    // Candidate metadata stays beside local outputs until the asset is published.
-    const manifestFile = path.join(publications, `${manifest.id}.json`);
+    // The complete publication moves atomically after its package is present.
+    const manifestFile = path.join(source, 'manifest.json');
     const pending = `${manifestFile}.${randomUUID()}.tmp`;
     try {
       await writeFile(pending, `${JSON.stringify(publication, null, 2)}\n`);

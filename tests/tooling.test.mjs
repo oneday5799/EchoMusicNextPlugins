@@ -25,6 +25,7 @@ import {
 } from '../packages/tools/index.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { parse } from 'acorn';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 async function author(t) {
@@ -91,10 +92,9 @@ test('resource and presentation bindings retain native return types and state', 
 });
 
 test('manifest compatibility, source-only index and comparator intersections', async () => {
-  assert.deepEqual(
-    (await localPackages(root)).map(({ manifest }) => manifest.id),
-    ['spectrum-visualizer', 'dynamic-themes', 'webdav-backup', 'folia-lyrics-skin'],
-  );
+  // local 分支的构建清单含本地特有插件，通用计数断言与清单驱动，避免硬编码 id 列表
+  const build = JSON.parse(await readFile(path.join(root, 'echo-plugin.build.json'), 'utf8'));
+  assert.equal((await localPackages(root)).length, build.plugins.length);
   assert.equal(rangeContains('>=0.1.0 <1.0.0', '0.1.0'), true);
   assert.equal(rangeContains('>=1.0.0', '0.1.0'), false);
   assert.equal(rangeContains('^1.0.0', '1.0.0'), false);
@@ -107,6 +107,37 @@ test('manifest compatibility, source-only index and comparator intersections', a
   manifest.requires.features.pop();
   manifest.entry = '../entry.mjs';
   await assert.rejects(validateManifest(manifest), /contained relative path/);
+});
+
+test('ECHO_MINIFY shrinks the entry while keeping the exported activate surface', async (t) => {
+  const { source, output } = await author(t);
+  const plain = await buildPluginArchive(source, output);
+  const plainEntry = await readFile(path.join(output, 'spectrum-visualizer', 'entry.mjs'), 'utf8');
+  const previous = process.env.ECHO_MINIFY;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ECHO_MINIFY;
+    else process.env.ECHO_MINIFY = previous;
+  });
+  process.env.ECHO_MINIFY = '1';
+  const minified = await buildPluginArchive(source, output);
+  const entryFile = path.join(output, 'spectrum-visualizer', 'entry.mjs');
+  const minifiedEntry = await readFile(entryFile, 'utf8');
+  assert.ok(minifiedEntry.length < plainEntry.length);
+  // 仍然是宿主可导入的 ES2016 模块，且 activate 仍以具名导出出现
+  const ast = parse(minifiedEntry, { ecmaVersion: 2016, sourceType: 'module' });
+  assert.ok(
+    ast.body.some(
+      (node) =>
+        node.type === 'ExportNamedDeclaration' &&
+        node.specifiers?.some((value) => value.exported.name === 'activate'),
+    ),
+  );
+  assert.equal((await validatePackage(minified.file)).id, 'spectrum-visualizer');
+  assert.notEqual(minified.sha256, plain.sha256);
+  // 关闭开关后恢复原产物字节，避免污染已发布哈希
+  delete process.env.ECHO_MINIFY;
+  const restored = await buildPluginArchive(source, output);
+  assert.equal(restored.sha256, plain.sha256);
 });
 
 test('echomod is a deterministic validated container and corrupted contents are rejected', async (t) => {
@@ -180,9 +211,7 @@ test('stable author locators discover updates through manifests and verify packa
   const { source, output } = await author(t);
   const repository = path.dirname(source);
   const indexFile = path.join(repository, 'echo-plugins.json');
-  const sourceManifest = path.join(source, 'manifest.json');
-  const originalSource = await readFile(sourceManifest);
-  const manifestFile = path.join(repository, 'dist/publications/spectrum-visualizer.json');
+  const manifestFile = path.join(source, 'manifest.json');
   await writeFile(indexFile, JSON.stringify({ schemaVersion: 2, plugins: [] }));
   await writeFile(
     path.join(repository, 'echo-plugin.build.json'),
@@ -194,23 +223,14 @@ test('stable author locators discover updates through manifests and verify packa
   const [locator] = index.plugins;
   assert.deepEqual(locator, { id: 'spectrum-visualizer', path: 'source' });
   const first = JSON.parse(await readFile(manifestFile, 'utf8'));
-  assert.equal(
-    first.distribution.artifact,
-    'https://github.com/test/official/releases/download/spectrum-visualizer-v1.0.0/spectrum-visualizer-1.0.0.echomod',
-  );
+  assert.equal(first.distribution.artifact, 'artifacts/spectrum-visualizer-1.0.0.echomod');
   assert.deepEqual(
-    await readFile(sourceManifest),
-    originalSource,
-    'preparation must not advertise an unpublished asset',
-  );
-  await assert.rejects(stat(path.join(repository, 'artifacts')));
-  assert.deepEqual(
-    await readFile(path.join(output, 'spectrum-visualizer-1.0.0.echomod')),
+    await readFile(path.join(repository, first.distribution.artifact)),
     await readFile(path.join(output, 'spectrum-visualizer-1.0.0.echomod')),
   );
   assert.equal(
     Object.hasOwn(
-      await validatePackage(path.join(output, 'spectrum-visualizer-1.0.0.echomod')),
+      await validatePackage(path.join(repository, first.distribution.artifact)),
       'distribution',
     ),
     false,
@@ -219,7 +239,7 @@ test('stable author locators discover updates through manifests and verify packa
     const url = new URL(decodeURIComponent(req.url.slice(1)));
     const resource = url.pathname.endsWith('manifest.json')
       ? manifestFile
-      : path.join(output, decodeURIComponent(url.pathname.split('/').at(-1)));
+      : path.join(repository, decodeURIComponent(url.pathname.split('/HEAD/')[1]));
     res.end(await readFile(resource));
   });
   server.listen(0, '127.0.0.1');
@@ -231,7 +251,7 @@ test('stable author locators discover updates through manifests and verify packa
   const fetcher = (url, options) =>
     fetch(`http://127.0.0.1:${server.address().port}/${encodeURIComponent(url)}`, options);
   assert.equal((await checkPublished(repository, { fetcher }))[0].version, '1.0.0');
-  await writeFile(sourceManifest, JSON.stringify({ ...first, version: '1.0.1' }));
+  await writeFile(manifestFile, JSON.stringify({ ...first, version: '1.0.1' }));
   await prepareIndex(repository);
   assert.equal(await readFile(indexFile, 'utf8'), originalIndex);
   const second = JSON.parse(await readFile(manifestFile, 'utf8'));
@@ -239,7 +259,7 @@ test('stable author locators discover updates through manifests and verify packa
   assert.equal((await checkPublished(repository, { fetcher }))[0].version, '1.0.1');
   // Publication metadata cannot recursively enter the package or alter a rebuild's hash.
   assert.equal((await buildPluginArchive(source, output)).sha256, second.distribution.sha256);
-  const independent = await indexEntry(path.join(output, 'spectrum-visualizer-1.0.1.echomod'), {
+  const independent = await indexEntry(path.join(repository, second.distribution.artifact), {
     repo: 'https://github.com/another/independent.git/',
     path: '',
   });
@@ -247,12 +267,9 @@ test('stable author locators discover updates through manifests and verify packa
   assert.equal(parsed.repository, 'another/independent');
   assert.equal(parsed.ref, 'HEAD');
   assert.match(parsed.manifestUrl, /HEAD\/manifest.json$/);
-  const publication = await publicationEntry(
-    path.join(output, 'spectrum-visualizer-1.0.1.echomod'),
-    {
-      artifact: 'https://github.com/another/independent/releases/download/v1/plugin.echomod',
-    },
-  );
+  const publication = await publicationEntry(path.join(repository, second.distribution.artifact), {
+    artifact: 'https://github.com/another/independent/releases/download/v1/plugin.echomod',
+  });
   assert.equal(
     parsePublication(publication, parsed).artifactUrl,
     publication.distribution.artifact,
@@ -352,7 +369,18 @@ export function activate(ctx: EchoPluginContext) { ctx.player.volume = 9; }
 test('validator rejects incompatible syntax, missing activation and native QML plugins', async (t) => {
   const { source, output } = await author(t);
   const built = await buildPackage(source, output);
+  // 非 es2016 可解析的语法（QML V4 兼容底线）由 acorn 解析器直接拒绝
   await writeFile(path.join(built, 'entry.mjs'), 'export async function activate(ctx) {}');
+  await assert.rejects(validatePackage(built), /Unexpected token/);
+  await writeFile(
+    path.join(built, 'entry.mjs'),
+    'class A { field = 1 }\nexport function activate(ctx) { return A; }',
+  );
+  await assert.rejects(validatePackage(built), /Unexpected token/);
+  await writeFile(
+    path.join(built, 'entry.mjs'),
+    'export function activate(ctx) { return { ...ctx, a: 1 }; }',
+  );
   await assert.rejects(validatePackage(built), /Unexpected token/);
   await writeFile(path.join(built, 'entry.mjs'), 'export function deactivate(ctx) {}');
   await assert.rejects(validatePackage(built), /export activate/);

@@ -27,7 +27,7 @@ npm run prepare:source
 npm run check:published
 ```
 
-prepare:source 将本地包和候选发布清单写入 dist/，只更新索引定位并保留第三方条目，不提前修改源码 manifest 的发布信息。check:published 检查远端作者资源，不重建第三方源码。正式 .echomod 作为 GitHub Release 附件分发，源码仓库仅提交源码、索引与 manifest；本地命令不上传或推送。官方手动 Actions 在三平台检查通过后先上传并校验包，再提交匹配的作者 manifest；详见[发布指南](docs/plugin-packages.md)。
+prepare:source 只构建/发布本地清单并保留第三方条目；check:published 检查远端作者资源，不重建第三方源码。生成入口只需进入正式包。命令不自动推送或发布，提交作者仓库的产物与 manifest 后远端才会更新；官方索引只在首次收录或定位变化时调整。
 
 ## 文档和插件
 
@@ -35,8 +35,10 @@ prepare:source 将本地包和候选发布清单写入 dist/，只更新索引�
 - [已实现SDK](docs/sdk.md)：真实API、能力和限制。
 - [双仓库契约](docs/repository-contract.md)：宿主导出、SDK检查和版本维护。
 - [频谱可视化](plugins/spectrum-visualizer/README.md)：真实播放器 PCM、五种模式、播放栏/Mini/歌词页与持久设置。
+- [云盘优先](plugins/cloud-priority/README.md)：曲库歌曲在云盘存在时自动切换到云盘文件，复用宿主音源索引与公开播放控制。
 - [动态主题](plugins/dynamic-themes/README.md)：五款整窗主题、实时光效与分层动画，可单独构建安装包。
 - [WebDAV 备份](plugins/webdav-backup/README.md)：将应用设置、插件和插件数据保存到自己的 WebDAV 存储，接入主程序备份与恢复。
+- [GitHub 加速](plugins/github-accelerate/README.md)：每日拉取社区镜像列表并测速选优，一键复制推荐地址到宿主网络设置。
 
 ## 许可证
 
