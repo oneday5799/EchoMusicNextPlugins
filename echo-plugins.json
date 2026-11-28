@@ -51,6 +51,11 @@
       "id": "github-accelerate",
       "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
       "path": "plugins/github-accelerate"
+    },
+    {
+      "id": "miaomiao-tools",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/miaomiao-tools"
     }
   ]
 }
