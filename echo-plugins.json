@@ -21,14 +21,14 @@
       "path": "plugins/custom-icon"
     },
     {
-      "id": "local-music",
-      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
-      "path": "plugins/local-music"
-    },
-    {
       "id": "taskbar-lyrics",
       "repo": "https://github.com/carsongame/echomusic-taskbarlyrics",
       "path": "next/taskbar-lyrics"
+    },
+    {
+      "id": "local-music",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/local-music"
     },
     {
       "id": "dynamic-themes",
@@ -39,11 +39,6 @@
       "path": "plugins/webdav-backup"
     },
     {
-      "id": "github-accelerate",
-      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
-      "path": "plugins/github-accelerate"
-    },
-    {
       "id": "apple-music-style",
       "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
       "path": "plugins/apple-music-style"
@@ -51,6 +46,11 @@
     {
       "id": "folia-lyrics-skin",
       "path": "plugins/folia-lyrics-skin"
+    },
+    {
+      "id": "github-accelerate",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/github-accelerate"
     },
     {
       "id": "std-vip-gift",
