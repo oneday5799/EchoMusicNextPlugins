@@ -25,7 +25,7 @@
 
 ## 码池版本头
 
-码池 Worker 按 `X-Plugin-Version` 做 `MIN_CLIENT_VERSION`（当前 1.2.0）门禁。插件版本 1.2.7 直接满足，请求头即携带 manifest 中的真实版本（`PLUGIN_VERSION` 常量与 manifest 同步维护，宿主上下文不暴露 manifest）；后续升级码池协议时以该头为准判断客户端兼容性。
+码池 Worker 按 `X-Plugin-Version` 做 `MIN_CLIENT_VERSION`（当前 1.2.0）门禁。插件版本 1.2.8 直接满足，请求头即携带 manifest 中的真实版本（`PLUGIN_VERSION` 常量与 manifest 同步维护，宿主上下文不暴露 manifest）；后续升级码池协议时以该头为准判断客户端兼容性。
 
 ## 换设备/重装后的“身份校验失败”恢复
 
@@ -39,4 +39,4 @@
 
 ## 构建
 
-仓库根执行 `npm run build`，生成 `dist/auto-team-vip-1.2.7.echomod`；`--plugin-dir` 加载构建目录可开发调试。图标沿用旧插件 MIT 许可，见 `LICENSE`。
+仓库根执行 `npm run build`，生成 `dist/auto-team-vip-1.2.8.echomod`；`--plugin-dir` 加载构建目录可开发调试。图标沿用旧插件 MIT 许可，见 `LICENSE`。

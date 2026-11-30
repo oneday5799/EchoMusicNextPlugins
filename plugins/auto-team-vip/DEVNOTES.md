@@ -201,3 +201,28 @@ distribution 哈希。
 - 记录暂不改的事项：1.2.7 tag（旧字节）与 main 1.2.7（新字节）并存，新模型发布时
   再决定是否升 1.2.8；pool_empty 提示会覆盖 create_team_failed（旧插件同语义）；
   关闭开关触发的 refresh 也会经手动模式建队（既有设计）。
+
+## 2026-11-30 test 分支：前置建队版 + floating palette 合并（1.2.8）
+
+`test` 上的 1.2.8（提交 b565448）只做了面板配色适配，其 `src/runner.ts` 仍是已废弃的
+joiner-first（`pool_empty` 才补建队），也缺少账号切换清除 `joinBlockedPeriods` 的修正。
+直接以该状态发布 1.2.8 等于回退 1.2.7 已上线的前置建队行为，故在 test 上重做合并：
+
+- 源码回退到 tag `auto-team-vip-v1.2.7` 指向的提交 `90a4f13`（1.2.7 最终态）：
+  `src/runner.ts`、`src/entry.ts`、`README.md`、`DEVNOTES.md`、`tests/auto-team-vip.test.mjs`
+  与该提交逐字节相同；自动模式恢复 ② MYINFO 后前置建队 → ③ 快照入池 → 租码加入，
+  `pool_empty` 仅武装空池退避并提示等待。
+- 在此之上重新叠加 b565448 的 floating palette 适配：`TeamPanelBody.qml` 保留
+  `required property ThemeColors colors` 与全部 `colors.*` 绑定，`PanelDialog.qml` 传
+  `Theme.floating`、`TeamPanel.qml` 传 `Theme.colors`。QML 相对 90a4f13 的差异仅为配色
+  绑定，无逻辑改动。
+- 面板文案按前置建队语义收敛（原版 joiner-first 措辞已无意义）：「将自动建队并分享
+  组队码，同时加入可用的队伍」「已开启：自动建队入池并展示队伍码，同时加入他人队伍」。
+- 版本 1.2.7 → 1.2.8（entry.ts 的 `PLUGIN_VERSION` 与 manifest 同步）。1.2.8 从未发布
+  过 Release（远端仅有 1.2.7 及更早），故同一版本号下重建产物不违反“已发布产物不可变”。
+- 产物 `artifacts/auto-team-vip-1.2.8.echomod` 重建后为
+  `628f246f9d98579e0474284ec5b57902b0c31b141ec090415da2312ceaa168f2`
+  （合并前 b565448 记录的 `9619f2c0…` 作废）；已验证两次独立构建字节一致。
+- 校验：插件测试 61/61；全量 564 通过 / 0 失败 / 2 跳过；tsc 无错误；prettier 合规。
+  注：宿主 Qt 已升级到 6.12.1，qsb 路径为
+  `EchoMusicNext/build/qt-official/6.12.1/msvc2022_64/bin/qsb.exe`（6.12.0 已移除）。
