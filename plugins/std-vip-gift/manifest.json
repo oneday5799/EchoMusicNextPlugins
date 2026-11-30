@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "id": "std-vip-gift",
   "name": "自动领取VIP",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "自动领取概念VIP和豪华VIP，概念版和标准版通用，入口在顶部。",
   "author": "Oneday5799",
   "license": "MIT",
@@ -45,7 +45,7 @@
     "酷狗"
   ],
   "distribution": {
-    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/std-vip-gift-v1.0.1/std-vip-gift-1.0.1.echomod",
-    "sha256": "91656c9a906c7bad21685bd6bb3f6193cc40c35070ef716cb774be4ffa1cc062"
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/std-vip-gift-v1.0.2/std-vip-gift-1.0.2.echomod",
+    "sha256": "24487f55a4f97602b5aa628e7d235f1f559a69400bf01b890b706c82df7d1de6"
   }
 }
