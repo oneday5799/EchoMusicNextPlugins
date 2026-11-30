@@ -41,6 +41,6 @@
   "tags": ["组队", "VIP"],
   "distribution": {
     "artifact": "artifacts/auto-team-vip-1.2.8.echomod",
-    "sha256": "9619f2c0a6bcde349ffe24a4d4edc01cdb6cce55aaf0aa76538d90a740fcb4f6"
+    "sha256": "628f246f9d98579e0474284ec5b57902b0c31b141ec090415da2312ceaa168f2"
   }
 }
