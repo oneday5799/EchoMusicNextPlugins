@@ -21,14 +21,14 @@
       "path": "plugins/custom-icon"
     },
     {
-      "id": "local-music",
-      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
-      "path": "plugins/local-music"
-    },
-    {
       "id": "taskbar-lyrics",
       "repo": "https://github.com/carsongame/echomusic-taskbarlyrics",
       "path": "next/taskbar-lyrics"
+    },
+    {
+      "id": "local-music",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/local-music"
     },
     {
       "id": "dynamic-themes",
@@ -37,11 +37,6 @@
     {
       "id": "webdav-backup",
       "path": "plugins/webdav-backup"
-    },
-    {
-      "id": "github-accelerate",
-      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
-      "path": "plugins/github-accelerate"
     },
     {
       "id": "apple-music-style",
@@ -55,6 +50,16 @@
     {
       "id": "tingfm-radio",
       "repo": "https://github.com/EchoMusic-org/next-tingfm-radio"
+    },
+    {
+      "id": "github-accelerate",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/github-accelerate"
+    },
+    {
+      "id": "miaomiao-tools",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/miaomiao-tools"
     }
   ]
 }

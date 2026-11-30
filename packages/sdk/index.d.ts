@@ -205,9 +205,13 @@ declare module 'echo:plugin-sdk' {
     readonly lineText: string;
     readonly startMs: number;
     readonly durationMs: number;
-    readonly words: JsonValue[];
+    /** Original word timestamps; add LyricsInfo.offsetMs for playback time. */
+    readonly words: LyricWord[];
     readonly translation: string;
     readonly romanization: string;
+    /** Presentation groups inheriting base-word times, before offsetMs.
+     * Empty without word timing or alignable romanization; not measured syllable timing. */
+    readonly romanizationWords: LyricWord[];
     readonly filtered: boolean;
     readonly wordTimed: boolean;
   }
@@ -1183,6 +1187,21 @@ declare module 'echo:plugin-sdk' {
     move(key: string, revision: string, from: number, to: number): EchoPluginOperation;
     clear(key: string, revision: string): EchoPluginOperation;
   }
+  export interface MediaReadOptions {
+    /** Positive safe integer, default 32 MiB; checked against actual bytes. */
+    maxBytes?: number;
+    /** Total body read timeout, 1..86400000 ms; default 30000. */
+    timeoutMs?: number;
+    /** Expected player.revision; omitted means the revision at invocation. */
+    revision?: string;
+  }
+  export interface MediaReadResult {
+    readonly data: ArrayBuffer;
+    readonly byteLength: number;
+    readonly mimeType: string;
+    readonly revision: string;
+    readonly track: PluginTrack;
+  }
   export interface EchoPluginPlayer {
     readonly clock: PlaybackClockSnapshot;
     readonly clockChanged: QtSignal;
@@ -1196,6 +1215,9 @@ declare module 'echo:plugin-sdk' {
     readonly lyricChanged: QtSignal;
     readonly eventOccurred: QtSignal<[event: string, payload: PlaybackSnapshot]>;
     lyricSnapshot(): LyricsSnapshot;
+    /** Requires mediaRead authorization. Reads the resolved local/HTTP audio file.
+     * Canceled on source/account/grant/scope changes; playlists/live are unsupported. */
+    readMedia(options?: MediaReadOptions): EchoPluginOperation<MediaReadResult>;
     control(action: PresentationCommand, arguments?: PresentationArguments): EchoPluginOperation;
     on(
       id: string,
@@ -3215,7 +3237,9 @@ declare module 'echo:plugin-sdk' {
     path?: string;
     allowCrossOrigin?: boolean;
     maxConnections?: number;
+    /** Positive safe integer; defaults to 1 MiB. Text is measured as UTF-8 bytes. */
     maxMessageBytes?: number;
+    /** Positive safe integer >= maxMessageBytes; defaults to max(4 MiB, maxMessageBytes). */
     maxBufferedBytes?: number;
   }
   export interface WebServerRequest {
@@ -3311,6 +3335,10 @@ declare module 'echo:plugin-sdk' {
     headers?: Record<string, string>;
     protocols?: string[];
     connectTimeoutMs?: number;
+    /** Positive safe integer; defaults to 1 MiB. Text is measured as UTF-8 bytes. */
+    maxMessageBytes?: number;
+    /** Positive safe integer >= maxMessageBytes; defaults to max(4 MiB, maxMessageBytes). */
+    maxBufferedBytes?: number;
   }
   export interface EchoPluginWebSocketClient {
     readonly drained: QtSignal;

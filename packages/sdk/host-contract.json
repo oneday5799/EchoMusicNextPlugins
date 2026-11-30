@@ -107,6 +107,7 @@
     "unrestrictedNetwork",
     "audioSpectrum",
     "audioSource",
+    "mediaRead",
     "lyrics",
     "lyricEffects",
     "kugouApi",
@@ -178,6 +179,7 @@
     "lifecycle",
     "operations",
     "playback.controls",
+    "playback.media.read",
     "playback.queue",
     "playback.lyrics",
     "appearance.read",
@@ -2844,6 +2846,18 @@
           "name": "lyricSnapshot",
           "parameters": [],
           "returnType": "QJSValue",
+          "signal": false
+        },
+        {
+          "name": "readMedia",
+          "parameters": ["QVariantMap"],
+          "returnType": "EchoMusic::EchoPluginOperation*",
+          "signal": false
+        },
+        {
+          "name": "readMedia",
+          "parameters": [],
+          "returnType": "EchoMusic::EchoPluginOperation*",
           "signal": false
         },
         {
