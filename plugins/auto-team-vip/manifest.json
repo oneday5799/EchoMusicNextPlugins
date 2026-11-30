@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "id": "auto-team-vip",
   "name": "自动组队领VIP",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "自动参加酷狗概念版官方活动「组队瓜分畅听VIP」并组队；默认关闭自动组队，入口在标题栏★。",
   "author": "Oneday5799",
   "license": "MIT",
@@ -37,15 +37,10 @@
     "kugouAuth",
     "kugouVerification"
   ],
-  "contexts": [
-    "main"
-  ],
-  "tags": [
-    "组队",
-    "VIP"
-  ],
+  "contexts": ["main"],
+  "tags": ["组队", "VIP"],
   "distribution": {
-    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/auto-team-vip-v1.2.7/auto-team-vip-1.2.7.echomod",
-    "sha256": "9556d39865714c70083d94bc71dba184b052ba8b7d6d97e7cbbc46f656f04892"
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/auto-team-vip-v1.2.8/auto-team-vip-1.2.8.echomod",
+    "sha256": "628f246f9d98579e0474284ec5b57902b0c31b141ec090415da2312ceaa168f2"
   }
 }
