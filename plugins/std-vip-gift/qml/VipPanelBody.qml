@@ -18,6 +18,7 @@ ColumnLayout {
     id: bodyRoot
 
     required property EchoPluginContext plugin
+    required property ThemeColors colors
     readonly property var s: plugin.ui.state
 
     readonly property bool conceptLoggedIn: !!(s && s.conceptLoggedIn)
@@ -105,7 +106,7 @@ ColumnLayout {
                 Layout.preferredHeight: 6
                 radius: 3
                 readonly property bool reached: stepBar.index < bars.filled
-                color: stepBar.reached ? Theme.accent : Theme.colors.mutedSurface
+                color: stepBar.reached ? bodyRoot.colors.accent : bodyRoot.colors.mutedSurface
             }
         }
     }
@@ -116,6 +117,7 @@ ColumnLayout {
     component RefreshAction: EchoSoftButton {
         id: refresh
         required property string tooltip
+        colors: bodyRoot.colors
         readonly property string busyLabel: "刷新中"
         implicitWidth: refresh.loading
                        ? Math.max(84, Math.ceil(contentItem.implicitWidth + leftPadding + rightPadding))
@@ -156,7 +158,7 @@ ColumnLayout {
             text: sectionTitle.title
             font: Theme.font(13, Theme.semiboldWeight)
             // hover 时用强调色，给出「这里有提示」的可见反馈
-            color: sectionTitle.hovered ? Theme.accent : Theme.text
+            color: sectionTitle.hovered ? bodyRoot.colors.accent : bodyRoot.colors.text
             Behavior on color {
                 ColorAnimation { duration: Theme.fastDuration }
             }
@@ -176,7 +178,7 @@ ColumnLayout {
         visible: bodyRoot.showTitle
         text: "自动领取VIP"
         font: Theme.font(17, Theme.boldWeight)
-        color: Theme.text
+        color: bodyRoot.colors.text
         elide: Text.ElideRight
     }
 
@@ -186,8 +188,8 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: identityBox.implicitHeight + 20
         radius: Theme.cardRadius
-        color: Theme.colors.card
-        border.color: Theme.colors.subtleBorder
+        color: bodyRoot.colors.card
+        border.color: bodyRoot.colors.subtleBorder
 
         RowLayout {
             id: identityBox
@@ -202,7 +204,7 @@ ColumnLayout {
                     // 与板块标题 tooltip 同源，避免两处逻辑漂移
                     text: bodyRoot.accountLabel ? bodyRoot.accountLabel : "未登录"
                     font: Theme.font(13, Theme.semiboldWeight)
-                    color: Theme.text
+                    color: bodyRoot.colors.text
                     elide: Text.ElideRight
                 }
                 RowLayout {
@@ -210,11 +212,13 @@ ColumnLayout {
                     spacing: 6
                     // 概念版：宿主登录态，插件直接复用，不需要额外登录
                     EchoTag {
+                        colors: bodyRoot.colors
                         text: bodyRoot.conceptLoggedIn ? "概念版 · 已登录" : "概念版 · 未登录"
                         tone: bodyRoot.conceptLoggedIn ? EchoTag.Accent : EchoTag.Muted
                     }
                     // 标准版：插件自带的独立会话
                     EchoTag {
+                        colors: bodyRoot.colors
                         text: bodyRoot.stdLoggedIn ? "标准版 · 已登录" : "标准版 · 未登录"
                         tone: bodyRoot.stdLoggedIn ? EchoTag.Accent : EchoTag.Muted
                     }
@@ -222,12 +226,14 @@ ColumnLayout {
                 }
             }
             EchoButton {
+                colors: bodyRoot.colors
                 visible: !bodyRoot.stdLoggedIn
                 text: "立即登录"
                 accent: true
                 onClicked: bodyRoot.run("login-show", {})
             }
             EchoButton {
+                colors: bodyRoot.colors
                 visible: bodyRoot.stdLoggedIn
                 text: "退出登录"
                 accent: false
@@ -242,8 +248,8 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: conceptBox.implicitHeight + 24
         radius: Theme.cardRadius
-        color: Theme.colors.card
-        border.color: Theme.colors.subtleBorder
+        color: bodyRoot.colors.card
+        border.color: bodyRoot.colors.subtleBorder
         // 概念版未登录（宿主未登录或未授权）时整体置灰，与豪华板块同口径
         opacity: bodyRoot.conceptLoggedIn ? 1 : 0.55
 
@@ -262,6 +268,7 @@ ColumnLayout {
                 }
                 // 进度标签紧跟标题，右侧只留刷新按钮
                 EchoTag {
+                    colors: bodyRoot.colors
                     Layout.minimumWidth: implicitWidth
                     text: {
                         if (!bodyRoot.s) return "";
@@ -298,7 +305,7 @@ ColumnLayout {
                     return detail ? label + "：" + detail : label;
                 }
                 font: Theme.font(12, Theme.regularWeight)
-                color: bodyRoot.conceptPhase === "failed" ? Theme.colors.warning : Theme.secondaryText
+                color: bodyRoot.conceptPhase === "failed" ? bodyRoot.colors.warning : bodyRoot.colors.secondaryText
                 wrapMode: Text.Wrap
             }
         }
@@ -310,8 +317,8 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: stdBox.implicitHeight + 24
         radius: Theme.cardRadius
-        color: Theme.colors.card
-        border.color: Theme.colors.subtleBorder
+        color: bodyRoot.colors.card
+        border.color: bodyRoot.colors.subtleBorder
         // 标准版未登录：整体置灰（二维码与刷新按钮都在板块内）
         opacity: bodyRoot.stdLoggedIn || bodyRoot.stdLoginVisible ? 1 : 0.55
 
@@ -330,6 +337,7 @@ ColumnLayout {
                 }
                 // 进度标签紧跟标题，右侧只留刷新按钮
                 EchoTag {
+                    colors: bodyRoot.colors
                     Layout.minimumWidth: implicitWidth
                     text: {
                         if (!bodyRoot.s) return "";
@@ -366,7 +374,7 @@ ColumnLayout {
                                 ? "二维码加载失败"
                                 : "正在生成登录二维码…"
                     font: Theme.font(12, Theme.semiboldWeight)
-                    color: Theme.text
+                    color: bodyRoot.colors.text
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
                 }
@@ -411,7 +419,7 @@ ColumnLayout {
                         anchors.fill: parent
                         radius: Theme.controlRadius
                         color: "transparent"
-                        border.color: Theme.accent
+                        border.color: bodyRoot.colors.accent
                         border.width: 2
                         visible: bodyRoot.stdLoginPhase === "scanned"
                         SequentialAnimation on opacity {
@@ -432,7 +440,7 @@ ColumnLayout {
                         visible: bodyRoot.stdLoginBusy
                         Layout.preferredWidth: 14
                         Layout.preferredHeight: 14
-                        color: Theme.secondaryText
+                        color: bodyRoot.colors.secondaryText
                     }
                     Label {
                         Layout.fillWidth: true
@@ -440,7 +448,7 @@ ColumnLayout {
                               ? String(bodyRoot.s.stdLoginMessage)
                               : "标准版需要单独登录：插件使用独立会话，与宿主账号互不影响"
                         font: Theme.font(11, Theme.regularWeight)
-                        color: Theme.secondaryText
+                        color: bodyRoot.colors.secondaryText
                         wrapMode: Text.Wrap
                         horizontalAlignment: Text.AlignHCenter
                     }
@@ -451,6 +459,7 @@ ColumnLayout {
                     spacing: 8
                     Item { Layout.fillWidth: true }
                     EchoButton {
+                        colors: bodyRoot.colors
                         text: bodyRoot.stdLoginPhase === "expired" || bodyRoot.stdLoginPhase === "failed"
                               ? "重新获取"
                               : "刷新二维码"
@@ -459,6 +468,7 @@ ColumnLayout {
                         onClicked: bodyRoot.run("qr-start", {})
                     }
                     EchoButton {
+                        colors: bodyRoot.colors
                         visible: bodyRoot.stdQrVisible
                         text: "复制链接"
                         accent: false
@@ -491,7 +501,7 @@ ColumnLayout {
                     return detail ? label + "：" + detail : label;
                 }
                 font: Theme.font(12, Theme.regularWeight)
-                color: bodyRoot.stdPhase === "failed" ? Theme.colors.warning : Theme.secondaryText
+                color: bodyRoot.stdPhase === "failed" ? bodyRoot.colors.warning : bodyRoot.colors.secondaryText
                 wrapMode: Text.Wrap
             }
         }

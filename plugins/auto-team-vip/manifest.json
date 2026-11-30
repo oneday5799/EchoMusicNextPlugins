@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "id": "auto-team-vip",
   "name": "自动组队领VIP",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "自动参加酷狗概念版官方活动「组队瓜分畅听VIP」并组队；默认关闭自动组队，入口在标题栏★。",
   "author": "Oneday5799",
   "license": "MIT",
@@ -40,7 +40,7 @@
   "contexts": ["main"],
   "tags": ["组队", "VIP"],
   "distribution": {
-    "artifact": "artifacts/auto-team-vip-1.2.7.echomod",
-    "sha256": "9556d39865714c70083d94bc71dba184b052ba8b7d6d97e7cbbc46f656f04892"
+    "artifact": "artifacts/auto-team-vip-1.2.8.echomod",
+    "sha256": "9619f2c0a6bcde349ffe24a4d4edc01cdb6cce55aaf0aa76538d90a740fcb4f6"
   }
 }

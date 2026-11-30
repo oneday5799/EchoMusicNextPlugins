@@ -47,7 +47,7 @@ import {
   type DailyClaimState,
 } from './daily.ts';
 
-const PLUGIN_VERSION = '1.0.1';
+const PLUGIN_VERSION = '1.0.2';
 const NET_TIMEOUT_MS = 25_000;
 /** 启动后延迟一点再跑：等宿主窗口与网络就绪，也不与启动动画抢资源 */
 const STARTUP_DELAY_MS = 4000;

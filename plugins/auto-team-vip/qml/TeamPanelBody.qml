@@ -13,6 +13,7 @@ ColumnLayout {
     id: bodyRoot
 
     required property EchoPluginContext plugin
+    required property ThemeColors colors
     readonly property var s: plugin.ui.state
     readonly property bool joinedCodeLocked: !!s && !!s.joinedCode
     // 弹窗里宿主弹层已显示标题，仅页面显示正文大标题；刷新按钮两处共用
@@ -54,7 +55,7 @@ ColumnLayout {
                 visible: bodyRoot.showTitle
                 text: "自动组队领VIP"
                 font: Theme.font(17, Theme.boldWeight)
-                color: Theme.text
+                color: bodyRoot.colors.text
             }
             Label {
                 Layout.fillWidth: true
@@ -62,7 +63,7 @@ ColumnLayout {
                       ? "活动期次：" + bodyRoot.s.periodName + (bodyRoot.s.periodActive ? "" : "（本期未开启）")
                       : (bodyRoot.s && bodyRoot.s.loggedIn ? "正在获取活动期次…" : "登录 EchoMusic 后开始组队")
                 font: Theme.font(12, Theme.regularWeight)
-                color: Theme.secondaryText
+                color: bodyRoot.colors.secondaryText
                 wrapMode: Text.Wrap
             }
             Label {
@@ -70,12 +71,13 @@ ColumnLayout {
                 visible: bodyRoot.s && bodyRoot.s.periodStart && bodyRoot.s.periodEnd
                 text: bodyRoot.s ? "本期活动时间：" + bodyRoot.s.periodStart + " ~ " + bodyRoot.s.periodEnd : ""
                 font: Theme.font(11, Theme.regularWeight)
-                color: Theme.secondaryText
+                color: bodyRoot.colors.secondaryText
                 opacity: 0.8
                 wrapMode: Text.Wrap
             }
         }
         EchoButton {
+            colors: bodyRoot.colors
             text: "刷新"
             accent: false
             loading: bodyRoot.lastCommand === "refresh" && !!bodyRoot.pending
@@ -89,8 +91,8 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: createdBox.implicitHeight + 24
         radius: 12
-        color: Theme.colors.card
-        border.color: Theme.colors.subtleBorder
+        color: bodyRoot.colors.card
+        border.color: bodyRoot.colors.subtleBorder
         ColumnLayout {
             id: createdBox
             anchors.fill: parent
@@ -101,10 +103,11 @@ ColumnLayout {
                 Label {
                     text: "我创建的队伍"
                     font: Theme.font(13, Theme.semiboldWeight)
-                    color: Theme.text
+                    color: bodyRoot.colors.text
                 }
                 Item { Layout.fillWidth: true }
                 EchoTag {
+                    colors: bodyRoot.colors
                     visible: bodyRoot.s && bodyRoot.s.myCode && bodyRoot.s.myVipDesc
                     text: bodyRoot.s ? String(bodyRoot.s.myVipDesc || "") : ""
                     tone: EchoTag.Accent
@@ -117,7 +120,7 @@ ColumnLayout {
                       ? "将自动加入可用的队伍；无队可加时会自动建队并分享组队码"
                       : "等待本期活动开启"
                 font: Theme.font(12, Theme.regularWeight)
-                color: Theme.secondaryText
+                color: bodyRoot.colors.secondaryText
                 wrapMode: Text.Wrap
             }
             RowLayout {
@@ -125,11 +128,13 @@ ColumnLayout {
                 visible: bodyRoot.s && bodyRoot.s.myCode
                 spacing: 8
                 EchoTextField {
+                    colors: bodyRoot.colors
                     Layout.fillWidth: true
                     readOnly: true
                     text: bodyRoot.s ? String(bodyRoot.s.myCode || "") : ""
                 }
                 EchoButton {
+                    colors: bodyRoot.colors
                     text: "复制"
                     onClicked: bodyRoot.run("copy-created", {})
                 }
@@ -139,7 +144,7 @@ ColumnLayout {
                 visible: bodyRoot.s && bodyRoot.s.myCode
                 text: bodyRoot.s ? "成员 " + bodyRoot.s.myMemberCount + " / " + bodyRoot.s.targetMembers : ""
                 font: Theme.font(12, Theme.regularWeight)
-                color: Theme.secondaryText
+                color: bodyRoot.colors.secondaryText
             }
         }
     }
@@ -149,8 +154,8 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: joinedBox.implicitHeight + 24
         radius: 12
-        color: Theme.colors.card
-        border.color: Theme.colors.subtleBorder
+        color: bodyRoot.colors.card
+        border.color: bodyRoot.colors.subtleBorder
         ColumnLayout {
             id: joinedBox
             anchors.fill: parent
@@ -161,10 +166,11 @@ ColumnLayout {
                 Label {
                     text: "我加入的队伍"
                     font: Theme.font(13, Theme.semiboldWeight)
-                    color: Theme.text
+                    color: bodyRoot.colors.text
                 }
                 Item { Layout.fillWidth: true }
                 EchoTag {
+                    colors: bodyRoot.colors
                     visible: bodyRoot.s && bodyRoot.s.joined && bodyRoot.s.joinedVipDesc
                     text: bodyRoot.s ? String(bodyRoot.s.joinedVipDesc || "") : ""
                     tone: EchoTag.Accent
@@ -175,11 +181,13 @@ ColumnLayout {
                 visible: bodyRoot.joinedCodeLocked
                 spacing: 8
                 EchoTextField {
+                    colors: bodyRoot.colors
                     Layout.fillWidth: true
                     readOnly: true
                     text: bodyRoot.s ? String(bodyRoot.s.joinedCode || "") : ""
                 }
                 EchoButton {
+                    colors: bodyRoot.colors
                     text: "复制"
                     onClicked: bodyRoot.run("copy-joined", {})
                 }
@@ -189,13 +197,14 @@ ColumnLayout {
                 visible: bodyRoot.joinedCodeLocked
                 text: bodyRoot.s ? "成员 " + bodyRoot.s.joinedMemberCount + " / " + bodyRoot.s.targetMembers : ""
                 font: Theme.font(12, Theme.regularWeight)
-                color: Theme.secondaryText
+                color: bodyRoot.colors.secondaryText
             }
             RowLayout {
                 Layout.fillWidth: true
                 visible: !bodyRoot.joinedCodeLocked
                 spacing: 8
                 EchoTextField {
+                    colors: bodyRoot.colors
                     id: manualCode
                     Layout.fillWidth: true
                     placeholderText: "输入对方组队码手动加入"
@@ -203,6 +212,7 @@ ColumnLayout {
                     onAccepted: bodyRoot.run("join-manual", { code: manualCode.text })
                 }
                 EchoButton {
+                    colors: bodyRoot.colors
                     text: "加入"
                     loading: bodyRoot.lastCommand === "join-manual"
                              && !!bodyRoot.pending && bodyRoot.pending.state === 1
@@ -217,8 +227,8 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: autoRow.implicitHeight + 20
         radius: 12
-        color: Theme.colors.card
-        border.color: Theme.colors.subtleBorder
+        color: bodyRoot.colors.card
+        border.color: bodyRoot.colors.subtleBorder
         RowLayout {
             id: autoRow
             anchors.fill: parent
@@ -230,7 +240,7 @@ ColumnLayout {
                 Label {
                     text: "自动组队"
                     font: Theme.font(13, Theme.semiboldWeight)
-                    color: Theme.text
+                    color: bodyRoot.colors.text
                 }
                 Label {
                     Layout.fillWidth: true
@@ -238,11 +248,12 @@ ColumnLayout {
                           ? "已开启：优先加入他人队伍，无队可加时自动建队入池"
                           : "已关闭：自动建队并展示队伍码，不与码池服务器通信"
                     font: Theme.font(11, Theme.regularWeight)
-                    color: Theme.secondaryText
+                    color: bodyRoot.colors.secondaryText
                     wrapMode: Text.Wrap
                 }
             }
             EchoSwitch {
+                colors: bodyRoot.colors
                 checked: !!(bodyRoot.s && bodyRoot.s.autoEnabled)
                 Accessible.name: "自动组队"
                 onToggled: bodyRoot.run("set-auto", { enabled: checked })
@@ -255,8 +266,8 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: statusBox.implicitHeight + 20
         radius: 12
-        color: Theme.colors.card
-        border.color: Theme.colors.subtleBorder
+        color: bodyRoot.colors.card
+        border.color: bodyRoot.colors.subtleBorder
         visible: statusBox.anyVisible
         ColumnLayout {
             id: statusBox
@@ -273,7 +284,7 @@ ColumnLayout {
                       ? "插件授权未开启：组队功能需要“请求拦截”与“读取登录态”授权（插件管理 → 授权）"
                       : "登录态同步中：允许“读取登录态”授权或播放一首歌曲后自动完成"
                 font: Theme.font(12, Theme.regularWeight)
-                color: Theme.colors.warning
+                color: bodyRoot.colors.warning
                 wrapMode: Text.Wrap
             }
 
@@ -294,12 +305,13 @@ ColumnLayout {
                         return "码池暂时不可用，自动重试中（暂时无法自动加入他人队伍）" + tip;
                     }
                     font: Theme.font(12, Theme.regularWeight)
-                    color: Theme.secondaryText
+                    color: bodyRoot.colors.secondaryText
                     wrapMode: Text.Wrap
                 }
                 // 身份校验被停用是本地可恢复的：站长在码池解除绑定后，一键清除
                 // 本地停用标记并立即重发快照（网络类停用走自动退避，不提供此按钮）
                 EchoButton {
+                    colors: bodyRoot.colors
                     visible: bodyRoot.s && bodyRoot.s.poolDisabled
                     text: "解除停用并重试"
                     accent: false
@@ -318,10 +330,11 @@ ColumnLayout {
                     Layout.fillWidth: true
                     text: bodyRoot.s ? String(bodyRoot.s.lastMessage || "") : ""
                     font: Theme.font(12, Theme.regularWeight)
-                    color: Theme.colors.warning
+                    color: bodyRoot.colors.warning
                     wrapMode: Text.Wrap
                 }
                 EchoButton {
+                    colors: bodyRoot.colors
                     visible: bodyRoot.s && bodyRoot.s.lastError
                     text: "复制"
                     accent: false

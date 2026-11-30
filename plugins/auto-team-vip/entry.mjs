@@ -1831,7 +1831,7 @@ function createRunner(services) {
 }
 
 // plugins/auto-team-vip/src/entry.ts
-var PLUGIN_VERSION = "1.2.7";
+var PLUGIN_VERSION = "1.2.8";
 var AUTO_RUN_DELAY_MS = 3e3;
 var LOGIN_RUN_DELAY_MS = 2e3;
 var GATEWAY_TIMEOUT_MS = 15e3;

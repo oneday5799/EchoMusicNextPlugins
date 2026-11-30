@@ -3,6 +3,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import EchoMusic.Controls
 import EchoMusic.PluginSdk
+import EchoMusic.Theme
 
 // 页面入口（保留作弹窗不可用时的回退）；弹窗入口见 PanelDialog.qml。
 // EchoPluginPage 提供 required plugin/context 与 pageActive，宿主经 initialProperties 注入。
@@ -28,6 +29,7 @@ EchoPluginPage {
             id: body
             width: panelRoot.width - 48
             plugin: panelRoot.plugin
+            colors: Theme.colors
         }
     }
 

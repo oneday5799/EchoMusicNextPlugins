@@ -30,7 +30,7 @@ import {
 } from './runner.ts';
 
 // 与 manifest.version 同步（宿主上下文不暴露 manifest）；码池 MIN_CLIENT_VERSION 门禁要求 ≥1.2.0
-const PLUGIN_VERSION = '1.2.7';
+const PLUGIN_VERSION = '1.2.8';
 const AUTO_RUN_DELAY_MS = 3000;
 const LOGIN_RUN_DELAY_MS = 2000;
 const GATEWAY_TIMEOUT_MS = 15_000;

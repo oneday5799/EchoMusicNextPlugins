@@ -3,6 +3,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import EchoMusic.Controls
 import EchoMusic.PluginSdk
+import EchoMusic.Theme
 
 // 主窗口共享弹层面板：标题与关闭（Esc/遮罩/✕）由宿主弹层提供，
 // 此文件不绘制背景、边框或页眉，只承载正文并提供超长时滚动。
@@ -32,6 +33,7 @@ Item {
             width: dialogScroll.width
             showTitle: false
             plugin: dialogRoot.plugin
+            colors: Theme.floating
         }
     }
 }
