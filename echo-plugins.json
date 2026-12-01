@@ -65,6 +65,14 @@
       "id": "miaomiao-tools",
       "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
       "path": "plugins/miaomiao-tools"
+    },
+    {
+      "id": "lyrics-bridge",
+      "repo": "https://github.com/EchoMusic-org/next-Lyrics-bridge"
+    },
+    {
+      "id": "ximalaya-fm",
+      "repo": "https://github.com/EchoMusic-org/next-ximalaya-fm"
     }
   ]
 }
