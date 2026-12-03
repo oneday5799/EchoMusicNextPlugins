@@ -2,33 +2,37 @@ import type { JsonValue } from 'echo:plugin-sdk';
 
 /** 提前量：歌曲结束前多少毫秒弹出切歌预告。 */
 export const PREVIEW_LEAD_MS = 5000;
-/** 自动识别年费会员的剩余天数阈值（无接口直接给出「年费」标记）。 */
+/** 旧宿主没有年费字段时，用到期时间距今的天数兜底推断年费档。 */
 export const ANNUAL_THRESHOLD_DAYS = 300;
-/** 年费会员缓存的刷新间隔。 */
+/** 会员信息缓存的刷新间隔。 */
 export const VIP_CACHE_TTL_MS = 10 * 60 * 1000;
 
-export const VIP_TIER_SETTINGS = [
-  'auto',
-  'none',
-  'concept',
-  'super',
-  'annual-concept',
-  'annual-super',
-] as const;
+/**
+ * 服务端只认四档听歌经验倍率（p_speed）：
+ * 1× 非会员/免费试用；1.5× 月费普通；2× 年费普通或月费豪华/超级；2.5× 年费豪华/超级。
+ * 经验 = 播放分钟数 × 倍率。
+ */
+export const SPEED_TIERS = ['none', 'monthly', 'annual', 'annual-super'] as const;
+
+export type SpeedTier = (typeof SPEED_TIERS)[number];
+export type SpeedSource = 'manual' | 'account' | 'membership' | 'unknown';
+
+export const SPEED_MULTIPLIERS: Record<SpeedTier, number> = {
+  none: 1,
+  monthly: 1.5,
+  annual: 2,
+  'annual-super': 2.5,
+};
+
+export const VIP_TIER_SETTINGS = ['auto', ...SPEED_TIERS] as const;
 
 export type VipTierSetting = (typeof VIP_TIER_SETTINGS)[number];
-export type EffectiveTier = Exclude<VipTierSetting, 'auto'>;
 
-/**
- * 经验倍率：无VIP/畅听 1；概念/豪华 1.5；超级 2；年概念/年豪华 2；年超级 2.5。
- * 经验 = 播放时长（分钟）× 倍率。
- */
-export const VIP_MULTIPLIERS: Record<EffectiveTier, number> = {
-  none: 1,
-  concept: 1.5,
-  super: 2,
-  'annual-concept': 2,
-  'annual-super': 2.5,
+/** 旧版本持久化的档位名，读取时迁移到四档模型。 */
+const LEGACY_TIER_SETTINGS: Record<string, SpeedTier> = {
+  concept: 'monthly',
+  super: 'annual',
+  'annual-concept': 'annual',
 };
 
 export const DEFAULT_SETTINGS = {
@@ -52,6 +56,12 @@ export type Settings = {
 const isTierSetting = (value: unknown): value is VipTierSetting =>
   typeof value === 'string' && (VIP_TIER_SETTINGS as readonly string[]).includes(value);
 
+const normalizeTier = (value: unknown): VipTierSetting => {
+  if (isTierSetting(value)) return value;
+  if (typeof value === 'string' && LEGACY_TIER_SETTINGS[value]) return LEGACY_TIER_SETTINGS[value];
+  return DEFAULT_SETTINGS.vipTier;
+};
+
 export const normalizeSettings = (value: unknown): Settings => {
   const source = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
   return {
@@ -60,7 +70,7 @@ export const normalizeSettings = (value: unknown): Settings => {
     completionExp: source.completionExp === true,
     quickToBottom: source.quickToBottom === true,
     speedrun: source.speedrun === true,
-    vipTier: isTierSetting(source.vipTier) ? source.vipTier : DEFAULT_SETTINGS.vipTier,
+    vipTier: normalizeTier(source.vipTier),
   };
 };
 
@@ -192,20 +202,34 @@ export const previewMessage = (hint: NextTrackHint): string =>
 
 export const experienceMessage = (points: number): string => `本次播放预计增加${points}经验值`;
 
-export const experienceMultiplier = (tier: EffectiveTier): number => VIP_MULTIPLIERS[tier];
-
-/** 经验 = 分钟 × 倍率，四舍五入到整数。 */
-export function estimateExperience(durationMs: number, tier: EffectiveTier): number {
+/** 经验 = 分钟 × 倍率，四舍五入到整数。倍率未知时按 1× 保守估算。 */
+export function estimateExperience(durationMs: number, multiplier: number): number {
   if (!Number.isFinite(durationMs) || durationMs <= 0) return 0;
-  const minutes = durationMs / 60000;
-  return Math.max(0, Math.round(minutes * experienceMultiplier(tier)));
+  const safe = Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1;
+  return Math.max(0, Math.round((durationMs / 60000) * safe));
 }
 
+/** 会员缓存：结构详情用于兜底，listening_speed 是服务端直接下发的 p_speed。 */
 export interface VipCache {
   userId: string;
   fetchedAt: number;
   detail: Record<string, unknown> | null;
+  listeningSpeed: number | null;
 }
+
+const finiteNumber = (value: unknown): number | null => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+};
+
+export const normalizeListeningSpeed = (value: unknown): number | null => {
+  const speed = finiteNumber(value);
+  return speed !== null && speed > 0 ? speed : null;
+};
 
 export const normalizeVipCache = (value: unknown): VipCache => {
   const source = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
@@ -215,8 +239,9 @@ export const normalizeVipCache = (value: unknown): VipCache => {
       : null;
   return {
     userId: typeof source.userId === 'string' ? source.userId : '',
-    fetchedAt: Number.isFinite(Number(source.fetchedAt)) ? Number(source.fetchedAt) : 0,
+    fetchedAt: finiteNumber(source.fetchedAt) ?? 0,
     detail,
+    listeningSpeed: normalizeListeningSpeed(source.listeningSpeed),
   };
 };
 
@@ -228,57 +253,160 @@ const parseTime = (value: unknown): number | null => {
   return Number.isFinite(parsed) ? parsed : null;
 };
 
-const activeUntil = (value: unknown, nowMs: number): boolean => {
+/** true 已过期，false 未过期，null 没有可用到期时间（不要据此判定失效）。 */
+const expired = (value: unknown, nowMs: number): boolean | null => {
   const expiry = parseTime(value);
-  return expiry === null ? false : expiry > nowMs;
+  return expiry === null ? null : expiry <= nowMs;
 };
 
-const conceptExpiryMs = (products: unknown): number | null => {
-  let latest: number | null = null;
-  for (const entry of toArray<unknown>(products)) {
-    if (!entry || typeof entry !== 'object') continue;
-    const record = entry as Record<string, unknown>;
-    if (text(record.product) !== 'svip') continue;
-    const active = record.active === true || Number(record.active_code) === 1;
-    if (!active) continue;
-    const expiry = parseTime(record.expires_at);
-    if (expiry === null) continue;
-    if (latest === null || expiry > latest) latest = expiry;
-  }
-  return latest;
+const annualByExpiry = (value: unknown, nowMs: number): boolean => {
+  const expiry = parseTime(value);
+  return expiry !== null && expiry - nowMs >= ANNUAL_THRESHOLD_DAYS * 86400000;
+};
+
+/** 兼容旧宿主的 active/active_code、paid/paid_code 两套标记。 */
+const flag = (value: unknown, code: unknown): boolean | null => {
+  if (typeof value === 'boolean') return value;
+  const numeric = finiteNumber(code);
+  if (numeric === 1) return true;
+  if (numeric === 0) return false;
+  return null;
+};
+
+/** 服务端 p_speed → 四档；未知倍率保留原始数值，档位取最近的已知档。 */
+export const tierFromListeningSpeed = (speed: number | null): SpeedTier | null => {
+  if (speed === null || !Number.isFinite(speed) || speed <= 0) return null;
+  if (speed >= SPEED_MULTIPLIERS['annual-super']) return 'annual-super';
+  if (speed >= SPEED_MULTIPLIERS.annual) return 'annual';
+  if (speed >= SPEED_MULTIPLIERS.monthly) return 'monthly';
+  return 'none';
+};
+
+const maxTier = (left: SpeedTier | null, right: SpeedTier | null): SpeedTier | null => {
+  if (!left) return right;
+  if (!right) return left;
+  return SPEED_MULTIPLIERS[left] >= SPEED_MULTIPLIERS[right] ? left : right;
 };
 
 /**
- * 把 userVipDetail 响应解析成经验倍率档位：
- * 超级 = user_type bit16；豪华 = vip_type_code 6；概念 = products 里 active 的 svip。
- * 到期时间距现在 ≥ 300 天按年费档处理（接口没有直接的年费标记）。
- * 手动档位优先于自动识别。
+ * 主站会员档位（对齐抓包归纳）：
+ * user_type 的 bit16 / vip_type 6 = 豪华或超级，月费 2×、年费 2.5×；
+ * user_type 13 等普通会员，月费 1.5×、年费 2×。
  */
-export function resolveTier(
+const mainTier = (detail: Record<string, unknown>, nowMs: number): SpeedTier | null => {
+  const userType = finiteNumber(detail.user_type_code);
+  const vipType = finiteNumber(detail.vip_type_code);
+  const annualType = finiteNumber(detail.annual_type_code);
+  const superCode = userType !== null && (userType & 16) !== 0;
+  const deluxeCode = vipType === 6;
+  const superActive = superCode && expired(detail.super_expires_at, nowMs) !== true;
+  const deluxeActive = deluxeCode && expired(detail.deluxe_expires_at, nowMs) !== true;
+  // 64 是「仅概念版付费」的观测编码，不算主站会员。
+  const regularCode =
+    userType !== null && userType !== 0 && userType !== 64 && !superCode && !deluxeCode;
+  const regularActive = regularCode && expired(detail.deluxe_expires_at, nowMs) !== true;
+  if (!superActive && !deluxeActive && !regularActive) return null;
+  const annualSuper =
+    annualType === 21 ||
+    (annualType === null && superCode && annualByExpiry(detail.super_expires_at, nowMs));
+  const annualRegular =
+    annualType === 5 ||
+    annualType === 13 ||
+    (annualType === null && annualByExpiry(detail.deluxe_expires_at, nowMs));
+  if (annualSuper && (superActive || deluxeActive)) return 'annual-super';
+  if (superActive || deluxeActive) return 'annual';
+  if (annualType === 21 || annualRegular) return 'annual';
+  return 'monthly';
+};
+
+/**
+ * 概念版会员档位：只认 svip；免费/试用（paid=false）不加速。
+ * 付费月费 1.5×，付费年费 2×；旧宿主没有 paid/year_code 时按到期时间兜底。
+ */
+const conceptTier = (detail: Record<string, unknown>, nowMs: number): SpeedTier | null => {
+  const products = toArray<Record<string, unknown>>(detail.products);
+  let tier: SpeedTier | null = null;
+  for (const svip of products) {
+    if (!svip || svip.product !== 'svip' || (svip.business && svip.business !== 'concept'))
+      continue;
+    const active = flag(svip.active, svip.active_code);
+    if (active === false || expired(svip.expires_at, nowMs) === true) continue;
+    const paid = flag(svip.paid, svip.paid_code);
+    if (paid === false) continue;
+    const year = finiteNumber(svip.year_code);
+    const candidate =
+      year === 1
+        ? 'annual'
+        : year === 0
+          ? 'monthly'
+          : annualByExpiry(svip.expires_at, nowMs)
+            ? 'annual'
+            : 'monthly';
+    tier = maxTier(tier, candidate);
+  }
+  return tier;
+};
+
+/** 从 userVipDetail 推断四档；主站与概念版同时存在时取更高倍率。 */
+export const tierFromVipDetail = (
   detail: Record<string, unknown> | null,
   nowMs: number,
-  override: VipTierSetting = 'auto',
-): EffectiveTier {
-  if (override !== 'auto') return override;
+): SpeedTier => {
   if (!detail) return 'none';
-  const superActive =
-    (Number(detail.user_type_code) & 16) !== 0 && activeUntil(detail.super_expires_at, nowMs);
-  const deluxeActive =
-    Number(detail.vip_type_code) === 6 && activeUntil(detail.deluxe_expires_at, nowMs);
-  const conceptExpiry = conceptExpiryMs(detail.products);
-  const conceptActive = conceptExpiry !== null && conceptExpiry > nowMs;
-  const base: EffectiveTier = superActive
-    ? 'super'
-    : deluxeActive || conceptActive
-      ? 'concept'
-      : 'none';
-  if (base === 'none') return 'none';
-  const expiry = superActive
-    ? parseTime(detail.super_expires_at)
-    : deluxeActive
-      ? parseTime(detail.deluxe_expires_at)
-      : conceptExpiry;
-  const annual = expiry !== null && expiry - nowMs >= ANNUAL_THRESHOLD_DAYS * 86400000;
-  if (!annual) return base;
-  return base === 'super' ? 'annual-super' : 'annual-concept';
+  const tier = maxTier(mainTier(detail, nowMs), conceptTier(detail, nowMs));
+  return tier ?? 'none';
+};
+
+const hasMembershipFacts = (detail: Record<string, unknown>): boolean =>
+  'user_type_code' in detail ||
+  'vip_type_code' in detail ||
+  'annual_type_code' in detail ||
+  'products' in detail;
+
+export interface SpeedResolution {
+  tier: SpeedTier;
+  multiplier: number;
+  /** false 表示尚未取得任何账号会员数据，multiplier 只是保守的 1× 兜底。 */
+  known: boolean;
+  source: SpeedSource;
+}
+
+export const UNKNOWN_SPEED: SpeedResolution = {
+  tier: 'none',
+  multiplier: 1,
+  known: false,
+  source: 'unknown',
+};
+
+/**
+ * 解析当前听歌经验倍率：
+ * 手动档位 > userGradeInfo.listening_speed（服务端 p_speed）> userVipDetail 结构推断。
+ */
+export function resolveSpeed(
+  detail: Record<string, unknown> | null,
+  listeningSpeed: number | null,
+  nowMs: number,
+  override: VipTierSetting = 'auto',
+): SpeedResolution {
+  if (override !== 'auto')
+    return {
+      tier: override,
+      multiplier: SPEED_MULTIPLIERS[override],
+      known: true,
+      source: 'manual',
+    };
+  const speed = normalizeListeningSpeed(listeningSpeed);
+  const accountTier = tierFromListeningSpeed(speed);
+  if (speed !== null && accountTier)
+    return { tier: accountTier, multiplier: speed, known: true, source: 'account' };
+  if (detail && hasMembershipFacts(detail)) {
+    const tier = tierFromVipDetail(detail, nowMs);
+    return {
+      tier,
+      multiplier: SPEED_MULTIPLIERS[tier],
+      known: true,
+      source: 'membership',
+    };
+  }
+  return UNKNOWN_SPEED;
 }

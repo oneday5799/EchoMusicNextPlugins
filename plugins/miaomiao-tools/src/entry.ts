@@ -1,27 +1,30 @@
 import {
   awaitOperation,
   type EchoPluginContext,
+  type EchoPluginOperation,
   type EchoPluginRegistration,
   type JsonValue,
   type PlaybackSnapshot,
 } from 'echo:plugin-sdk';
 import {
   DEFAULT_SETTINGS,
+  UNKNOWN_SPEED,
   VIP_CACHE_TTL_MS,
   estimateExperience,
   experienceMessage,
+  normalizeListeningSpeed,
   normalizeSettings,
   normalizeVipCache,
   pickFmNext,
   pickNextTrack,
   previewMessage,
-  resolveTier,
+  resolveSpeed,
   shouldPreview,
   toArray,
-  type EffectiveTier,
   type NextTrackHint,
   type QueueRow,
   type Settings,
+  type SpeedResolution,
   type VipCache,
 } from './settings';
 import {
@@ -51,7 +54,7 @@ let disposed = false;
 let generation = 0;
 let vipCache: VipCache = normalizeVipCache(null);
 let vipRequest: Promise<void> | null = null;
-let effectiveTier: EffectiveTier = 'none';
+let effectiveSpeed: SpeedResolution = UNKNOWN_SPEED;
 
 interface ActiveTrack {
   identity: string;
@@ -165,13 +168,24 @@ const nextTrackHint = (ctx: EchoPluginContext): NextTrackHint | null => {
   return pickNextTrack(rows, activeQueueIndex(ctx), Number.isFinite(mode) ? mode : MODE_LIST_LOOP);
 };
 
-const refreshTier = (ctx: EchoPluginContext): void => {
+const refreshSpeed = (ctx: EchoPluginContext): void => {
   // 缓存可能属于上一个账号：只有当前登录账号的缓存才参与自动识别。
   const account = ctx.kugou.account;
-  const detail =
-    account && account.loggedIn && vipCache.userId === account.userId ? vipCache.detail : null;
-  effectiveTier = resolveTier(detail, Date.now(), desired.vipTier);
+  const usable =
+    account && account.loggedIn && vipCache.userId === account.userId ? vipCache : null;
+  effectiveSpeed = resolveSpeed(
+    usable?.detail ?? null,
+    usable?.listeningSpeed ?? null,
+    Date.now(),
+    desired.vipTier,
+  );
 };
+
+const settled = <T>(operation: EchoPluginOperation<T>) =>
+  awaitOperation(operation).then(
+    (value) => ({ ok: true as const, value }),
+    () => ({ ok: false as const, value: null }),
+  );
 
 const loadVipDetail = (ctx: EchoPluginContext): void => {
   if (disposed || vipRequest || !ctx.active) return;
@@ -180,24 +194,43 @@ const loadVipDetail = (ctx: EchoPluginContext): void => {
   const userId = account.userId;
   const round = generation;
   const now = Date.now();
+  const current = vipCache.userId === userId ? vipCache : null;
   if (
-    vipCache.userId === userId &&
-    vipCache.detail &&
-    now - vipCache.fetchedAt < VIP_CACHE_TTL_MS
+    current &&
+    current.detail &&
+    current.listeningSpeed !== null &&
+    now - current.fetchedAt < VIP_CACHE_TTL_MS
   ) {
-    refreshTier(ctx);
+    refreshSpeed(ctx);
     return;
   }
-  const request = awaitOperation(ctx.kugou.request('userVipDetail', {}))
-    .then((detail) => {
+  const request = Promise.all([
+    settled(ctx.kugou.request('userVipDetail', {})),
+    settled(ctx.kugou.request('userGradeInfo', {})),
+  ])
+    .then(([detailResult, gradeResult]) => {
       // 请求在途时可能停用/重新启用或切换账号；旧一轮的结果不能写进当前缓存。
       if (round !== generation || disposed || ctx.kugou.account.userId !== userId) return;
+      if (!detailResult.ok && !gradeResult.ok) return;
+      const detail =
+        detailResult.ok &&
+        detailResult.value &&
+        typeof detailResult.value === 'object' &&
+        !Array.isArray(detailResult.value)
+          ? (detailResult.value as unknown as Record<string, unknown>)
+          : (current?.detail ?? null);
+      // userGradeInfo.listening_speed 是服务端直接下发的 p_speed，优先于结构推断。
+      const listeningSpeed = gradeResult.ok
+        ? normalizeListeningSpeed(gradeResult.value?.listening_speed)
+        : (current?.listeningSpeed ?? null);
       vipCache = normalizeVipCache({
         userId,
         fetchedAt: Date.now(),
-        detail: detail && typeof detail === 'object' ? detail : null,
+        detail,
+        listeningSpeed,
       });
-      refreshTier(ctx);
+      refreshSpeed(ctx);
+      if (ctx.active) ctx.ui.setState(statePayload(ctx));
       return awaitOperation(ctx.io.writeValue(VIP_STORAGE_KEY, vipCache as unknown as JsonValue));
     })
     .then(
@@ -206,7 +239,16 @@ const loadVipDetail = (ctx: EchoPluginContext): void => {
     );
   vipRequest = request;
   void request.then(() => {
-    if (vipRequest === request) vipRequest = null;
+    if (vipRequest !== request) return;
+    vipRequest = null;
+    // 请求期间切换了账号：旧结果已作废，为新账号补发一次。
+    if (
+      !disposed &&
+      ctx.active &&
+      ctx.kugou.account.loggedIn &&
+      ctx.kugou.account.userId !== userId
+    )
+      loadVipDetail(ctx);
   });
 };
 
@@ -234,7 +276,7 @@ const showCompletionExperience = (ctx: EchoPluginContext): void => {
   const durationMs =
     Number.isFinite(reported) && reported > 0 ? reported : (activeTrack?.durationMs ?? 0);
   if (!(durationMs > 0)) return;
-  const points = estimateExperience(durationMs, effectiveTier);
+  const points = estimateExperience(durationMs, effectiveSpeed.multiplier);
   if (points <= 0) return;
   void ctx.toast.success(experienceMessage(points), { durationMs: 3000 });
 };
@@ -244,6 +286,10 @@ const showCompletionExperience = (ctx: EchoPluginContext): void => {
 const statePayload = (ctx: EchoPluginContext): Record<string, JsonValue> => ({
   ...clone(desired),
   speedrunActive,
+  vipSpeed: effectiveSpeed.multiplier,
+  vipSpeedKnown: effectiveSpeed.known,
+  vipTierResolved: effectiveSpeed.tier,
+  vipSpeedSource: effectiveSpeed.source,
 });
 
 const currentTrackIdentity = (ctx: EchoPluginContext): string => trackIdentity(ctx.player.snapshot);
@@ -430,23 +476,27 @@ export function activate(ctx: EchoPluginContext) {
     desired = normalizeSettings(stored);
     vipCache = normalizeVipCache(storedVip);
     if (!ctx.active) return;
-    refreshTier(ctx);
+    refreshSpeed(ctx);
     ctx.ui.setState(statePayload(ctx));
 
     const save = (value: Record<string, JsonValue>) => {
       desired = normalizeSettings(value);
-      refreshTier(ctx);
+      refreshSpeed(ctx);
+      // 切回自动识别时补一次刷新；缓存新鲜时 loadVipDetail 会直接复用。
+      if (desired.vipTier === 'auto') loadVipDetail(ctx);
       // 开关被关掉时连会话内的速刷激活态一起退出，避免按钮隐藏了模式还在跑。
       if (!desired.speedrun) {
         speedrunActive = false;
         speedTrack = null;
       }
-      const snapshot = statePayload(ctx);
+      const persisted = clone(desired);
       const next = writes
-        .then(() => awaitOperation(ctx.io.writeValue(STORAGE_KEY, snapshot)))
+        .then(() =>
+          awaitOperation(ctx.io.writeValue(STORAGE_KEY, persisted as unknown as JsonValue)),
+        )
         .then(() => {
-          if (ctx.active) ctx.ui.setState(snapshot);
-          return snapshot;
+          if (ctx.active) ctx.ui.setState(statePayload(ctx));
+          return persisted;
         });
       writes = next.catch(() => undefined);
       return next;
@@ -504,6 +554,8 @@ export function activate(ctx: EchoPluginContext) {
       () => {
         rememberTrack(ctx);
         beginSpeedTrack(ctx);
+        // 每首歌检查一次会员缓存是否过期；10 分钟 TTL 内直接复用。
+        loadVipDetail(ctx);
       },
       true,
     );
@@ -523,13 +575,15 @@ export function activate(ctx: EchoPluginContext) {
 
     const onAccountChanged = (): void => {
       vipCache = normalizeVipCache(null);
-      refreshTier(ctx);
+      refreshSpeed(ctx);
+      if (ctx.active) ctx.ui.setState(statePayload(ctx));
       loadVipDetail(ctx);
     };
     ctx.kugou.accountChanged.connect(onAccountChanged);
     const onSessionInvalidated = (): void => {
       vipCache = normalizeVipCache(null);
-      refreshTier(ctx);
+      refreshSpeed(ctx);
+      if (ctx.active) ctx.ui.setState(statePayload(ctx));
     };
     ctx.sessionInvalidated.connect(onSessionInvalidated);
 
@@ -546,6 +600,7 @@ export function deactivate() {
   // 保留 writes 链：停用前在途的写入必须先于下次启用的写入落盘，否则旧值会覆盖新值。
   // 允许下次启用重新发起会员查询；旧请求的回调会因 disposed/userId 校验自行作废。
   vipRequest = null;
+  effectiveSpeed = UNKNOWN_SPEED;
   activeTrack = null;
   previewTickAt = 0;
   // 速刷是会话内状态；在途的高潮请求回调会因 generation/disposed 校验自行作废。

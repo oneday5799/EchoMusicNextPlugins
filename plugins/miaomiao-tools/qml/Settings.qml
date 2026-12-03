@@ -19,11 +19,27 @@ ColumnLayout {
     readonly property bool quickToBottom: settingsRoot.s.quickToBottom === true
     readonly property bool speedrun: settingsRoot.s.speedrun === true
     readonly property string vipTier: typeof settingsRoot.s.vipTier === "string" ? settingsRoot.s.vipTier : "auto"
+    readonly property bool vipSpeedKnown: settingsRoot.s.vipSpeedKnown === true
+    readonly property real vipSpeed: typeof settingsRoot.s.vipSpeed === "number" ? settingsRoot.s.vipSpeed : 1
+    readonly property string vipTierResolved: typeof settingsRoot.s.vipTierResolved === "string" ? settingsRoot.s.vipTierResolved : "none"
 
     spacing: 14
 
     function run(command: string, args: var): void {
         plugin.executeCommand(command, args);
+    }
+
+    function tierLabel(tier: string): string {
+        switch (tier) {
+        case "monthly":
+            return qsTr("月费会员");
+        case "annual":
+            return qsTr("年费会员 / 月费豪华·超级");
+        case "annual-super":
+            return qsTr("年费豪华·超级");
+        default:
+            return qsTr("非会员 / 免费试用");
+        }
     }
 
     // ── 概览 ──
@@ -226,7 +242,9 @@ ColumnLayout {
                     Label {
                         Layout.fillWidth: true
                         text: settingsRoot.vipTier === "auto"
-                            ? qsTr("自动识别当前账号的会员倍率。")
+                            ? (settingsRoot.vipSpeedKnown
+                                ? qsTr("已自动识别：%1（×%2）。").arg(settingsRoot.tierLabel(settingsRoot.vipTierResolved)).arg(settingsRoot.vipSpeed)
+                                : qsTr("暂时无法确认会员倍率，按 ×1 估算；登录或切歌后会自动重试。"))
                             : qsTr("手动指定倍率，仅在自动识别不准时使用。")
                         font: Theme.font(12, Theme.regularWeight)
                         color: Theme.floatingSecondaryText
@@ -235,17 +253,16 @@ ColumnLayout {
                 }
                 EchoSelect {
                     objectName: "miaomiaoVipTierSelect"
-                    Layout.preferredWidth: Math.min(168, settingsRoot.width * 0.42)
+                    Layout.preferredWidth: Math.min(200, settingsRoot.width * 0.48)
                     Layout.minimumWidth: 0
                     colors: Theme.floating
                     value: settingsRoot.vipTier
                     options: [
                         { "label": qsTr("自动识别"), "value": "auto" },
-                        { "label": qsTr("无 VIP / 畅听"), "value": "none" },
-                        { "label": qsTr("概念 / 豪华 VIP"), "value": "concept" },
-                        { "label": qsTr("超级 VIP"), "value": "super" },
-                        { "label": qsTr("年概念 / 年豪华"), "value": "annual-concept" },
-                        { "label": qsTr("年超级 VIP"), "value": "annual-super" }
+                        { "label": qsTr("无 VIP / 畅听（×1）"), "value": "none" },
+                        { "label": qsTr("月费会员（×1.5）"), "value": "monthly" },
+                        { "label": qsTr("年费会员 / 月费豪华·超级（×2）"), "value": "annual" },
+                        { "label": qsTr("年费豪华·超级（×2.5）"), "value": "annual-super" }
                     ]
                     onValueEdited: next => settingsRoot.run("miaomiao.patch", { vipTier: String(next) })
                 }
@@ -253,7 +270,7 @@ ColumnLayout {
 
             Label {
                 Layout.fillWidth: true
-                text: qsTr("经验 = 播放分钟数 × 倍率：无 VIP / 畅听 ×1，概念 / 豪华 ×1.5，超级 ×2，年概念 / 年豪华 ×2，年超级 ×2.5。")
+                text: qsTr("经验 = 播放分钟数 × 倍率：1× / 1.5× / 2× / 2.5× 四档；免费或试用概念版 VIP 不加速。")
                 font: Theme.font(11, Theme.regularWeight)
                 color: Theme.floatingSecondaryText
                 wrapMode: Text.Wrap

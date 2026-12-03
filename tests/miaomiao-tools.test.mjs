@@ -3,16 +3,19 @@ import test from 'node:test';
 import {
   ANNUAL_THRESHOLD_DAYS,
   DEFAULT_SETTINGS,
-  VIP_MULTIPLIERS,
+  SPEED_MULTIPLIERS,
   estimateExperience,
   experienceMessage,
+  normalizeListeningSpeed,
   normalizeSettings,
   normalizeVipCache,
   pickFmNext,
   pickNextTrack,
   previewMessage,
-  resolveTier,
+  resolveSpeed,
   shouldPreview,
+  tierFromListeningSpeed,
+  tierFromVipDetail,
   toArray,
 } from '../plugins/miaomiao-tools/src/settings.ts';
 import {
@@ -44,6 +47,11 @@ test('settings default to all-off and normalize corrupt private values', () => {
   assert.equal(normalized.quickToBottom, true);
   assert.equal(normalized.vipTier, 'annual-super');
   assert.equal(normalizeSettings({ vipTier: 'bogus' }).vipTier, 'auto');
+  // 旧版本持久化的档位名迁移到四档模型。
+  assert.equal(normalizeSettings({ vipTier: 'concept' }).vipTier, 'monthly');
+  assert.equal(normalizeSettings({ vipTier: 'super' }).vipTier, 'annual');
+  assert.equal(normalizeSettings({ vipTier: 'annual-concept' }).vipTier, 'annual');
+  assert.equal(normalizeSettings({ vipTier: 'monthly' }).vipTier, 'monthly');
 });
 
 test('toArray accepts host sequence objects and plain arrays', () => {
@@ -124,95 +132,296 @@ test('messages keep the requested wording', () => {
   assert.equal(experienceMessage(5), '本次播放预计增加5经验值');
 });
 
-test('experience follows minutes times the VIP multiplier', () => {
-  assert.equal(VIP_MULTIPLIERS.none, 1);
-  assert.equal(VIP_MULTIPLIERS.concept, 1.5);
-  assert.equal(VIP_MULTIPLIERS.super, 2);
-  assert.equal(VIP_MULTIPLIERS['annual-concept'], 2);
-  assert.equal(VIP_MULTIPLIERS['annual-super'], 2.5);
-  assert.equal(estimateExperience(240000, 'none'), 4);
-  assert.equal(estimateExperience(240000, 'concept'), 6);
-  assert.equal(estimateExperience(240000, 'super'), 8);
-  assert.equal(estimateExperience(240000, 'annual-super'), 10);
-  assert.equal(estimateExperience(60000, 'concept'), 2);
-  assert.equal(estimateExperience(0, 'none'), 0);
-  assert.equal(estimateExperience(Number.NaN, 'none'), 0);
+test('experience follows minutes times the resolved multiplier', () => {
+  assert.equal(SPEED_MULTIPLIERS.none, 1);
+  assert.equal(SPEED_MULTIPLIERS.monthly, 1.5);
+  assert.equal(SPEED_MULTIPLIERS.annual, 2);
+  assert.equal(SPEED_MULTIPLIERS['annual-super'], 2.5);
+  assert.equal(estimateExperience(240000, SPEED_MULTIPLIERS.none), 4);
+  assert.equal(estimateExperience(240000, SPEED_MULTIPLIERS.monthly), 6);
+  assert.equal(estimateExperience(240000, SPEED_MULTIPLIERS.annual), 8);
+  assert.equal(estimateExperience(240000, SPEED_MULTIPLIERS['annual-super']), 10);
+  assert.equal(estimateExperience(60000, SPEED_MULTIPLIERS.monthly), 2);
+  assert.equal(estimateExperience(0, SPEED_MULTIPLIERS.none), 0);
+  assert.equal(estimateExperience(Number.NaN, SPEED_MULTIPLIERS.none), 0);
+  // 未知/非法倍率按 1× 保守估算。
+  assert.equal(estimateExperience(240000, Number.NaN), 4);
+  assert.equal(estimateExperience(240000, 0), 4);
 });
 
-test('VIP cache normalization tolerates missing or corrupt data', () => {
-  assert.deepEqual(normalizeVipCache(null), { userId: '', fetchedAt: 0, detail: null });
+test('VIP cache normalization tolerates missing, corrupt and legacy data', () => {
+  assert.deepEqual(normalizeVipCache(null), {
+    userId: '',
+    fetchedAt: 0,
+    detail: null,
+    listeningSpeed: null,
+  });
   assert.deepEqual(normalizeVipCache({ userId: 7, fetchedAt: 'x', detail: [] }), {
     userId: '',
     fetchedAt: 0,
     detail: null,
+    listeningSpeed: null,
   });
   const detail = { vip_type_code: 6 };
   assert.deepEqual(normalizeVipCache({ userId: '7', fetchedAt: 10, detail }), {
     userId: '7',
     fetchedAt: 10,
     detail,
+    listeningSpeed: null,
   });
+  // 旧缓存没有 listeningSpeed；字符串数值也接受。
+  assert.equal(normalizeVipCache({ listeningSpeed: '1.5' }).listeningSpeed, 1.5);
+  assert.equal(normalizeVipCache({ listeningSpeed: 0 }).listeningSpeed, null);
+  assert.equal(normalizeVipCache({ listeningSpeed: -1 }).listeningSpeed, null);
 });
 
-test('auto tier reads super, deluxe, concept and annual from userVipDetail', () => {
-  assert.equal(resolveTier(null, NOW), 'none');
-  assert.equal(resolveTier({ user_type_code: 0, vip_type_code: 0, products: [] }, NOW), 'none');
-  const superVip = {
-    user_type_code: 16,
-    super_expires_at: '2027-01-02T03:04:05',
-    products: [],
-  };
-  assert.equal(resolveTier(superVip, NOW), 'super');
-  const deluxe = {
+test('p_speed from userGradeInfo wins over structure inference', () => {
+  const freeTrial = {
     user_type_code: 0,
-    vip_type_code: 6,
-    deluxe_expires_at: '2027-01-02T03:04:05',
-    products: [],
+    vip_type_code: 0,
+    products: [{ business: 'concept', product: 'svip', active: true, paid: false }],
   };
-  assert.equal(resolveTier(deluxe, NOW), 'concept');
-  const concept = {
+  // 服务端 p_speed 是权威值：即使结构看起来是免费试用，也按 1.5× 计。
+  assert.deepEqual(resolveSpeed(freeTrial, 1.5, NOW), {
+    tier: 'monthly',
+    multiplier: 1.5,
+    known: true,
+    source: 'account',
+  });
+  // p_speed 为 1 时也不能被结构推断抬成 1.5×/2×。
+  assert.equal(resolveSpeed({ user_type_code: 13 }, 1, NOW).tier, 'none');
+  assert.equal(resolveSpeed({ user_type_code: 21, annual_type_code: 21 }, 2, NOW).tier, 'annual');
+  assert.equal(tierFromListeningSpeed(1), 'none');
+  assert.equal(tierFromListeningSpeed(1.5), 'monthly');
+  assert.equal(tierFromListeningSpeed(2), 'annual');
+  assert.equal(tierFromListeningSpeed(2.5), 'annual-super');
+  assert.equal(tierFromListeningSpeed(0), null);
+  assert.equal(tierFromListeningSpeed(Number.NaN), null);
+  // 非四档的未知倍率：档位取最近的已知档，倍率保留服务端原值。
+  assert.deepEqual(resolveSpeed(null, 3, NOW), {
+    tier: 'annual-super',
+    multiplier: 3,
+    known: true,
+    source: 'account',
+  });
+  assert.equal(normalizeListeningSpeed('2'), 2);
+  // 无任何会员数据时保持未知，而不是伪装成非会员。
+  assert.deepEqual(resolveSpeed(null, null, NOW), {
+    tier: 'none',
+    multiplier: 1,
+    known: false,
+    source: 'unknown',
+  });
+  assert.equal(resolveSpeed({}, null, NOW).known, false);
+});
+
+test('free, trial, monthly and annual concept memberships map to four tiers', () => {
+  const concept = (extra) => ({
     user_type_code: 0,
     vip_type_code: 0,
     products: [
-      { product: 'svip', active: true, expires_at: '2027-01-02T03:04:05' },
-      { product: 'tvip', active: true, expires_at: '2028-01-02T03:04:05' },
+      { business: 'concept', product: 'svip', active: true, ...extra },
+      { business: 'concept', product: 'tvip', active: true, paid: true },
     ],
-  };
-  assert.equal(resolveTier(concept, NOW), 'concept');
-  // 到期时间已过不算持有。
+  });
+  // 免费/试用概念版 VIP 不加速。
+  assert.equal(tierFromVipDetail(concept({ paid: false, year_code: 0 }), NOW), 'none');
+  assert.equal(tierFromVipDetail(concept({ paid_code: 0, year_code: 0 }), NOW), 'none');
+  assert.equal(tierFromVipDetail(concept({ active: false, paid: true }), NOW), 'none');
+  // 付费月费 1.5×，付费年费 2×。
+  assert.equal(tierFromVipDetail(concept({ paid: true, year_code: 0 }), NOW), 'monthly');
+  assert.equal(tierFromVipDetail(concept({ paid_code: 1, year_code: 1 }), NOW), 'annual');
   assert.equal(
-    resolveTier({ vip_type_code: 6, deluxe_expires_at: '2026-01-02T03:04:05' }, NOW),
-    'none',
+    tierFromVipDetail(concept({ active_code: 1, paid_code: 1, year_code: 0 }), NOW),
+    'monthly',
   );
-  // active_code 形式与 active 等价。
+  // 旧宿主没有 paid/year_code：按到期时间兜底，≥300 天算年费。
+  const longExpiry = new Date(NOW + days(ANNUAL_THRESHOLD_DAYS) + days(1)).toISOString();
+  const shortExpiry = new Date(NOW + days(30)).toISOString();
+  assert.equal(tierFromVipDetail(concept({ expires_at: longExpiry }), NOW), 'annual');
+  assert.equal(tierFromVipDetail(concept({ expires_at: shortExpiry }), NOW), 'monthly');
+  // 同一条响应里有多条 svip 时，取其中有效的最高档。
   assert.equal(
-    resolveTier(
-      { products: [{ product: 'svip', active_code: 1, expires_at: '2027-01-02T03:04:05' }] },
+    tierFromVipDetail(
+      {
+        products: [
+          { business: 'concept', product: 'svip', active: false, paid: true, year_code: 1 },
+          { business: 'concept', product: 'svip', active: true, paid: true, year_code: 0 },
+          { business: 'concept', product: 'svip', active: true, paid: true, year_code: 1 },
+        ],
+      },
       NOW,
     ),
-    'concept',
+    'annual',
+  );
+  // 已过期的概念版会员不参与。
+  assert.equal(
+    tierFromVipDetail(concept({ paid: true, expires_at: '2026-01-02T03:04:05' }), NOW),
+    'none',
+  );
+  // user_type=64（仅概念版付费）不算主站会员，档位仍由概念版结构决定。
+  assert.equal(
+    tierFromVipDetail(
+      {
+        user_type_code: 64,
+        vip_type_code: 0,
+        products: [
+          { business: 'concept', product: 'svip', active: true, paid: true, year_code: 0 },
+        ],
+      },
+      NOW,
+    ),
+    'monthly',
   );
 });
 
-test('long memberships are treated as annual, manual override wins', () => {
+test('main-site VIP identity maps monthly/annual and deluxe/super correctly', () => {
+  const detail = (extra) => ({
+    user_type_code: 0,
+    vip_type_code: 0,
+    products: [],
+    ...extra,
+  });
+  // 普通月费 1.5×；普通年费 2×。
+  assert.equal(
+    tierFromVipDetail(detail({ user_type_code: 13, annual_type_code: 0 }), NOW),
+    'monthly',
+  );
+  assert.equal(
+    tierFromVipDetail(detail({ user_type_code: 13, annual_type_code: 13 }), NOW),
+    'annual',
+  );
+  assert.equal(
+    tierFromVipDetail(detail({ user_type_code: 13, annual_type_code: 5 }), NOW),
+    'annual',
+  );
+  // 豪华/超级月费 2×；年费超级 2.5×。
+  assert.equal(
+    tierFromVipDetail(detail({ user_type_code: 21, annual_type_code: 0 }), NOW),
+    'annual',
+  );
+  assert.equal(
+    tierFromVipDetail(detail({ user_type_code: 21, annual_type_code: 21 }), NOW),
+    'annual-super',
+  );
+  assert.equal(
+    tierFromVipDetail(detail({ user_type_code: 149, annual_type_code: 21 }), NOW),
+    'annual-super',
+  );
+  // 超级年费身份为 5/13（送时长而非年购）时仍只有 2×。
+  assert.equal(
+    tierFromVipDetail(detail({ user_type_code: 21, annual_type_code: 5 }), NOW),
+    'annual',
+  );
+  // vip_type 6 是豪华主会员，月费也应有 2×（旧实现误判成 1.5×）。
+  assert.equal(
+    tierFromVipDetail(
+      detail({
+        vip_type_code: 6,
+        annual_type_code: 0,
+        deluxe_expires_at: '2027-01-02T03:04:05',
+      }),
+      NOW,
+    ),
+    'annual',
+  );
+  assert.equal(
+    tierFromVipDetail(
+      detail({
+        vip_type_code: 6,
+        annual_type_code: 13,
+        deluxe_expires_at: '2027-01-02T03:04:05',
+      }),
+      NOW,
+    ),
+    'annual',
+  );
+  // 主站与概念版同时存在时取更高倍率。
+  const both = detail({
+    user_type_code: 13,
+    annual_type_code: 0,
+    products: [{ business: 'concept', product: 'svip', active: true, paid: true, year_code: 1 }],
+  });
+  assert.equal(tierFromVipDetail(both, NOW), 'annual');
+  // 到期时间已过的主站会员不算持有。
+  assert.equal(
+    tierFromVipDetail(
+      detail({ user_type_code: 13, deluxe_expires_at: '2026-01-02T03:04:05' }),
+      NOW,
+    ),
+    'none',
+  );
+  // 过期超级身份不能掉回普通年费档。
+  assert.equal(
+    tierFromVipDetail(
+      detail({
+        user_type_code: 21,
+        annual_type_code: 21,
+        super_expires_at: '2026-01-02T03:04:05',
+      }),
+      NOW,
+    ),
+    'none',
+  );
+  // 仅豪华身份没有 annual_type_code 时，超长到期只算年费豪华 2×，不能借超级段抬到 2.5×。
+  assert.equal(
+    tierFromVipDetail(
+      detail({
+        vip_type_code: 6,
+        deluxe_expires_at: new Date(NOW + days(ANNUAL_THRESHOLD_DAYS) + days(1)).toISOString(),
+        super_expires_at: new Date(NOW + days(ANNUAL_THRESHOLD_DAYS) + days(1)).toISOString(),
+      }),
+      NOW,
+    ),
+    'annual',
+  );
+});
+
+test('fallback annual detection uses expiry only when explicit year fields are absent', () => {
   const annualSuper = {
-    user_type_code: 16,
+    user_type_code: 21,
     super_expires_at: new Date(NOW + days(ANNUAL_THRESHOLD_DAYS) + days(1)).toISOString(),
   };
-  assert.equal(resolveTier(annualSuper, NOW), 'annual-super');
-  const annualConcept = {
-    products: [
-      {
-        product: 'svip',
-        active: true,
-        expires_at: new Date(NOW + days(ANNUAL_THRESHOLD_DAYS) + days(1)).toISOString(),
-      },
-    ],
-  };
-  assert.equal(resolveTier(annualConcept, NOW), 'annual-concept');
-  assert.equal(resolveTier(annualSuper, NOW, 'none'), 'none');
-  assert.equal(resolveTier(null, NOW, 'annual-super'), 'annual-super');
-  assert.equal(resolveTier({ user_type_code: 16 }, NOW, 'auto'), 'none');
+  assert.equal(tierFromVipDetail(annualSuper, NOW), 'annual-super');
+  // annual_type_code=0 已明确是非年费，不再用超长到期时间抬成 2.5×。
+  assert.equal(tierFromVipDetail({ ...annualSuper, annual_type_code: 0 }, NOW), 'annual');
+  // 旧宿主没有 annual_type_code 时，普通会员也按到期时间兜底年费档。
+  const longExpiry = new Date(NOW + days(ANNUAL_THRESHOLD_DAYS) + days(1)).toISOString();
+  const shortExpiry = new Date(NOW + days(30)).toISOString();
+  assert.equal(
+    tierFromVipDetail({ user_type_code: 13, deluxe_expires_at: longExpiry }, NOW),
+    'annual',
+  );
+  assert.equal(
+    tierFromVipDetail({ user_type_code: 13, deluxe_expires_at: shortExpiry }, NOW),
+    'monthly',
+  );
+  assert.equal(
+    tierFromVipDetail(
+      { user_type_code: 13, annual_type_code: 0, deluxe_expires_at: longExpiry },
+      NOW,
+    ),
+    'monthly',
+  );
+  // 没有 user_type/vip_type 身份码时，不能仅凭超级段到期时间认定主站会员。
+  assert.equal(tierFromVipDetail({ super_expires_at: '2027-01-02T03:04:05' }, NOW), 'none');
+});
+
+test('manual tier overrides both p_speed and structure inference', () => {
+  const superDetail = { user_type_code: 21, annual_type_code: 21 };
+  assert.deepEqual(resolveSpeed(superDetail, 2.5, NOW, 'none'), {
+    tier: 'none',
+    multiplier: 1,
+    known: true,
+    source: 'manual',
+  });
+  assert.deepEqual(resolveSpeed(null, null, NOW, 'annual-super'), {
+    tier: 'annual-super',
+    multiplier: 2.5,
+    known: true,
+    source: 'manual',
+  });
+  assert.equal(resolveSpeed(superDetail, null, NOW, 'auto').source, 'membership');
 });
 
 // ── 速刷模式 ──

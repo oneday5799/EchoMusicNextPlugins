@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "id": "miaomiao-tools",
   "name": "妙妙小工具",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "这真是非常奇妙的妙妙小工具🐱，欢迎体验。",
   "author": "Oneday5799",
   "license": "MIT",
@@ -11,7 +11,7 @@
   "kind": "qml-js",
   "entry": "entry.mjs",
   "requires": {
-    "hostVersion": ">=0.1.3",
+    "hostVersion": ">=0.1.10",
     "sdkVersion": ">=1.0.0 <2.0.0",
     "features": [
       "lifecycle",
@@ -33,7 +33,7 @@
   "contexts": ["main"],
   "tags": ["播放", "工具", "体验"],
   "distribution": {
-    "artifact": "artifacts/miaomiao-tools-1.0.1.echomod",
-    "sha256": "8ba61e98d970d116907b7c18eb1b88042e4d1bd0936950b90e0c338b76d55d6e"
+    "artifact": "artifacts/miaomiao-tools-1.0.2.echomod",
+    "sha256": "cb01571862fa3d10d4823d06c00d339c88ffa77d7237f0a0565685b9e15872e4"
   }
 }
