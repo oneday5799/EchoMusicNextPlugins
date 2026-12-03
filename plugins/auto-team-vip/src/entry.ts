@@ -31,7 +31,7 @@ import {
 } from './runner.ts';
 
 // 与 manifest.version 同步（宿主上下文不暴露 manifest）；码池 MIN_CLIENT_VERSION 门禁要求 ≥1.2.0
-const PLUGIN_VERSION = '1.2.8';
+const PLUGIN_VERSION = '1.3.0';
 const AUTO_RUN_DELAY_MS = 3000;
 const LOGIN_RUN_DELAY_MS = 2000;
 const GATEWAY_TIMEOUT_MS = 15_000;
@@ -208,7 +208,6 @@ export function activate(ctx: EchoPluginContext) {
         ? {
             code: state.lastError.code,
             message: state.lastError.message,
-            detail: state.lastError.detail,
             at: state.lastError.at,
           }
         : null,
@@ -353,7 +352,7 @@ export function activate(ctx: EchoPluginContext) {
     await runner.loadDisabled();
     // 停用标记是持久状态：激活即同步进面板，首次打开（甚至未拨开关）就如实可见；
     // 此时鉴权头通常尚未捕获、完整流程会被门控挡在期次查询之前
-    runner.applyKnownPoolDisable();
+    await runner.applyKnownPoolDisable();
     publishPanel();
   })();
 
@@ -422,9 +421,9 @@ export function activate(ctx: EchoPluginContext) {
     } catch {
       // 持久化失败不影响本次会话的开关
     }
-    // 开关状态即时发布；已知的码池停用标记（激活时载入）同步带上，
-    // 状态异常提示在开启瞬间即可见，不必等 toggle_on 流程走到快照
-    runner.applyKnownPoolDisable();
+    // 开关状态即时发布；已知的码池停用标记同步带上，状态异常提示在开启瞬间即可见，
+    // 不必等 toggle_on 流程走到快照。停用表若正在回读，applyKnownPoolDisable 会先等它落定。
+    await runner.applyKnownPoolDisable();
     publishPanel();
     if (enabled) {
       void ctx.toast.info('已开启自动组队，正在执行~~~');

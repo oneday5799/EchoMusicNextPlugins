@@ -1,9 +1,13 @@
 # auto-team-vip 开发备忘（内部，不随包分发）
 
-## 未解决：开启自动组队后「状态异常」状态行不能即时显示（2026-11-02 暂停）
+## 未解决：开启自动组队后「状态异常」状态行不能即时显示（2026-11-02 暂停 → **2026-12-03 结案**）
 
-状态：暂停排查，等待后续处理。仓库内代码为 fix2（干净、无插桩），测试全绿；
-但在真实应用中仍未达到需求行为。
+> 结案见文末「20261203 · 根因定位并修复」一节：根因是 `applyKnownPoolDisable` 的赋值语义撞上
+> `resetForAccountChange` 里未被等待的停用表回读，与 QML 和 set-auto 发布链路无关。
+> 下面保留原始排查记录（含 diag2/diag3 插桩结论）作为过程档案。
+
+状态：已解决（修复 + 回归用例已进 `test` 分支，版本号未 bump）。原状态：暂停排查，等待后续处理；
+仓库内代码为 fix2（干净、无插桩），测试全绿，但在真实应用中仍未达到需求行为。
 
 ### 需求
 
@@ -226,3 +230,48 @@ joiner-first（`pool_empty` 才补建队），也缺少账号切换清除 `joinB
 - 校验：插件测试 61/61；全量 564 通过 / 0 失败 / 2 跳过；tsc 无错误；prettier 合规。
   注：宿主 Qt 已升级到 6.12.1，qsb 路径为
   `EchoMusicNext/build/qt-official/6.12.1/msvc2022_64/bin/qsb.exe`（6.12.0 已移除）。
+
+## 2026-12-03 「状态异常」状态行不即时显示：根因定位并修复（原「未解决」一节结案）
+
+- 根因不在 QML，也不在 set-auto 的发布链路，而是 **`applyKnownPoolDisable` 的赋值语义撞上停用表异步回读**：
+  - `applyKnownPoolDisable` 写的是 `state.poolDisabled = disabledPeriods.has(key)`——**集合里没有就等于"未停用"**，
+    于是它不只是"补显示"，还会主动清除已有标记。
+  - `resetForAccountChange` 在 `disabledPeriods.clear()` 之后用 `void loadDisabledPeriods()` 启动回读，
+    **不等待**，同时把 `state.poolDisabled` 置 false 并 publish。
+  - 因此"会话重建/切号 → 紧接着拨开关"这条时序里，回读还没落地，判定就把标记抹成 false，
+    且此后没有任何路径重新补它（`loadDisabled`/`applyKnownPoolDisable` 只在一次性的 `settingsReady` 里跑）。
+- 这同时解释当年两个未解释现象：
+  1. **拨开关路径无效果而激活路径正常**——激活时 `auth=null`，uid/期次走 `knownUid/knownPeriodId` 且停用表已在
+     `loadDisabled` 里 await 完成，判定命中；会话中途重读时集合为空，判定落空并清除。同一段代码，前置状态不同。
+  2. **02:28 卸载确认→取消后会话重建后仍无状态行**——重建触发 `sessionInvalidated` → `resetForAccountChange`，
+     标记被清、回读未被等待、`settingsReady` 不会再跑，所以既不显示也不会自行恢复。
+- 修复（`src/runner.ts`）：
+  - 新增 `disabledLoad` 追踪当前回读链；`loadDisabled` 赋值它，`resetForAccountChange` 也赋值它，
+    并在回读完成后 `syncPoolDisableFlag()` + `publish()` 自动补回标记。
+  - 判定体拆成同步的 `syncPoolDisableFlag()`；`applyKnownPoolDisable()` 改为 `async`，先 `await disabledLoad` 再判定。
+  - `src/entry.ts` 两处调用点（`settingsReady` 与 `set-auto`）改为 `await`。
+- 回归用例：`tests/auto-team-vip.test.mjs` 的 `applyKnownPoolDisable waits for a reload started by account reset`
+  ——用一次性延迟的 `readValue('poolAuthDisabled')` 复现竞态，修复前该用例必红。
+- 顺带的诊断与卫生改进（同属本轮，不改协议行为）：
+  - `ctx.ui.setState` 不再下发 `lastError.detail`（QML 只用 `lastMessage` 与 `lastError` 布尔，剪贴板走
+    `error-detail` 命令读插件内部状态）——少一份可被宿主侧 dump 的数据。
+  - 三处 401 分支与 join 的 429 分支补 `buildPoolDiag(...)`；此前 join 路径的 401 完全无现场。
+  - `normalizePoolResponse` 对**所有**失败响应提取 `cf-ray`/`cf-mitigated`，并识别 Tunnel 回源失败
+    （HTTP 530 / `error code 10xx` / `Cloudflare Tunnel error`）——自托管走 cloudflared 后这是主要故障形态。
+  - `buildPoolDiag` 增加 `poolImpl`（服务端 `X-Pool-Impl`），切流并行期可从用户反馈里分辨打的是 Worker 还是本版。
+  - `buildErrorDetail` 出口按形状脱敏 `token=` 一类查询串参数（酷狗 h5 token 在 query 里，宿主错误文本可能带 URL）。
+- 版本：本轮只改 `test` 分支源码，**版本号仍为 1.2.8**（未 bump、未重建发布产物）。若要把这些改动发出去，
+  需要 1.2.8 → 1.2.9：`PLUGIN_VERSION` 常量与 `manifest.json` 同步、产物重建并核 sha256、按 AGENTS.md 走 Release 流程。
+
+## 2026-12-03 版本 1.3.0（自托管切流）
+
+- 码池计算迁到自托管服务（`contrib/team-pool-node`，1Panel/Armbian + Cloudflare Tunnel），
+  插件 `POOL_URL` 改为 `https://echoteam.oneday.vip`；协议不变，CF 仍在链路上。
+- 同批进入 1.3.0 的还有上一节的停用标记竞态修复与诊断/脱敏改进；上一节"版本仍为 1.2.8、
+  需要 1.2.9"的悬置项以 1.3.0 收口（换域属于非兼容变更，故直接跳次版本号）。
+- 三类同步落地：`src/entry.ts` 的 `PLUGIN_VERSION`、`manifest.json` 的 `version`、
+  随源码提交的 `entry.mjs` 构建产物（三处由测试锁定一致）。
+- 产物 `dist/auto-team-vip-1.3.0.echomod` 已构建并回填 manifest `distribution.sha256`；
+  `manifest.distribution` 不进包内清单，发布时仍以 `publish-manifest` 生成的 Release URL/哈希为准。
+- 切流提醒：升级用户的旧 token 由 Worker 库签发，新服务需在 `IDENTITY_CHECK=off` 窗口内重绑；
+  窗口结束后两边都应恢复 `on`。

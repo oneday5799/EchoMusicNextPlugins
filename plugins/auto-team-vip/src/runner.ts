@@ -154,14 +154,34 @@ export function buildErrorDetail(error: PanelError, now: number): string {
           '  #' +
             (index + 1) +
             ' ' +
-            (typeof item === 'object' ? JSON.stringify(item) : String(item)),
+            redactSecrets(typeof item === 'object' ? JSON.stringify(item) : String(item)),
         ),
       );
     } else {
-      lines.push(key + ': ' + (typeof value === 'object' ? JSON.stringify(value) : String(value)));
+      lines.push(
+        key +
+          ': ' +
+          redactSecrets(typeof value === 'object' ? JSON.stringify(value) : String(value)),
+      );
     }
   }
   return lines.join('\n');
+}
+
+// 酷狗网关把 h5 token 放在查询串里；宿主透出的错误文本有可能带上完整 URL。
+// 这份文本会被用户粘贴出来，所以无论上面写入什么，出口一律按形状打码。
+// 用静态替换串而不是回调：单捕获组的 replace 回调第二参是匹配偏移量，
+// 按"有没有第二组"分流会把偏移量拼进输出（token[已脱敏]27），既毁掉可读性也不稳定。
+// 前缀里带上引号，JSON 值里的 "params":"token=..." 才能命中。
+const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/(^|[?&;:"'])((?:token|h5token|access_token|aihktoken|lxpt))=[^&;\s"']+/gi, '$1$2=[已脱敏]'],
+  [/("(?:token|access_token|userid|dfid|mid)"\s*:\s*")[^"]{6,}(")/gi, '$1[已脱敏]$2'],
+];
+
+function redactSecrets(text: string): string {
+  let out = text;
+  for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
+  return out;
 }
 
 export function createRunner(services: RunnerServices) {
@@ -169,6 +189,9 @@ export function createRunner(services: RunnerServices) {
   const poolBackoff = createBackoff();
   const poolEmptyBackoff = createBackoff();
   const disabledPeriods = new Set<string>();
+  // 停用表的当前载入链。applyKnownPoolDisable 必须等它，否则在集合还空着的时候
+  // 判定会把已有的停用标记当作"未停用"主动清掉（拨开关不显示状态行的根因）。
+  let disabledLoad: Promise<void> = Promise.resolve();
   // 设备级建队标记（键=期次 id）：酷狗以"当前设备已经创建过队伍~~"拒绝建队后落盘。
   // 2026-11-03 用户实测：从未组过队的账号也可能被同样拒（资格问题而非真已建队），
   // 但两种情况下期内继续 create 都只会得到同样的拒绝（组队无法解散，期内不可逆），
@@ -693,6 +716,10 @@ export function createRunner(services: RunnerServices) {
       setLastError('身份校验失败，本期码池功能停用（下期自动恢复）', 'pool_unauthorized', {
         periodId,
         uid,
+        // 401 也要留现场：切流期 IDENTITY_CHECK=off 的纠偏窗口里，
+        // "该期没有这条绑定"与"token 不符"在服务端是两个情形、在插件端都折叠成 unauthorized，
+        // 没有 diag 就无从判断该走重绑还是该删号。
+        ...buildPoolDiag('/v2/snapshot', response),
       });
       return 'disabled';
     }
@@ -788,6 +815,7 @@ export function createRunner(services: RunnerServices) {
         periodId,
         uid,
         stage: 'result',
+        ...buildPoolDiag('/v2/join/result', response),
       });
       return 'abort';
     }
@@ -1044,10 +1072,17 @@ export function createRunner(services: RunnerServices) {
             setLastError('身份校验失败，本期码池功能停用（下期自动恢复）', 'pool_unauthorized', {
               periodId,
               uid,
+              stage: 'join',
+              ...buildPoolDiag('/v2/join', joinRes),
             });
           } else if (joinRes.status === 429) {
             poolRateLimited(poolBackoff, services.now());
-            setLastError('码池请求过于频繁，稍后自动重试', 'pool_rate_limited', { periodId, uid });
+            setLastError('码池请求过于频繁，稍后自动重试', 'pool_rate_limited', {
+              periodId,
+              uid,
+              stage: 'join',
+              ...buildPoolDiag('/v2/join', joinRes),
+            });
           } else if (!joinRes.needUpdate) {
             state.poolDown = true;
             services.publish();
@@ -1317,8 +1352,17 @@ export function createRunner(services: RunnerServices) {
     poolUp(poolBackoff);
     poolUp(poolEmptyBackoff);
     disabledPeriods.clear();
-    // 内存清空后回读存储：停用表合并写入的其他记录不能因切换会话而丢基线
-    void loadDisabledPeriods();
+    // 内存清空后回读存储：停用表合并写入的其他记录不能因切换会话而丢基线。
+    // 回读完成后必须重新落一次标记并公布——本函数刚把 state.poolDisabled 置为 false，
+    // 若留给下一次拨开关去补，就会在回读未完成时把已有标记误清（历史 bug 的成因）。
+    disabledLoad = loadDisabledPeriods()
+      .then(() => {
+        syncPoolDisableFlag();
+        services.publish();
+      })
+      .catch(() => {
+        // 回读失败按未知处理，等首次流程上网时如实重新判定
+      });
     versionMismatchReported = false;
     deviceBoundToastShown = false;
     // 143005 实为账号资格问题（建队与加入相互独立）：加入被拒标记随账号切换清除，
@@ -1352,7 +1396,8 @@ export function createRunner(services: RunnerServices) {
   }
 
   async function loadDisabled(): Promise<void> {
-    await loadDisabledPeriods();
+    disabledLoad = loadDisabledPeriods();
+    await disabledLoad;
     await loadDeviceCreatedPeriods();
     try {
       const [periodId, uid, created] = await Promise.all([
@@ -1375,12 +1420,18 @@ export function createRunner(services: RunnerServices) {
   // 开启自动组队（或激活载入停用表）时不等流程上网回来才披露本期停用状态：
   // 停用表与最近期次/账号激活时已载入内存，按 doSnapshot 首道判定（期次:uid）立即
   // 同步进面板——有标记则状态行即时显示，无标记则不误挂；全部未知时交由后续流程发现。
-  function applyKnownPoolDisable(): void {
+  function syncPoolDisableFlag(): void {
     const auth = services.auth();
     const uid = auth ? String(auth.userid) : runUid || knownUid;
     const periodId = state.periodId || knownPeriodId;
     if (!uid || !periodId) return;
     state.poolDisabled = disabledPeriods.has(periodId + ':' + uid);
+  }
+
+  async function applyKnownPoolDisable(): Promise<void> {
+    // 停用表正在回读时先等它落定：集合空 ≠ 没有标记。
+    await disabledLoad;
+    syncPoolDisableFlag();
   }
 
   // 解除本期停用标记（面板「解除停用并重试」）：换设备/重装后 token 失配会同时

@@ -598,7 +598,7 @@ function needsCaptcha(response) {
 }
 
 // plugins/auto-team-vip/src/pool.ts
-var POOL_URL = "https://echo-team-pool.oneday.vip";
+var POOL_URL = "https://echoteam.oneday.vip";
 var POOL_RATE_LIMIT_BACKOFF_MS = 6e4;
 var POOL_TRANSPORT_BACKOFF_MS = 6e4;
 function toPoolTeamState(team) {
@@ -638,7 +638,7 @@ function isCfEdgeError(response) {
     if (Number.isFinite(code) && code >= 1e3 && code < 2e3) return true;
   }
   const text = bodyText(data);
-  return /cloudflare-1xxx-errors|workers_dev_script_not_found|No Workers script was found/i.test(
+  return /cloudflare-1xxx-errors|workers_dev_script_not_found|No Workers script was found|Cloudflare Tunnel error|Origin DNS error|error code 10\d\d/i.test(
     text
   );
 }
@@ -660,6 +660,7 @@ function buildPoolDiag(path, response) {
     poolError: String(response.error || ""),
     cfRay: String(response.cfRay || ""),
     cfMitigated: String(response.cfMitigated || ""),
+    poolImpl: headerValue(response.headers, "x-pool-impl"),
     body: truncateBody(bodyText(response.data))
   };
 }
@@ -719,17 +720,16 @@ function normalizePoolResponse(raw) {
   if (isCfChallenge(response)) {
     response.cfChallenge = true;
     response.ok = false;
-    const trace = cfChallengeTrace(response);
-    response.cfRay = trace.cfRay;
-    response.cfMitigated = trace.cfMitigated;
   } else if (isCfEdgeError(response)) {
     response.cfEdgeError = true;
     response.ok = false;
+  } else {
+    response.ok = (_b = raw.ok) != null ? _b : raw.status >= 200 && raw.status < 300;
+  }
+  if (!response.ok) {
     const trace = cfChallengeTrace(response);
     response.cfRay = trace.cfRay;
     response.cfMitigated = trace.cfMitigated;
-  } else {
-    response.ok = (_b = raw.ok) != null ? _b : raw.status >= 200 && raw.status < 300;
   }
   return response;
 }
@@ -789,20 +789,32 @@ function buildErrorDetail(error, now) {
       lines.push(key + ":");
       value.forEach(
         (item, index) => lines.push(
-          "  #" + (index + 1) + " " + (typeof item === "object" ? JSON.stringify(item) : String(item))
+          "  #" + (index + 1) + " " + redactSecrets(typeof item === "object" ? JSON.stringify(item) : String(item))
         )
       );
     } else {
-      lines.push(key + ": " + (typeof value === "object" ? JSON.stringify(value) : String(value)));
+      lines.push(
+        key + ": " + redactSecrets(typeof value === "object" ? JSON.stringify(value) : String(value))
+      );
     }
   }
   return lines.join("\n");
+}
+var SECRET_PATTERNS = [
+  [/(^|[?&;:"'])((?:token|h5token|access_token|aihktoken|lxpt))=[^&;\s"']+/gi, "$1$2=[已脱敏]"],
+  [/("(?:token|access_token|userid|dfid|mid)"\s*:\s*")[^"]{6,}(")/gi, "$1[已脱敏]$2"]
+];
+function redactSecrets(text) {
+  let out = text;
+  for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
+  return out;
 }
 function createRunner(services) {
   const state = services.state;
   const poolBackoff = createBackoff();
   const poolEmptyBackoff = createBackoff();
   const disabledPeriods = /* @__PURE__ */ new Set();
+  let disabledLoad = Promise.resolve();
   const deviceCreatedPeriods = /* @__PURE__ */ new Set();
   const joinBlockedPeriods = /* @__PURE__ */ new Set();
   let errorSeq = 0;
@@ -1213,10 +1225,10 @@ function createRunner(services) {
         yield disablePoolAuth(periodId + ":" + uid);
         state.poolDisabled = true;
         services.publish();
-        setLastError("身份校验失败，本期码池功能停用（下期自动恢复）", "pool_unauthorized", {
+        setLastError("身份校验失败，本期码池功能停用（下期自动恢复）", "pool_unauthorized", __spreadValues({
           periodId,
           uid
-        });
+        }, buildPoolDiag("/v2/snapshot", response)));
         return "disabled";
       }
       if (response.status === 429) {
@@ -1289,11 +1301,11 @@ function createRunner(services) {
         yield disablePoolAuth(periodId + ":" + uid);
         state.poolDisabled = true;
         services.publish();
-        setLastError("身份校验失败，本期码池功能停用（下期自动恢复）", "pool_unauthorized", {
+        setLastError("身份校验失败，本期码池功能停用（下期自动恢复）", "pool_unauthorized", __spreadValues({
           periodId,
           uid,
           stage: "result"
-        });
+        }, buildPoolDiag("/v2/join/result", response)));
         return "abort";
       }
       if (response.needUpdate) {
@@ -1496,13 +1508,18 @@ function createRunner(services) {
               yield disablePoolAuth(periodId + ":" + uid);
               state.poolDisabled = true;
               services.publish();
-              setLastError("身份校验失败，本期码池功能停用（下期自动恢复）", "pool_unauthorized", {
+              setLastError("身份校验失败，本期码池功能停用（下期自动恢复）", "pool_unauthorized", __spreadValues({
                 periodId,
-                uid
-              });
+                uid,
+                stage: "join"
+              }, buildPoolDiag("/v2/join", joinRes)));
             } else if (joinRes.status === 429) {
               poolRateLimited(poolBackoff, services.now());
-              setLastError("码池请求过于频繁，稍后自动重试", "pool_rate_limited", { periodId, uid });
+              setLastError("码池请求过于频繁，稍后自动重试", "pool_rate_limited", __spreadValues({
+                periodId,
+                uid,
+                stage: "join"
+              }, buildPoolDiag("/v2/join", joinRes)));
             } else if (!joinRes.needUpdate) {
               state.poolDown = true;
               services.publish();
@@ -1725,7 +1742,11 @@ function createRunner(services) {
     poolUp(poolBackoff);
     poolUp(poolEmptyBackoff);
     disabledPeriods.clear();
-    void loadDisabledPeriods();
+    disabledLoad = loadDisabledPeriods().then(() => {
+      syncPoolDisableFlag();
+      services.publish();
+    }).catch(() => {
+    });
     versionMismatchReported = false;
     deviceBoundToastShown = false;
     joinBlockedPeriods.clear();
@@ -1756,7 +1777,8 @@ function createRunner(services) {
   }
   function loadDisabled() {
     return __async(this, null, function* () {
-      yield loadDisabledPeriods();
+      disabledLoad = loadDisabledPeriods();
+      yield disabledLoad;
       yield loadDeviceCreatedPeriods();
       try {
         const [periodId, uid, created] = yield Promise.all([
@@ -1774,12 +1796,18 @@ function createRunner(services) {
       }
     });
   }
-  function applyKnownPoolDisable() {
+  function syncPoolDisableFlag() {
     const auth = services.auth();
     const uid = auth ? String(auth.userid) : runUid || knownUid;
     const periodId = state.periodId || knownPeriodId;
     if (!uid || !periodId) return;
     state.poolDisabled = disabledPeriods.has(periodId + ":" + uid);
+  }
+  function applyKnownPoolDisable() {
+    return __async(this, null, function* () {
+      yield disabledLoad;
+      syncPoolDisableFlag();
+    });
   }
   function clearPoolDisable() {
     return __async(this, null, function* () {
@@ -1827,7 +1855,7 @@ function createRunner(services) {
 }
 
 // plugins/auto-team-vip/src/entry.ts
-var PLUGIN_VERSION = "1.2.8";
+var PLUGIN_VERSION = "1.3.0";
 var AUTO_RUN_DELAY_MS = 3e3;
 var LOGIN_RUN_DELAY_MS = 2e3;
 var GATEWAY_TIMEOUT_MS = 15e3;
@@ -1983,7 +2011,6 @@ function activate(ctx) {
       lastError: state.lastError ? {
         code: state.lastError.code,
         message: state.lastError.message,
-        detail: state.lastError.detail,
         at: state.lastError.at
       } : null
     });
@@ -2102,7 +2129,7 @@ function activate(ctx) {
       autoEnabled = false;
     }
     yield runner.loadDisabled();
-    runner.applyKnownPoolDisable();
+    yield runner.applyKnownPoolDisable();
     publishPanel();
   }))();
   function scheduleStartupRun(reason, delayMs) {
@@ -2159,7 +2186,7 @@ function activate(ctx) {
       yield awaitOperation(ctx.io.writeValue("settings", base));
     } catch (e) {
     }
-    runner.applyKnownPoolDisable();
+    yield runner.applyKnownPoolDisable();
     publishPanel();
     if (enabled) {
       void ctx.toast.info("已开启自动组队，正在执行~~~");

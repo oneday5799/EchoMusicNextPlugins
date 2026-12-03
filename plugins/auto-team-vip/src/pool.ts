@@ -1,12 +1,14 @@
-// 码池侧（Cloudflare Worker + Durable Object）v2 快照/租约协议客户端。
-// 唯一入口 https://echo-team-pool.oneday.vip：*.workers.dev 在中国大陆被 DNS 污染，
-// 单地址下候选列表机制只是空转（2026-09-30 实测确认），不保留备选地址。
+// 码池侧（快照 / 租约 / 匹配）v2 协议客户端。
+// 唯一入口 https://echoteam.oneday.vip：自托管服务（contrib/team-pool-node）经 Cloudflare
+// Tunnel 暴露；*.workers.dev 在中国大陆被 DNS 污染，单地址下候选列表机制只是空转
+// （2026-09-30 实测确认），不保留备选地址。故障识别仍需覆盖 Cloudflare 边缘（质询/隧道）。
 
 import type { JsonValue } from 'echo:plugin-sdk';
 import { bodyText, headerValue, truncateBody, type TeamMember, type TeamView } from './kugou.ts';
 
-export const POOL_URL = 'https://echo-team-pool.oneday.vip';
-export const POOL_RATE_LIMIT_BACKOFF_MS = 60_000; // 429 短退避：令牌桶持续 1r/s，很快恢复
+export const POOL_URL = 'https://echoteam.oneday.vip';
+export const POOL_RATE_LIMIT_BACKOFF_MS = 60_000; // 429 短退避：服务端令牌桶持续 1r/s，很快恢复
+// （自托管版的 429 可能来自 uid 桶，也可能来自每 IP 桶，退避策略相同）
 // 传输层失败（连接被重置/超时/无路由）的退避：固定短间隔。这类失败源于用户本地网络，
 // 通常是瞬时的，5→15→30 分钟阶梯不成比例（2026-10-02 线上一次 RESET 即被锁进最深档）。
 export const POOL_TRANSPORT_BACKOFF_MS = 60_000;
@@ -76,8 +78,11 @@ export function isCfChallenge(response: PoolResponse): boolean {
   );
 }
 
-// Cloudflare 边缘错误（1xxx，如 1006/1016/1020/1033/1042）：说明该主机根本没有 Worker 脚本。
-// 我们自己的 Worker 错误体是 {ok:false, error:"字符串码"}，与 CF 的数字 1xxx 区分开。
+// Cloudflare 边缘错误（1xxx，如 1006/1016/1020/1033/1042）：Worker 脚本缺失、源站 DNS 错误，
+// 以及 **隧道回源失败**（Tunnel error / error code 1033/1034，HTTP 530）——
+// 自托管切到 Cloudflare Tunnel 后，"隧道在、源站挂"是最主要的故障形态，必须识别成边缘错误，
+// 否则只会得到一句不带 Ray ID 的"码池暂时不可用"。
+// 我们自己的服务错误体是 {ok:false, error:"字符串码"}，与 CF 的数字 1xxx 区分开。
 export function isCfEdgeError(response: PoolResponse): boolean {
   const data = response.data;
   if (data && typeof data === 'object') {
@@ -88,7 +93,7 @@ export function isCfEdgeError(response: PoolResponse): boolean {
     if (Number.isFinite(code) && code >= 1000 && code < 2000) return true;
   }
   const text = bodyText(data);
-  return /cloudflare-1xxx-errors|workers_dev_script_not_found|No Workers script was found/i.test(
+  return /cloudflare-1xxx-errors|workers_dev_script_not_found|No Workers script was found|Cloudflare Tunnel error|Origin DNS error|error code 10\d\d/i.test(
     text,
   );
 }
@@ -108,8 +113,9 @@ export function cfChallengeTrace(response: PoolResponse): { cfRay: string; cfMit
 }
 
 // 码池失败的现场诊断：进「复制错误详情」。
-// 关键场景是 Cloudflare 安全挑战——body 是 HTML 而非 JSON；
-// Ray ID 置于 body 之前：body 会被截断，而 Ray ID 在质询页页脚，截断后必丢。
+// 关键场景是 Cloudflare 安全挑战与隧道故障——body 是 HTML 而非 JSON；
+// Ray ID 置于 body 之前：body 会被截断，而 Ray ID 在页面页脚，截断后必丢。
+// poolImpl 来自服务端的 X-Pool-Impl：切流并行期靠它分辨用户打到的仍是 Worker 还是自托管版。
 export function buildPoolDiag(path: string, response: PoolResponse): { [key: string]: JsonValue } {
   return {
     endpoint: POOL_URL + path,
@@ -117,6 +123,7 @@ export function buildPoolDiag(path: string, response: PoolResponse): { [key: str
     poolError: String(response.error || ''),
     cfRay: String(response.cfRay || ''),
     cfMitigated: String(response.cfMitigated || ''),
+    poolImpl: headerValue(response.headers, 'x-pool-impl'),
     body: truncateBody(bodyText(response.data)),
   };
 }
@@ -209,17 +216,19 @@ export function normalizePoolResponse(raw: {
   if (isCfChallenge(response)) {
     response.cfChallenge = true;
     response.ok = false;
-    const trace = cfChallengeTrace(response);
-    response.cfRay = trace.cfRay;
-    response.cfMitigated = trace.cfMitigated;
   } else if (isCfEdgeError(response)) {
     response.cfEdgeError = true;
     response.ok = false;
+  } else {
+    response.ok = raw.ok ?? (raw.status >= 200 && raw.status < 300);
+  }
+  // Ray ID 对一切失败响应都取：隧道回源失败（HTTP 530）既不算质询、也没有 1xxx 数字码，
+  // 原先只在两个 CF 分支里取 trace，于是最常见的"隧道在、源站挂"报告里 Ray 是空的；
+  // 而错误体是 HTML，页脚的 Ray 又会被正文截断丢掉。
+  if (!response.ok) {
     const trace = cfChallengeTrace(response);
     response.cfRay = trace.cfRay;
     response.cfMitigated = trace.cfMitigated;
-  } else {
-    response.ok = raw.ok ?? (raw.status >= 200 && raw.status < 300);
   }
   return response;
 }

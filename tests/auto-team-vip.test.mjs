@@ -389,6 +389,42 @@ test('buildPoolDiag keeps the ray id in front of a truncated body', () => {
   assert.equal(diag.httpStatus, 403);
 });
 
+test('buildPoolDiag reports which implementation answered (self-host vs worker)', () => {
+  const diag = buildPoolDiag('/v2/snapshot', {
+    ok: false,
+    status: 401,
+    data: { ok: false, error: 'unauthorized' },
+    error: '',
+    cfRay: 'RAY2',
+    cfMitigated: '',
+    headers: { 'X-Pool-Impl': 'selfhost' },
+  });
+  assert.equal(diag.poolImpl, 'selfhost');
+  assert.equal(diag.cfRay, 'RAY2');
+  assert.equal(diag.httpStatus, 401);
+});
+
+test('buildErrorDetail redacts token-shaped values before they reach the clipboard', () => {
+  const detail = buildErrorDetail(
+    {
+      code: 'pool_error',
+      message: 'http 400',
+      detail: {
+        url: 'https://gateway.kugou.com/x?token=SECRETVALUE&dfid=DFID9',
+        nested: { params: 'token=SECRETVALUE;userid=42' },
+        list: ['h5token=SECRETVALUE', { token: 'SECRETVALUE' }],
+        plain: 'no secrets here',
+      },
+      at: 0,
+    },
+    0,
+  );
+  assert.ok(!detail.includes('SECRETVALUE'), detail);
+  assert.ok(detail.includes('token=[已脱敏]'), detail);
+  assert.ok(detail.includes('"token":"[已脱敏]"'), detail);
+  assert.ok(detail.includes('no secrets here'), '普通文本必须原样保留');
+});
+
 // ---------- Runner 状态机 ----------
 
 function periodBody(active = true) {
@@ -678,7 +714,7 @@ test('applyKnownPoolDisable surfaces the persisted disable marker immediately', 
   const runner = createRunner(m.services);
   await runner.loadDisabled();
   m.state.periodId = '152';
-  runner.applyKnownPoolDisable();
+  await runner.applyKnownPoolDisable();
   assert.equal(m.state.poolDisabled, true);
 });
 
@@ -691,7 +727,7 @@ test('applyKnownPoolDisable falls back to persisted period/uid before any flow r
   m.store.lastUid = '12345';
   const runner = createRunner(m.services);
   await runner.loadDisabled();
-  runner.applyKnownPoolDisable();
+  await runner.applyKnownPoolDisable();
   assert.equal(m.state.periodId, '');
   assert.equal(m.state.poolDisabled, true);
 });
@@ -703,7 +739,7 @@ test('applyKnownPoolDisable falls back to the created-team uid when lastUid is a
   m.store.lastCreatedTeam = { code: 'ABC123', memberCount: 3, periodId: '152', uid: '12345' };
   const runner = createRunner(m.services);
   await runner.loadDisabled();
-  runner.applyKnownPoolDisable();
+  await runner.applyKnownPoolDisable();
   assert.equal(m.state.poolDisabled, true);
 });
 
@@ -713,8 +749,37 @@ test('applyKnownPoolDisable clears a stale flag when no marker exists', async ()
   await runner.loadDisabled();
   m.state.periodId = '152';
   m.state.poolDisabled = true;
-  runner.applyKnownPoolDisable();
+  await runner.applyKnownPoolDisable();
   assert.equal(m.state.poolDisabled, false);
+});
+
+test('applyKnownPoolDisable waits for a reload started by account reset', async () => {
+  // 会话重建/切号会清空内存停用表并异步回读；此时拨开关若不等回读落定，
+  // 就会在空集合上判定并把已有停用标记**主动清掉**（DEVNOTES 里"拨开关不显示状态行"的根因）。
+  const m = mockServices();
+  m.store.poolAuthDisabled = { '152:12345': true };
+  m.store.lastPeriodId = '152';
+  m.store.lastUid = '12345';
+  let released = false;
+  const realRead = m.services.readValue;
+  m.services.readValue = async (key) => {
+    if (key === 'poolAuthDisabled' && !released) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      released = true;
+    }
+    return realRead(key);
+  };
+
+  const runner = createRunner(m.services);
+  await runner.loadDisabled();
+  m.state.periodId = '152';
+  m.state.poolDisabled = true;
+  runner.resetForAccountChange(); // 清空 + 启动一次未等待的回读
+  assert.equal(m.state.poolDisabled, false, '重置本身会把标记清掉（等回读落定再补）');
+
+  await runner.applyKnownPoolDisable();
+  assert.equal(m.state.poolDisabled, true, '必须等回读落定后再判定，而不是按空集合清除');
+  m.services.readValue = realRead;
 });
 
 test('applyKnownPoolDisable does nothing before the period is known', async () => {
@@ -723,7 +788,7 @@ test('applyKnownPoolDisable does nothing before the period is known', async () =
   const runner = createRunner(m.services);
   await runner.loadDisabled();
   m.state.poolDisabled = false;
-  runner.applyKnownPoolDisable();
+  await runner.applyKnownPoolDisable();
   assert.equal(m.state.poolDisabled, false);
 });
 
