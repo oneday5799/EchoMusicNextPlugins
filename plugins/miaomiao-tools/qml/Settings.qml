@@ -18,6 +18,7 @@ ColumnLayout {
     readonly property bool completionExp: settingsRoot.s.completionExp === true
     readonly property bool quickToBottom: settingsRoot.s.quickToBottom === true
     readonly property bool speedrun: settingsRoot.s.speedrun === true
+    readonly property bool mvAudio: settingsRoot.s.mvAudio === true
     readonly property string vipTier: typeof settingsRoot.s.vipTier === "string" ? settingsRoot.s.vipTier : "auto"
     readonly property bool vipSpeedKnown: settingsRoot.s.vipSpeedKnown === true
     readonly property real vipSpeed: typeof settingsRoot.s.vipSpeed === "number" ? settingsRoot.s.vipSpeed : 1
@@ -89,7 +90,7 @@ ColumnLayout {
                 }
                 Label {
                     Layout.fillWidth: true
-                    text: qsTr("五个独立开关，按需开启；关闭后不产生任何额外行为。")
+                    text: qsTr("六个独立开关，按需开启；关闭后不产生任何额外行为。")
                     font: Theme.font(12, Theme.regularWeight)
                     color: Theme.floatingSecondaryText
                     wrapMode: Text.Wrap
@@ -354,6 +355,46 @@ ColumnLayout {
                 checked: settingsRoot.speedrun
                 Accessible.name: qsTr("速刷模式")
                 onToggled: settingsRoot.run("miaomiao.patch", { speedrun: checked })
+            }
+        }
+    }
+
+    // ── 开关：MV音频 ──
+    Rectangle {
+        Layout.fillWidth: true
+        radius: 16
+        color: Theme.floating.elevated
+        border.color: Theme.floatingBorder
+        implicitHeight: mvAudioBody.implicitHeight + 28
+
+        RowLayout {
+            id: mvAudioBody
+            anchors.fill: parent
+            anchors.margins: 14
+            spacing: 12
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: 3
+                Label {
+                    text: qsTr("MV音频")
+                    font: Theme.font(13, Theme.semiboldWeight)
+                    color: Theme.floatingText
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("开启后在播放页音质面板添加「MV音频」选项，点击后播放歌曲 MV 的音轨。")
+                    font: Theme.font(12, Theme.regularWeight)
+                    color: Theme.floatingSecondaryText
+                    wrapMode: Text.Wrap
+                }
+            }
+            EchoSwitch {
+                objectName: "miaomiaoMvAudioSwitch"
+                checked: settingsRoot.mvAudio
+                Accessible.name: qsTr("MV音频")
+                onToggled: settingsRoot.run("miaomiao.patch", { mvAudio: checked })
             }
         }
     }

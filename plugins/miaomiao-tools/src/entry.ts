@@ -1,5 +1,7 @@
 import {
   awaitOperation,
+  type AudioSourceContext,
+  type AudioSourceValue,
   type EchoPluginContext,
   type EchoPluginOperation,
   type EchoPluginRegistration,
@@ -37,6 +39,7 @@ import {
   shouldSkipClimax,
   type SpeedInterval,
 } from './speedrun';
+import { collectMvHashes, pickMvVideo, usableMvUrls, type MvVideo } from './mv';
 
 const STORAGE_KEY = 'settings';
 const VIP_STORAGE_KEY = 'vip-cache';
@@ -87,6 +90,19 @@ interface SpeedTrack {
 }
 
 let speedTrack: SpeedTrack | null = null;
+
+/**
+ * 「MV音频」会话内绑定：用户在音质面板点选后，仅对当前曲目 + 当前音质档生效；
+ * 换歌、改选其它音质或解析失败都会解除。不持久化。
+ */
+interface MvBinding {
+  /** 曲目 hash（小写）；与解析器上下文 track.hash 对齐。 */
+  hash: string;
+  /** 绑定时选择的音质档（宿主 m_quality 偏好），用户改选音质即解除。 */
+  quality: string;
+}
+
+let mvBinding: MvBinding | null = null;
 
 const clone = (value: Settings): Record<string, JsonValue> => ({ ...value });
 
@@ -286,6 +302,7 @@ const showCompletionExperience = (ctx: EchoPluginContext): void => {
 const statePayload = (ctx: EchoPluginContext): Record<string, JsonValue> => ({
   ...clone(desired),
   speedrunActive,
+  mvActive: mvBindingActive(ctx),
   vipSpeed: effectiveSpeed.multiplier,
   vipSpeedKnown: effectiveSpeed.known,
   vipTierResolved: effectiveSpeed.tier,
@@ -373,6 +390,8 @@ const beginSpeedTrack = (ctx: EchoPluginContext): void => {
 
 const runSpeedTick = (ctx: EchoPluginContext): void => {
   if (!speedrunActive || disposed) return;
+  // MV 音频与录音室音轨时长/时间轴不同：MV 绑定期间暂停速刷的跳转与切歌判定。
+  if (mvBindingActive(ctx)) return;
   const identity = currentTrackIdentity(ctx);
   if (!identity) {
     speedTrack = null;
@@ -440,6 +459,137 @@ const setSpeedrunActive = (ctx: EchoPluginContext, active: boolean): void => {
   }
 };
 
+// ── MV音频：音质面板注入的「MV音频」通过音频源解析器接管当前曲目 ──
+
+/** 注入排查日志（仅 MV音频开启时由注入器按状态变化上报），落在插件存储里。 */
+const MV_DIAG_KEY = 'mv-diag';
+const mvDiag: JsonValue[] = [];
+const pushMvDiag = (ctx: EchoPluginContext, payload: Record<string, unknown>): void => {
+  if (mvDiag.length >= 60) mvDiag.splice(0, mvDiag.length - 40);
+  mvDiag.push({ at: Date.now(), ...payload } as unknown as JsonValue);
+  if (!ctx.active) return;
+  void awaitOperation(ctx.io.writeValue(MV_DIAG_KEY, mvDiag as unknown as JsonValue)).then(
+    () => undefined,
+    () => undefined,
+  );
+};
+
+/** 当前快照的曲目 hash（小写）；解析器上下文 track.hash 也用同一形式比对。 */
+const mvTrackHash = (snapshot: PlaybackSnapshot | null | undefined): string =>
+  snapshot && snapshot.hasTrack ? String(snapshot.track?.hash ?? '').toLowerCase() : '';
+
+const mvBindingActive = (ctx: EchoPluginContext): boolean => {
+  if (!mvBinding) return false;
+  const snapshot = ctx.player.snapshot;
+  if (!snapshot || !snapshot.hasTrack) return false;
+  return (
+    mvTrackHash(snapshot) === mvBinding.hash && String(snapshot.quality ?? '') === mvBinding.quality
+  );
+};
+
+const clearMvBinding = (ctx: EchoPluginContext): void => {
+  if (!mvBinding) return;
+  mvBinding = null;
+  if (ctx.active) ctx.ui.setState(statePayload(ctx));
+};
+
+/** 重新解析当前曲目音源：有队列行时重播该行（宿主 retry 同款路径），否则停后重播。 */
+const reloadCurrentSource = (ctx: EchoPluginContext): void => {
+  const index = activeQueueIndex(ctx);
+  if (index >= 0) {
+    void awaitOperation(ctx.player.playIndex(index)).then(
+      () => undefined,
+      () => undefined,
+    );
+    return;
+  }
+  void awaitOperation(ctx.player.control('stop'))
+    .then(() => awaitOperation(ctx.player.play()))
+    .then(
+      () => undefined,
+      () => undefined,
+    );
+};
+
+/**
+ * 音质面板「MV音频」行点击：会话内、仅当前曲目生效。
+ * 与宿主音质选项一致——已选中时再点击无效果（退出 MV 请改选任一普通音质）。
+ */
+const setMvAudioActive = (ctx: EchoPluginContext): void => {
+  if (!desired.mvAudio) return;
+  if (mvBindingActive(ctx)) return;
+  const snapshot = ctx.player.snapshot;
+  if (!snapshot || !snapshot.hasTrack) return;
+  const hash = mvTrackHash(snapshot);
+  const songId = Number(snapshot.track?.songId ?? 0);
+  if (!/^[0-9a-f]{32}$/.test(hash) || !Number.isFinite(songId) || songId <= 0) {
+    void ctx.toast.info('当前歌曲没有可用的 MV 音频', { durationMs: 3000 });
+    return;
+  }
+  if (String(snapshot.effect ?? 'none') !== 'none') {
+    void ctx.toast.info('请先关闭歌曲音效再使用 MV 音频', { durationMs: 3000 });
+    return;
+  }
+  mvBinding = { hash, quality: String(snapshot.quality ?? '') };
+  if (ctx.active) ctx.ui.setState(statePayload(ctx));
+  reloadCurrentSource(ctx);
+};
+
+/** 换歌 / 改选其它音质时解除绑定（解析器随之让位给宿主目录音源）。 */
+const syncMvBinding = (ctx: EchoPluginContext): void => {
+  if (!mvBinding || mvBindingActive(ctx)) return;
+  clearMvBinding(ctx);
+};
+
+/**
+ * 解析 MV 音频源（与宿主 MV 兜底同链路）：songMv → 候选哈希 → videoUrl。
+ * 失败时解除绑定并提示，宿主会回退到普通目录音源。
+ */
+const resolveMvAudio = async (
+  ctx: EchoPluginContext,
+  context: AudioSourceContext,
+): Promise<AudioSourceValue | null> => {
+  const ask = async <T>(operation: EchoPluginOperation<T>): Promise<T | null> => {
+    if (!context.request.track(operation)) return null;
+    try {
+      return await awaitOperation(operation);
+    } catch {
+      return null;
+    }
+  };
+  const songId = Number(context.track?.songId ?? 0);
+  if (!Number.isFinite(songId) || songId <= 0) {
+    clearMvBinding(ctx);
+    void ctx.toast.info('当前歌曲没有可用的 MV 音频', { durationMs: 3000 });
+    return null;
+  }
+  const videos = await ask(ctx.kugou.request('songMv', { mixSongId: String(songId) }));
+  const video = pickMvVideo(toArray<MvVideo>(videos));
+  if (!video) {
+    clearMvBinding(ctx);
+    void ctx.toast.info('当前歌曲没有可用的 MV 音频，继续使用普通音源', { durationMs: 3000 });
+    return null;
+  }
+  const hashes = collectMvHashes(video, 4);
+  const responses = await Promise.all(
+    hashes.map((hash) => ask(ctx.kugou.request('videoUrl', { hash }))),
+  );
+  const urls: string[] = [];
+  for (const response of responses)
+    for (const url of usableMvUrls(response)) if (!urls.includes(url)) urls.push(url);
+  if (urls.length === 0) {
+    clearMvBinding(ctx);
+    void ctx.toast.info('MV 音频地址获取失败，继续使用普通音源', { durationMs: 3000 });
+    return null;
+  }
+  const list = urls.slice(0, 6);
+  return {
+    urls: list,
+    sources: list.map((url) => ({ url, audioTrackId: 0 })),
+    sourceKind: 'mv',
+  };
+};
+
 const registerSingleClick = (ctx: EchoPluginContext): EchoPluginRegistration | null => {
   return ctx.ui.parts.observe(
     'single-click',
@@ -489,6 +639,12 @@ export function activate(ctx: EchoPluginContext) {
         speedrunActive = false;
         speedTrack = null;
       }
+      // MV音频开关关闭时解除绑定并退出 MV 播放（注入行随特性开关撤下）。
+      if (!desired.mvAudio && mvBinding) {
+        const wasPlaying = mvBindingActive(ctx);
+        mvBinding = null;
+        if (wasPlaying) reloadCurrentSource(ctx);
+      }
       const persisted = clone(desired);
       const next = writes
         .then(() =>
@@ -507,6 +663,16 @@ export function activate(ctx: EchoPluginContext) {
     ctx.registerCommand('miaomiao.reset', () => save(clone(normalizeSettings(DEFAULT_SETTINGS))));
     ctx.registerCommand('miaomiao.speedrun', (args) => {
       setSpeedrunActive(ctx, !!(args as Record<string, unknown> | undefined)?.active);
+      return undefined;
+    });
+    ctx.registerCommand('miaomiao.mvAudio', () => {
+      // 与宿主一致：已选中项再点击无效果，因此只处理「进入 MV」。
+      setMvAudioActive(ctx);
+      return undefined;
+    });
+    // MV 注入排查用：注入器在状态变化时上报一条，落在插件存储里便于诊断。
+    ctx.registerCommand('miaomiao.diag', (args) => {
+      pushMvDiag(ctx, (args && typeof args === 'object' ? args : {}) as Record<string, unknown>);
       return undefined;
     });
 
@@ -534,6 +700,50 @@ export function activate(ctx: EchoPluginContext) {
     );
     if (!speedrunContribution) throw new Error(ctx.ui.parts.errorMessage);
 
+    // 音质弹层没有插件 UI 扩展点：挂不可见的注入器，在弹层出现时把「MV音频」行
+    // 插到宿主音质列表末尾（见 MvQualityInjector.qml）。音质弹层可从主窗口底栏
+    // 与播放页底栏两处打开，而 part 不可见时宿主会销毁贡献项，因此两个入口各挂一份。
+    const mvPageContribution = ctx.ui.parts.contribute(
+      'mv-quality-page',
+      { role: 'playback.page' },
+      {
+        operation: 'insert',
+        position: 'foreground',
+        component: 'qml/MvQualityInjector.qml',
+      },
+    );
+    if (!mvPageContribution) throw new Error(ctx.ui.parts.errorMessage);
+    const mvWindowContribution = ctx.ui.parts.contribute(
+      'mv-quality-window',
+      { role: 'background.window' },
+      {
+        operation: 'insert',
+        position: 'foreground',
+        component: 'qml/MvQualityInjector.qml',
+      },
+    );
+    if (!mvWindowContribution) throw new Error(ctx.ui.parts.errorMessage);
+
+    // 「MV音频」经 before-catalog 解析器接管当前曲目；未绑定/改选音质时让位给宿主目录音源。
+    ctx.player.audioSource.registerResolver('miaomiao-mv', {
+      order: 100,
+      position: 'before-catalog',
+      match: (context) => {
+        if (!desired.mvAudio || !mvBinding) return false;
+        if (String(context.track?.hash ?? '').toLowerCase() !== mvBinding.hash) return false;
+        // 宿主改选音质/音效走 refreshCurrentSource（forceReload=true），
+        // playIndex 重播与失败恢复不带该标记；据此把「用户主动改回普通音源」与
+        // 「本次 MV 重载」区分开，并在退出时立即解除绑定。
+        if (context.forceReload === true) {
+          clearMvBinding(ctx);
+          return false;
+        }
+        if (String(context.quality ?? '') !== mvBinding.quality) return false;
+        return String(context.effect ?? 'none') === 'none';
+      },
+      resolve: (context) => resolveMvAudio(ctx, context),
+    });
+
     // 观察不到歌曲行（旧宿主）时该开关静默不生效，其余功能继续可用。
     registerSingleClick(ctx);
 
@@ -541,6 +751,7 @@ export function activate(ctx: EchoPluginContext) {
       'miaomiao-preview',
       'timeupdate',
       () => {
+        syncMvBinding(ctx);
         runSpeedTick(ctx);
         if (!desired.nextPreview || !activeTrack) return;
         showPreview(ctx);
@@ -553,6 +764,7 @@ export function activate(ctx: EchoPluginContext) {
       'trackchange',
       () => {
         rememberTrack(ctx);
+        syncMvBinding(ctx);
         beginSpeedTrack(ctx);
         // 每首歌检查一次会员缓存是否过期；10 分钟 TTL 内直接复用。
         loadVipDetail(ctx);
@@ -607,4 +819,6 @@ export function deactivate() {
   speedrunActive = false;
   speedTrack = null;
   climaxPending.clear();
+  // MV音频绑定同样是会话内状态；解析器随作用域销毁一并失效。
+  mvBinding = null;
 }

@@ -41,6 +41,7 @@ export const DEFAULT_SETTINGS = {
   completionExp: false,
   quickToBottom: false,
   speedrun: false,
+  mvAudio: false,
   vipTier: 'auto' as VipTierSetting,
 };
 
@@ -50,6 +51,7 @@ export type Settings = {
   completionExp: boolean;
   quickToBottom: boolean;
   speedrun: boolean;
+  mvAudio: boolean;
   vipTier: VipTierSetting;
 } & Record<string, JsonValue>;
 
@@ -70,6 +72,7 @@ export const normalizeSettings = (value: unknown): Settings => {
     completionExp: source.completionExp === true,
     quickToBottom: source.quickToBottom === true,
     speedrun: source.speedrun === true,
+    mvAudio: source.mvAudio === true,
     vipTier: normalizeTier(source.vipTier),
   };
 };

@@ -26,14 +26,15 @@
       "ui.toast",
       "ui.parts",
       "ui.composition",
-      "kugou.api"
+      "kugou.api",
+      "playback.audioSource"
     ]
   },
-  "capabilities": ["kugouApi"],
+  "capabilities": ["kugouApi", "audioSource"],
   "contexts": ["main"],
   "tags": ["播放", "工具", "体验"],
   "distribution": {
     "artifact": "artifacts/miaomiao-tools-1.0.2.echomod",
-    "sha256": "cb01571862fa3d10d4823d06c00d339c88ffa77d7237f0a0565685b9e15872e4"
+    "sha256": "a12b9a88f50c99219683036e0a3647d7dba93646662f430f9a113c71d1aff4b6"
   }
 }

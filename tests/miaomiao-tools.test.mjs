@@ -24,6 +24,7 @@ import {
   shouldJumpToStart,
   shouldSkipClimax,
 } from '../plugins/miaomiao-tools/src/speedrun.ts';
+import { collectMvHashes, pickMvVideo, usableMvUrls } from '../plugins/miaomiao-tools/src/mv.ts';
 
 const NOW = Date.parse('2026-11-28T12:00:00');
 const days = (value) => value * 86400000;
@@ -494,4 +495,97 @@ test('skip fires at the chorus end and jumps only before the chorus start', () =
   // 200ms 容差内不重复跳转，避免在跳转点附近抖动。
   assert.equal(shouldJumpToStart(60900, segment), false);
   assert.equal(shouldJumpToStart(70000, segment), false);
+});
+
+// ── MV音频 ──
+
+test('settings expose the MV audio switch and normalize strictly', () => {
+  assert.equal(DEFAULT_SETTINGS.mvAudio, false);
+  assert.equal(normalizeSettings({ mvAudio: true }).mvAudio, true);
+  assert.equal(normalizeSettings({ mvAudio: 'yes' }).mvAudio, false);
+  assert.equal(normalizeSettings({}).mvAudio, false);
+});
+
+test('MV video selection keeps eligible ranked entries only', () => {
+  const videos = [
+    // 不可兜底、时长缺失、无片源的条目全部淘汰。
+    {
+      audio_fallback_eligible: false,
+      duration_ms: 200000,
+      recommendation_code: 9,
+      sources: [{ hash: 'a' }],
+    },
+    {
+      audio_fallback_eligible: true,
+      duration_ms: 0,
+      recommendation_code: 5,
+      sources: [{ hash: 'b' }],
+    },
+    { audio_fallback_eligible: true, duration_ms: 200000, recommendation_code: 3, sources: [] },
+    {
+      audio_fallback_eligible: true,
+      duration_ms: 210000,
+      recommendation_code: 7,
+      sources: [{ hash: 'd' }],
+    },
+    {
+      audio_fallback_eligible: true,
+      duration_ms: 200000,
+      recommendation_code: 4,
+      sources: [{ hash: 'e' }],
+    },
+  ];
+  assert.equal(pickMvVideo(videos).recommendation_code, 7);
+  assert.equal(pickMvVideo([]), null);
+  assert.equal(pickMvVideo(null), null);
+  // 缺推荐码的唯一条目按 0 处理，仍会被选中。
+  assert.equal(
+    pickMvVideo([{ audio_fallback_eligible: true, duration_ms: 1, sources: [{ hash: 'x' }] }])
+      .recommendation_code,
+    undefined,
+  );
+});
+
+test('MV candidate hashes order by codec extremes and dedupe', () => {
+  const video = {
+    sources: [
+      { hash: 'h264-1080', codec: 'H.264', width: 1920, height: 1080, size_bytes: 500 },
+      { hash: 'h264-480', codec: 'H.264', width: 854, height: 480, size_bytes: 100 },
+      { hash: 'h264-360', codec: 'H.264', width: 640, height: 360, size_bytes: 90 },
+      { hash: 'h265-1080', codec: 'H.265', width: 1920, height: 1080, size_bytes: 400 },
+      { hash: 'mkv-1080', codec: 'MKV', width: 1920, height: 1080, size_bytes: 600 },
+      // 大小写不同视为同一哈希；空哈希丢弃。
+      { hash: 'H264-480', codec: 'H.264', width: 640, height: 360, size_bytes: 80 },
+      { hash: '   ', codec: 'H.264' },
+    ],
+  };
+  // 与宿主一致：先按编码顺序取每种编码的最高/最低分辨率，再补中间档。
+  assert.deepEqual(collectMvHashes(video), [
+    'h264-1080',
+    'h264-360',
+    'h265-1080',
+    'mkv-1080',
+    'h264-480',
+  ]);
+  assert.deepEqual(collectMvHashes(video, 2), ['h264-1080', 'h264-360']);
+  assert.deepEqual(collectMvHashes(null), []);
+  assert.deepEqual(collectMvHashes({}), []);
+});
+
+test('usable MV URLs keep http(s) only, primary first and deduped', () => {
+  assert.deepEqual(
+    usableMvUrls({
+      url: 'https://a.example/1.mp4',
+      backup_urls: ['http://b.example/2.mp4', 'ftp://x.example/3.mp4', 'https://a.example/1.mp4'],
+    }),
+    ['https://a.example/1.mp4', 'http://b.example/2.mp4'],
+  );
+  assert.deepEqual(usableMvUrls({ url: '/local/path.mp4' }), []);
+  assert.deepEqual(usableMvUrls(null), []);
+  assert.deepEqual(usableMvUrls(undefined), []);
+  // 宿主序列对象形态的 backup_urls 也接受。
+  assert.deepEqual(
+    usableMvUrls({ url: 'https://a/1', backup_urls: { 0: 'https://b/2', length: 1 } }),
+    ['https://a/1', 'https://b/2'],
+  );
 });
