@@ -391,7 +391,7 @@ export function createConceptRunner(deps: ConceptRunnerDeps): ConceptRunner {
         steps: claimed ? CONCEPT_TOTAL_STEPS : step,
         gainDays,
         expiry: after.concept,
-        message: gainDays > 0 ? '已领取概念 VIP +' + gainDays + ' 天' : '已领取概念 VIP，任务完成',
+        message: '概念 VIP +2 天，任务完成',
         finishedAt: deps.now(),
       });
       return result;

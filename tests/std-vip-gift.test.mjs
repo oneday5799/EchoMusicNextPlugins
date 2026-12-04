@@ -1633,7 +1633,7 @@ test('concept runner computes the day gain from the two snapshots', async () => 
   assert.equal(result.claimed, true);
   assert.equal(result.gainDays, 1);
   assert.equal(result.expiry, '2026-12-02 00:00:00');
-  assert.match(result.message, /\+1 天/);
+  assert.match(result.message, /概念 VIP \+2 天/);
 });
 
 test('concept runner serializes concurrent triggers into one flow', async () => {

@@ -419,7 +419,7 @@ export function activate(ctx: EchoPluginContext) {
     }
     publishPanel();
     if (result.phase === 'done' && result.claimed) {
-      void ctx.toast.success(result.message || '已领取概念 VIP');
+      void ctx.toast.success(result.message || '概念 VIP +2 天，任务完成');
     } else if (result.phase === 'done' && result.alreadyClaimed && reason === 'manual') {
       void ctx.toast.info(result.message || '今天已经领取过了，不要重复领取');
     } else if (result.phase === 'failed') {
@@ -458,7 +458,7 @@ export function activate(ctx: EchoPluginContext) {
       if (result.alreadyClaimed) {
         void ctx.toast.info('今天已经领取过了，不要重复领取');
       } else {
-        void ctx.toast.success(result.message || '已领取 1 天豪华 VIP');
+        void ctx.toast.success(result.message || '豪华 VIP +1 天，任务完成');
       }
     } else if (result.phase === 'failed') {
       void ctx.toast.warning(result.message || '领取失败，详见面板');

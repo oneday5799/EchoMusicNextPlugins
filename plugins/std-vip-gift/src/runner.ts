@@ -472,7 +472,7 @@ export function createRunner(deps: RunnerDeps): Runner {
       max,
       coins,
       orderNo,
-      message: '已领取 1 天豪华 VIP，任务完成',
+      message: '豪华 VIP +1 天，任务完成',
       finishedAt: deps.now(),
     });
     return result;
