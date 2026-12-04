@@ -8,4 +8,5 @@ build/
 
 .planning
 contrib/team-pool-worker/.wrangler/
+contrib/team-pool-node/data/
 AGENTS.md

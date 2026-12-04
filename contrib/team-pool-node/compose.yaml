@@ -1,0 +1,62 @@
+# echo-team-pool 自托管部署。
+# cloudflared **不在这里**：宿主已装，只需把 ingress 的 service 指向 127.0.0.1:6787（见 DEPLOY.md）。
+services:
+  pool:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: team-pool-node:local
+    container_name: team-pool-node
+    restart: unless-stopped
+    # 单副本硬约束：一致性来自"单进程 + 同步 SQLite"对 Durable Object 串行语义的等价复现。
+    # 加 replicas 或上 cluster 会同时破坏名额账本与租约 NOT EXISTS 两道不变式。
+    environment:
+      POOL_LISTEN_HOST: 0.0.0.0
+      POOL_PORT: 6787
+      POOL_DATA_DIR: /data
+      MIN_CLIENT_VERSION: ${MIN_CLIENT_VERSION:-1.2.0}
+      IDENTITY_CHECK: ${IDENTITY_CHECK:-on}
+      # 用 :- 而非 :? —— 留空是合法配置（运维端点与 /internal/tick 全关），
+      # 只是自废 admin 面，不该因此拒绝启动。
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      IP_LIMIT_PER_MINUTE: ${IP_LIMIT_PER_MINUTE:-60}
+      MAX_ACTIVE_PERIODS: ${MAX_ACTIVE_PERIODS:-64}
+      # 必须含 docker bridge 网段：端口映射由 docker-proxy 转发，容器里看到的 socket 对端
+      # 是 bridge 网关而不是 loopback。只写 127.0.0.0/8 会让 cf-connecting-ip 被忽略，
+      # 于是所有访客共用一个 IP 桶（等于全站 60 次/分钟）。代价是板上其他容器可伪造该头。
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-127.0.0.0/8,::1/128,172.16.0.0/12}
+      POOL_BACKUP_DIR: ${POOL_BACKUP_DIR:-/data/backups}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      SHUTDOWN_GRACE_MS: ${SHUTDOWN_GRACE_MS:-10000}
+      POOL_SERVICE_NAME: ${POOL_SERVICE_NAME:-echo-team-pool}
+      POOL_IMPL_TAG: ${POOL_IMPL_TAG:-selfhost}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      # 必须绑 loopback：写成 "6787:6787" 会在多网口机器上暴露到局域网，
+      # 那时 cf-connecting-ip 的伪造防护就失效了。
+      - '127.0.0.1:6787:6787'
+    # 优雅退出要跑完在途请求 + WAL checkpoint。留成 Docker 默认的 10s，
+    # 慢盘上容易被 SIGKILL 打断在 checkpoint 中间。
+    stop_grace_period: 20s
+    volumes:
+      # 命名卷：属主由镜像内 /data 继承，无需手工 chown。
+      - pool-data:/data
+      # 想要数据落在 USB SSD（SD 卡磨损考虑）就换成 bind mount 并 chown 1000:1000：
+      # - /srv/team-pool/data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # SBC 上日志别落到 SD 卡的无限增长里：先经 Docker 驱动轮转。
+    logging:
+      driver: local
+      options:
+        max-size: '8m'
+        max-file: '3'
+
+volumes:
+  pool-data:
