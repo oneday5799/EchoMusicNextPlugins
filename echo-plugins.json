@@ -52,19 +52,27 @@
       "repo": "https://github.com/EchoMusic-org/next-tingfm-radio"
     },
     {
-      "id": "github-accelerate",
-      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
-      "path": "plugins/github-accelerate"
-    },
-    {
       "id": "miaomiao-tools",
       "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
       "path": "plugins/miaomiao-tools"
     },
     {
+      "id": "github-accelerate",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/github-accelerate"
+    },
+    {
       "id": "std-vip-gift",
       "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
       "path": "plugins/std-vip-gift"
+    },
+    {
+      "id": "lyrics-bridge",
+      "repo": "https://github.com/EchoMusic-org/next-Lyrics-bridge"
+    },
+    {
+      "id": "ximalaya-fm",
+      "repo": "https://github.com/EchoMusic-org/next-ximalaya-fm"
     }
   ]
 }
