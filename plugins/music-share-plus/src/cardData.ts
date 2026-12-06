@@ -1,6 +1,8 @@
 // 音乐分享+ —— 纯数据函数：模板清单、歌曲数据归一化、链接与文案构造、导出尺寸换算。
 // 不依赖 SDK，也不被 QML 直接导入（入口会转出其中几个给分享弹窗用）。
 
+import { md5Hex } from './md5.ts';
+
 export interface CardTemplate {
   id: string;
   name: string;
@@ -272,11 +274,18 @@ export function formatShareText(target: ShareTarget, url: string): string {
 
 // ---------- 歌曲分享链接格式可选导出 ----------
 
-/** 歌曲分享链接输出格式：EchoMusicNext / EchoMusic 网页分享链接（宿主均可识别）+ 酷狗概念版短链。 */
-export type ShareLinkStyle = 'echomusicnext-web' | 'echomusic-web' | 'kugou-concept';
+/** 歌曲分享链接输出格式：EchoMusicNext / EchoMusic 网页分享链接（宿主均可识别）+ 酷狗标准版 / 概念版。 */
+export type ShareLinkStyle =
+  'echomusicnext-web' | 'echomusic-web' | 'kugou-standard' | 'kugou-concept';
 
 /** 酷狗概念版：复制与二维码相同的短链（短链服务；失败回退酷狗官方长页，与二维码回退一致）。 */
 export const KUGOU_CONCEPT_STYLE = 'kugou-concept';
+
+/**
+ * 酷狗标准版：官方 20.9.0 客户端的「复制链接」行为——酷狗标准版分享页长链 + 官方原文案。
+ * chain 短码只能由酷狗服务端签发（需设备指纹签名），插件侧无法伪造，故直接给标准版长链。
+ */
+export const KUGOU_STANDARD_STYLE = 'kugou-standard';
 
 export interface ShareLinkStyleInfo {
   id: ShareLinkStyle;
@@ -286,6 +295,7 @@ export interface ShareLinkStyleInfo {
 export const SHARE_LINK_STYLES: readonly ShareLinkStyleInfo[] = [
   { id: 'echomusicnext-web', name: 'EchoMusicNext' },
   { id: 'echomusic-web', name: 'EchoMusic' },
+  { id: KUGOU_STANDARD_STYLE, name: '酷狗标准版' },
   { id: KUGOU_CONCEPT_STYLE, name: '酷狗概念版' },
 ];
 
@@ -298,11 +308,15 @@ export function findShareLinkStyle(id: unknown): ShareLinkStyleInfo | null {
   return null;
 }
 
-/** 参与分享链接构造的歌曲字段（title 用于分享文案，hash/albumAudioId 用于链接）。 */
+/** 参与分享链接构造的歌曲字段（title/artist 用于分享文案，hash/albumAudioId/albumId/duration 用于链接）。 */
 export interface SongShareInput {
   title?: unknown;
+  artist?: unknown;
   hash: unknown;
   albumAudioId?: unknown;
+  albumId?: unknown;
+  /** 时长（秒）；官方模板的 timelen 参数 */
+  duration?: unknown;
 }
 
 /** 歌曲 → ShareTarget：id 为小写 32 位 hash；albumAudioId 为正数时放入 query（与宿主 shareSong 同规则）。 */
@@ -327,22 +341,239 @@ export function buildKugouQrUrl(song: SongShareInput): string {
   return buildSongQrUrl(hash, song.albumAudioId);
 }
 
-/** 按链接格式输出分享链接。酷狗概念版的短链需异步请求，这里返回其同步回退长链。 */
-export function shareUrlForStyle(song: SongShareInput, styleId: unknown): string {
+// ---------- 酷狗标准版 ----------
+//
+// 反查 20.9.0 `SongShareDelegate.b0()`：它用的 `ifs` 模板
+//   https://m.kugou.com/share/?action=single&filename=…&hash=…&issoft=1&timelen=…
+//     &chl=link&MicroBlog=2&album_id=…
+// 只是**请求 sharesong.php 之前的中间长链**，官方客户端从不展示它：客户端把它发给
+// gateway.kugou.com/t.service/app/sharesong.php 换回 chain 短链后再贴进文案。
+//
+// 实测（2026-12）各形态的可访问性：
+//   m.kugou.com/share/?action=single&…     手机 200 能解析歌名；桌面 302 → www.kugou.com/song/.html
+//                                          （id 为空）→ 404「网址不正确或已过期」
+//   m.kugou.com/share/song.html?hash=…&album_audio_id=…   触发「酷狗安全验证」，拿不到歌曲
+//   www.kugou.com/mixsong/<id>.html        302 到首页
+//   www.kugou.com/song/#hash=…             SPA 壳，无歌曲数据
+//   m.kugou.com/share/song.html?chain=…    ✅ 唯一跨端可用；桌面 302 到
+//                                          www.kugou.com/share/<chain>.html，标题含歌手/歌词/试听
+//
+// chain 由 sharesong.php 签发，签名算法已从 APK 完整还原（见下），且实测**不需要真实设备指纹**：
+// mid/dfid 只要非空且参与签名即可，服务端不校验其真实性。因此插件可以自行签发 chain。
+//
+// 官方请求参数（WeiXinLinkFetcher.h）：
+//   cmid=5  md5=md5("kgclientshare"+hash)  bussiness=song  is_short=1  url=<长链>
+//   hash=<hash>  pid=android  area_code=1  appid=3116  clientver=11440
+//   clienttime=<unix 秒>  mid  uuid  dfid  signature
+// 签名 = md5(salt + 排序串 + salt)，salt=LnT6xpN3khm36zse0QzvmgTZ3waWdRSA，
+// 排序串 = 按 key 升序把 k=v **直接相连（无分隔符）**；url 参与签名时用原文，传输时才编码。
+
+/** 酷狗标准版分享页（chain 短链的落地页）。 */
+export const KUGOU_STANDARD_SHARE_URL = 'https://m.kugou.com/share/song.html';
+/** 官方客户端复制链接时固定传的渠道标识。 */
+const KUGOU_STANDARD_CHANNEL = 'link';
+/** 官方模板里歌手缺失时的占位串（资源 2131899637）；相等时降级为无歌手模板。 */
+const KUGOU_UNKNOWN_SINGER = '未知歌手';
+
+/** 签发 chain 的接口（APK 反查：WeiXinLinkFetcher$b.getUrl）。 */
+export const KUGOU_SHARE_SONG_API = 'https://gateway.kugou.com/t.service/app/sharesong.php';
+/** 签名盐（APK 反查：CommonConfigKeys.d11，与宿主 signature.rs 的 android salt 一致）。 */
+export const KUGOU_SIGNATURE_SALT = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
+/** 官方 20.9.0 的 appid / clientver。 */
+const KUGOU_STANDARD_APPID = '3116';
+const KUGOU_STANDARD_CLIENTVER = '11440';
+
+/**
+ * 官方 `ifs` 模板长链（内部用：作为 sharesong.php 的 `url` 参数）。
+ * 参数顺序与官方一致；`album_id` 缺失时省略（官方模板该位为空串）。
+ * 注意：这是**中间链接**，不要直接展示给用户——桌面端会 302 到 404。
+ */
+export function buildKugouStandardUrl(song: SongShareInput): string {
+  const hash = normalizeHash(song.hash);
+  if (!hash) throw new Error('Invalid song share target');
+  const duration = Math.max(0, Math.round(Number(trim(song.duration)) || 0));
+  const params: string[] = [
+    'action=single',
+    'filename=' + encodeURIComponent(trim(song.title)),
+    'hash=' + hash,
+    'issoft=1',
+    'timelen=' + duration,
+    'chl=' + KUGOU_STANDARD_CHANNEL,
+    'MicroBlog=2',
+  ];
+  const albumId = trim(song.albumId);
+  if (/^\d+$/.test(albumId) && albumId !== '0') params.push('album_id=' + albumId);
+  return 'http://m.kugou.com/weibo/?' + params.join('&');
+}
+
+/** 长链 → chain 短链；服务端失败时返回空串（调用方回退）。 */
+export function buildKugouChainUrl(chain: unknown): string {
+  const code = trim(chain);
+  if (!/^[0-9A-Za-z]{4,32}$/.test(code)) return '';
+  return KUGOU_STANDARD_SHARE_URL + '?chain=' + code;
+}
+
+/** 设备标识：签名要求非空，服务端不校验真实性；插件无宿主指纹，故用随机串。 */
+export interface KugouDeviceIdentity {
+  mid: string;
+  dfid: string;
+  uuid: string;
+}
+
+/**
+ * 生成一套设备标识。32 位十六进制的 mid 是酷狗客户端的常见形态；
+ * dfid 同长度十六进制。uuid 固定 "-"（与宿主的 Android lite 传输一致）。
+ */
+export function makeKugouIdentity(random?: () => number): KugouDeviceIdentity {
+  const next = random || Math.random;
+  const hex = (length: number): string => {
+    let out = '';
+    while (out.length < length) out += Math.floor(next() * 16).toString(16);
+    return out.slice(0, length);
+  };
+  return { mid: hex(32), dfid: hex(20), uuid: '-' };
+}
+
+/** 签名排序串：按 key 升序把 k=v 直接相连（无分隔符，APK 的 ParamGenerator.x0）。 */
+export function buildKugouSignString(params: Record<string, string | number>): string {
+  const keys = Object.keys(params)
+    .filter((key) => key !== '')
+    .sort();
+  let out = '';
+  for (const key of keys) out += key + '=' + String(params[key]);
+  return out;
+}
+
+/** 计算 sharong.php 的 signature。 */
+export function buildKugouSignature(params: Record<string, string | number>): string {
+  return md5Hex(KUGOU_SIGNATURE_SALT + buildKugouSignString(params) + KUGOU_SIGNATURE_SALT);
+}
+
+/** 一次 chain 签发所需的完整请求（GET，query 已排好序）。 */
+export interface KugouChainRequest {
+  url: string;
+  headers: Record<string, string>;
+}
+
+/**
+ * 构造 sharesong.php 的签发请求。
+ * `url` 参数参与签名时用原文，出网时用 encodeURIComponent 编码（与 APK 顺序一致）。
+ */
+export function buildKugouChainRequest(
+  song: SongShareInput,
+  identity: KugouDeviceIdentity,
+  nowSeconds?: number,
+): KugouChainRequest {
+  const hash = normalizeHash(song.hash);
+  if (!hash) throw new Error('Invalid song share target');
+  const mid = trim(identity.mid);
+  const dfid = trim(identity.dfid);
+  if (!mid || !dfid) throw new Error('Invalid kugou device identity');
+  const clienttime = String(Math.floor(nowSeconds ?? Date.now() / 1000));
+  const target = buildKugouStandardUrl(song);
+
+  // 参与签名的参数：url 用原文
+  const signParams: Record<string, string | number> = {
+    cmid: 5,
+    md5: md5Hex('kgclientshare' + hash),
+    bussiness: 'song',
+    is_short: 1,
+    url: target,
+    hash,
+    pid: 'android',
+    area_code: '1',
+    appid: KUGOU_STANDARD_APPID,
+    clienttime,
+    mid,
+    uuid: trim(identity.uuid) || '-',
+    dfid,
+    clientver: KUGOU_STANDARD_CLIENTVER,
+  };
+  const signature = buildKugouSignature(signParams);
+
+  // 出网参数：url 编码
+  const query: Record<string, string> = {};
+  for (const key of Object.keys(signParams)) query[key] = String(signParams[key]);
+  query.url = encodeURIComponent(target);
+  query.signature = signature;
+
+  const search = Object.keys(query)
+    .sort()
+    .map((key) => key + '=' + query[key])
+    .join('&');
+  return {
+    url: KUGOU_SHARE_SONG_API + '?' + search,
+    headers: {
+      clienttime,
+      mid,
+      uuid: query.uuid,
+      dfid,
+      'User-Agent': 'Android9-AndroidPhone-20900-130-0-link-0-System_Utils',
+    },
+  };
+}
+
+/** 解析 sharesong.php 响应：成功返回 chain，失败返回空串。 */
+export function parseKugouChainResponse(data: unknown): string {
+  if (!data || typeof data !== 'object') return '';
+  const envelope = data as { status?: unknown; err_code?: unknown; data?: unknown };
+  if (Number(envelope.err_code) !== 0) return '';
+  const inner = envelope.data;
+  if (!inner || typeof inner !== 'object') return '';
+  const record = inner as { id?: unknown; short_path?: unknown };
+  const byId = buildKugouChainUrl(record.id);
+  if (byId) return byId;
+  // short_path 是完整链接时直接用
+  const path = trim(record.short_path);
+  return /^https:\/\/m\.kugou\.com\/share\/song\.html\?chain=/i.test(path) ? path : '';
+}
+
+/**
+ * 酷狗标准版分享文案：官方 `SongShareDelegate.shareLink()` 同一模板。
+ *   `分享%s的单曲《%s》%s （@酷狗音乐）`
+ *   `分享单曲《%s》%s （@酷狗音乐）`   ← 歌手为空或「未知歌手」时
+ * 注意全角《》（）与「》」后无空格、「（」前有半角空格。
+ */
+export function buildKugouStandardText(song: SongShareInput, url?: string): string {
+  // 默认给 chain 落地页；调用方传入已签发的短链时优先用短链
+  const link = trim(url) || buildKugouStandardUrl(song);
+  const title = trim(song.title);
+  const singer = trim(song.artist);
+  if (singer && singer !== KUGOU_UNKNOWN_SINGER)
+    return '分享' + singer + '的单曲《' + title + '》' + link + ' （@酷狗音乐）';
+  return '分享单曲《' + title + '》' + link + ' （@酷狗音乐）';
+}
+
+/**
+ * 按链接格式输出分享链接。酷狗概念版/标准版的短链需异步请求，
+ * 这里返回同步回退值（概念版=二维码长链，标准版=官方模板长链）。
+ * 需要真正短链时由入口异步补发后重新发布。
+ */
+export function shareUrlForStyle(
+  song: SongShareInput,
+  styleId: unknown,
+  kugouChain?: string,
+): string {
   const style = findShareLinkStyle(styleId)?.id ?? DEFAULT_SHARE_LINK_STYLE;
   const hash = normalizeHash(song.hash);
   if (!hash) throw new Error('Invalid song share target');
+  if (style === KUGOU_STANDARD_STYLE) return trim(kugouChain) || buildKugouStandardUrl(song);
   if (style === KUGOU_CONCEPT_STYLE) return buildKugouQrUrl(song);
   if (style === 'echomusicnext-web') return buildSongShareUrl(hash);
   return buildShareWebUrl(buildSongShareTarget(song), ECHOMUSIC_SHARE_WEB_BASE_URL);
 }
 
 /** 按链接格式输出分享文案；与宿主 shareText 同格式。酷狗概念版只复制链接本身。 */
-export function shareTextForStyle(song: SongShareInput, styleId: unknown): string {
+export function shareTextForStyle(
+  song: SongShareInput,
+  styleId: unknown,
+  kugouChain?: string,
+): string {
   const style = findShareLinkStyle(styleId)?.id ?? DEFAULT_SHARE_LINK_STYLE;
-  if (style === KUGOU_CONCEPT_STYLE) return shareUrlForStyle(song, style);
+  if (style === KUGOU_STANDARD_STYLE) return buildKugouStandardText(song, kugouChain);
+  if (style === KUGOU_CONCEPT_STYLE) return shareUrlForStyle(song, style, kugouChain);
   if (style === 'echomusicnext-web')
-    return buildShareText(trim(song.title), shareUrlForStyle(song, style));
+    return buildShareText(trim(song.title), shareUrlForStyle(song, style, kugouChain));
   return buildShareTextForTarget(buildSongShareTarget(song), ECHOMUSIC_SHARE_WEB_BASE_URL);
 }
 
@@ -400,6 +631,8 @@ export interface CardSong {
   /** 时长（秒） */
   duration: number;
   albumAudioId: string;
+  /** 专辑 id（酷狗分享长链的 album_id 参数；缺失时标准版长链省略） */
+  albumId: string;
 }
 
 function pickText(record: unknown, keys: readonly string[]): string {
@@ -472,6 +705,28 @@ export function pickAlbumAudioId(source: unknown): string {
 }
 
 /**
+ * 从歌曲数据中提取专辑 id（酷狗分享长链的 album_id 参数）：
+ * 宿主曲目对象用 camelCase（albumId），酷狗接口原始记录用 snake_case（album_id）。
+ */
+export function pickAlbumId(source: unknown): string {
+  if (!source || typeof source !== 'object') return '';
+  const record = source as Record<string, unknown>;
+  const data = record.data;
+  const candidates: unknown[] = [record.albumId, record.album_id];
+  if (data && typeof data === 'object')
+    candidates.push(
+      (data as Record<string, unknown>).albumId,
+      (data as Record<string, unknown>).album_id,
+    );
+  for (const value of candidates) {
+    const text = trim(value);
+    // 专辑 id 是正整数；酷狗原始记录里偶见 "0" 表示无专辑
+    if (/^\d+$/.test(text) && text !== '0') return text;
+  }
+  return '';
+}
+
+/**
  * 把一首歌的任意来源（宿主当前播放 / 队列曲目、酷狗元信息、酷狗原始记录）
  * 归一成 CardSong。歌名里的「歌手 - 」前缀不在这里处理，留给 buildCardData。
  */
@@ -483,6 +738,7 @@ export function toCardSong(source: unknown): CardSong {
     coverUrl: '',
     duration: 0,
     albumAudioId: '',
+    albumId: '',
   };
   if (!source || typeof source !== 'object') return empty;
   const record = source as Record<string, unknown>;
@@ -536,6 +792,7 @@ export function toCardSong(source: unknown): CardSong {
     coverUrl: normalizeCover(coverRaw),
     duration,
     albumAudioId: pickAlbumAudioId(record),
+    albumId: pickAlbumId(record),
   };
 }
 
@@ -543,7 +800,15 @@ export function toCardSong(source: unknown): CardSong {
 export function mergeSong(base: CardSong | null, overlay: Partial<CardSong> | null): CardSong {
   const merged: CardSong = base
     ? { ...base }
-    : { title: '', artist: '', album: '', coverUrl: '', duration: 0, albumAudioId: '' };
+    : {
+        title: '',
+        artist: '',
+        album: '',
+        coverUrl: '',
+        duration: 0,
+        albumAudioId: '',
+        albumId: '',
+      };
   if (!overlay) return merged;
   // duration 为 0 表示缺失；其余字段空串表示缺失
   if (trim(overlay.title)) merged.title = trim(overlay.title);
@@ -552,6 +817,7 @@ export function mergeSong(base: CardSong | null, overlay: Partial<CardSong> | nu
   if (trim(overlay.coverUrl)) merged.coverUrl = normalizeCover(overlay.coverUrl);
   if ((overlay.duration || 0) > 0) merged.duration = overlay.duration as number;
   if (trim(overlay.albumAudioId)) merged.albumAudioId = trim(overlay.albumAudioId);
+  if (trim(overlay.albumId)) merged.albumId = trim(overlay.albumId);
   return merged;
 }
 

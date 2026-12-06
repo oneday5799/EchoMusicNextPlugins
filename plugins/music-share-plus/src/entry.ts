@@ -10,6 +10,8 @@ import {
 } from 'echo:plugin-sdk';
 import {
   buildCardData,
+  buildKugouChainRequest,
+  buildKugouStandardText,
   buildShortLinkRequest,
   buildSongQrUrl,
   CARD_TEMPLATES,
@@ -19,16 +21,20 @@ import {
   DEFAULT_TEMPLATE_ID,
   findShareLinkStyle,
   findTemplate,
+  makeKugouIdentity,
   mergeSong,
   normalizeHash,
+  parseKugouChainResponse,
   parseShortLink,
   pickAlbumAudioId,
   KUGOU_CONCEPT_STYLE,
+  KUGOU_STANDARD_STYLE,
   SHARE_LINK_STYLES,
   shareTextForStyle,
   shareUrlForStyle,
   toCardSong,
   type CardSong,
+  type KugouDeviceIdentity,
   type ShareLinkStyle,
 } from './cardData.ts';
 
@@ -42,6 +48,8 @@ const PLUGIN_VERSION = '1.0.0';
 const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
 /** 播放队列可能很长，按页查找 */
 const QUEUE_PAGE_SIZE = 500;
+/** 酷狗短链签发的等待上限（毫秒）；超时回退官方模板长链 */
+const KUGOU_CHAIN_TIMEOUT_MS = 5000;
 
 interface ShareEntry {
   part: EchoUiPartRef;
@@ -53,18 +61,27 @@ interface ShareSession {
   hash: string;
   albumAudioId: string;
   title: string;
+  /** 歌手名（酷狗标准版文案用） */
+  artist: string;
+  /** 专辑 id（酷狗标准版长链的 album_id） */
+  albumId: string;
+  /** 时长（秒，酷狗标准版长链的 timelen） */
+  duration: number;
   /** 卡片二维码内容（长链） */
   qrUrl: string;
   card: ReturnType<typeof buildCardData>;
   share: { url: string; text: string; title: string; hash: string; albumAudioId: string };
 }
 
-/** 分享链接输入：歌名 + hash + album_audio_id。 */
+/** 分享链接输入：歌名/歌手 + hash + album_audio_id + 专辑/时长。 */
 function shareInputOf(session: ShareSession) {
   return {
     title: session.title,
+    artist: session.artist,
     hash: session.hash,
     albumAudioId: session.albumAudioId,
+    albumId: session.albumId,
+    duration: session.duration,
   };
 }
 
@@ -73,6 +90,7 @@ function shareFor(
   session: ShareSession,
   style: ShareLinkStyle,
   shortLinkCache?: Map<string, string>,
+  kugouCache?: Map<string, string>,
 ) {
   const input = shareInputOf(session);
   // 酷狗概念版：同步先用缓存的短链，否则回退二维码长链；复制时再异步请求短链
@@ -85,6 +103,17 @@ function shareFor(
     return {
       url,
       text: url,
+      title: session.title,
+      hash: session.hash,
+      albumAudioId: session.albumAudioId,
+    };
+  }
+  // 酷狗标准版：同步先用已签发的 chain，未签发时回退官方模板长链
+  if (style === KUGOU_STANDARD_STYLE) {
+    const chain = kugouCache && kugouCache.get(session.hash);
+    return {
+      url: shareUrlForStyle(input, style, chain),
+      text: shareTextForStyle(input, style, chain),
       title: session.title,
       hash: session.hash,
       albumAudioId: session.albumAudioId,
@@ -120,9 +149,16 @@ export function activate(ctx: EchoPluginContext) {
   let shareLinkStyleTouched = false;
   // 同一首歌的短链缓存（仅缓存成功结果），避免重复导出时反复请求
   const shortLinkCache = new Map<string, string>();
+  // 酷狗标准版：hash → 已签发的 chain 短链（仅缓存成功结果）
+  const kugouChainCache = new Map<string, string>();
+  // 酷狗标准版的设备标识：持久化复用，避免每次启动都换一套
+  let kugouIdentity: KugouDeviceIdentity | null = null;
+  let kugouIdentityLoading: Promise<KugouDeviceIdentity> | null = null;
 
   /** 宿主私有存储键：记住用户选择的分享链接格式。 */
   const SHARE_LINK_STYLE_KEY = 'share-link-style';
+  /** 宿主私有存储键：酷狗标准版的设备标识（mid/dfid/uuid）。 */
+  const KUGOU_IDENTITY_KEY = 'kugou-share-identity';
 
   // ---------- 分享链接格式持久化 ----------
 
@@ -153,7 +189,7 @@ export function activate(ctx: EchoPluginContext) {
 
   function publish(): void {
     if (disposed || !session) return;
-    session.share = shareFor(session, selectedShareLinkStyle, shortLinkCache);
+    session.share = shareFor(session, selectedShareLinkStyle, shortLinkCache, kugouChainCache);
     ctx.ui.setState({
       templates: CARD_TEMPLATES.map((template) => ({ ...template })),
       templateId: selectedTemplateId,
@@ -230,13 +266,22 @@ export function activate(ctx: EchoPluginContext) {
       hash,
       albumAudioId,
       title: song.title,
+      artist: song.artist,
+      albumId: song.albumId,
+      duration: song.duration,
       qrUrl,
       card: buildCardData(song, '', qrUrl),
       share: { url: '', text: '', title: song.title, hash, albumAudioId },
     };
-    created.share = shareFor(created, selectedShareLinkStyle);
+    created.share = shareFor(created, selectedShareLinkStyle, undefined, kugouChainCache);
     session = created;
     publish();
+    // 选中酷狗标准版时后台预签发 chain，拿到后重新发布；失败静默回退长链
+    if (selectedShareLinkStyle === KUGOU_STANDARD_STYLE && !kugouChainCache.has(hash)) {
+      void resolveKugouChain(created).then((chain) => {
+        if (chain && !disposed && session && session.hash === hash) publish();
+      });
+    }
   }
 
   // ---------- 分享弹窗 ----------
@@ -322,6 +367,15 @@ export function activate(ctx: EchoPluginContext) {
       selectedShareLinkStyle = style.id;
       publish();
       void persistShareLinkStyle(style.id);
+      // 切到酷狗标准版且这首歌还没签发过 chain 时后台补发，拿到后刷新
+      if (style.id === KUGOU_STANDARD_STYLE && session) {
+        const current = session;
+        if (!kugouChainCache.has(current.hash)) {
+          void resolveKugouChain(current).then((chain) => {
+            if (chain && !disposed && session === current) publish();
+          });
+        }
+      }
     }
     return selectedShareLinkStyle;
   });
@@ -331,10 +385,13 @@ export function activate(ctx: EchoPluginContext) {
     // 可选一次性覆盖链接格式；默认用当前选中的
     const style = findShareLinkStyle(args?.style)?.id ?? selectedShareLinkStyle;
     // 酷狗概念版：复制与二维码相同的短链（短链服务；失败回退二维码长链），裸链接
-    const text =
-      style === KUGOU_CONCEPT_STYLE
-        ? await resolveKugouShortLink(session)
-        : shareTextForStyle(shareInputOf(session), style);
+    // 酷狗标准版：先签发 chain 短链，失败回退官方模板长链，套官方文案
+    let text: string;
+    if (style === KUGOU_CONCEPT_STYLE) text = await resolveKugouShortLink(session);
+    else if (style === KUGOU_STANDARD_STYLE) {
+      const chain = await resolveKugouChain(session);
+      text = buildKugouStandardText(shareInputOf(session), chain);
+    } else text = shareTextForStyle(shareInputOf(session), style);
     try {
       await awaitOperation(ctx.clipboard.write(text));
     } catch (error) {
@@ -384,6 +441,82 @@ export function activate(ctx: EchoPluginContext) {
     const long = session.qrUrl || buildSongQrUrl(session.hash, session.albumAudioId);
     const short = await requestShortLink(session.hash, session.albumAudioId);
     return short || long;
+  }
+
+  // ---------- 酷狗标准版：chain 签发 ----------
+
+  /** 从宿主私有存储恢复设备标识；无记录或格式不对时生成新的并写回。 */
+  async function loadKugouIdentity(): Promise<KugouDeviceIdentity> {
+    if (kugouIdentity) return kugouIdentity;
+    if (kugouIdentityLoading) return kugouIdentityLoading;
+    kugouIdentityLoading = (async () => {
+      try {
+        const saved = await awaitOperation(ctx.io.readValue(KUGOU_IDENTITY_KEY));
+        if (saved && typeof saved === 'object') {
+          const record = saved as Record<string, unknown>;
+          const mid = typeof record.mid === 'string' ? record.mid : '';
+          const dfid = typeof record.dfid === 'string' ? record.dfid : '';
+          const uuid = typeof record.uuid === 'string' ? record.uuid : '-';
+          if (mid && dfid) {
+            kugouIdentity = { mid, dfid, uuid };
+            return kugouIdentity;
+          }
+        }
+      } catch (error) {
+        console.warn('[music-share-plus] 读取酷狗设备标识失败：' + errorText(error));
+      }
+      const fresh = makeKugouIdentity();
+      kugouIdentity = fresh;
+      try {
+        await awaitOperation(
+          ctx.io.writeValue(KUGOU_IDENTITY_KEY, {
+            mid: fresh.mid,
+            dfid: fresh.dfid,
+            uuid: fresh.uuid,
+          }),
+        );
+      } catch (error) {
+        console.warn('[music-share-plus] 保存酷狗设备标识失败：' + errorText(error));
+      }
+      return fresh;
+    })();
+    try {
+      return await kugouIdentityLoading;
+    } finally {
+      kugouIdentityLoading = null;
+    }
+  }
+
+  /**
+   * 酷狗标准版：向 sharesong.php 换 chain 短链。
+   * 成功缓存并返回短链；任一环节失败返回空串（调用方回退官方模板长链）。
+   */
+  async function resolveKugouChain(session: ShareSession): Promise<string> {
+    const cached = kugouChainCache.get(session.hash);
+    if (cached) return cached;
+    try {
+      const identity = await loadKugouIdentity();
+      const request = buildKugouChainRequest(shareInputOf(session), identity);
+      const response = await awaitOperation(
+        ctx.net.request({
+          url: request.url,
+          method: 'GET',
+          headers: request.headers,
+          responseType: 'json',
+          timeoutMs: KUGOU_CHAIN_TIMEOUT_MS,
+        }),
+      );
+      const chain = parseKugouChainResponse(response.data);
+      if (!chain) {
+        console.warn('[music-share-plus] 酷狗短链签发失败，回退长链');
+        return '';
+      }
+      kugouChainCache.set(session.hash, chain);
+      return chain;
+    } catch (error) {
+      console.warn('[music-share-plus] 酷狗短链签发请求失败，回退长链：' + errorText(error));
+      return '';
+    }
   }
 
   // 导出图二维码用的短链；拿不到时返回空串，弹窗回退长链二维码

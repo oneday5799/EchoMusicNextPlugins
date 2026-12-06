@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import test from 'node:test';
 import { activate } from '../plugins/music-share-plus/src/entry.ts';
@@ -18,6 +19,16 @@ import {
   SHORT_LINK_API,
   SHORT_LINK_TIMEOUT_MS,
   buildCardData,
+  buildKugouChainRequest,
+  buildKugouChainUrl,
+  buildKugouSignature,
+  buildKugouSignString,
+  buildKugouStandardText,
+  buildKugouStandardUrl,
+  makeKugouIdentity,
+  parseKugouChainResponse,
+  KUGOU_SHARE_SONG_API,
+  KUGOU_SIGNATURE_SALT,
   buildShareText,
   buildShareTextForTarget,
   buildShareUrl,
@@ -59,6 +70,7 @@ const EMPTY_SONG = {
   coverUrl: '',
   duration: 0,
   albumAudioId: '',
+  albumId: '',
 };
 
 // ---------- 模板与文本 ----------
@@ -183,11 +195,13 @@ const SHARE_SONG = { title: '晴天', hash: HASH, albumAudioId: '978806' };
 test('share link styles expose ids, names and a current default', () => {
   assert.deepEqual(
     SHARE_LINK_STYLES.map((style) => style.id),
-    ['echomusicnext-web', 'echomusic-web', 'kugou-concept'],
+    ['echomusicnext-web', 'echomusic-web', 'kugou-standard', 'kugou-concept'],
   );
   assert.equal(DEFAULT_SHARE_LINK_STYLE, 'echomusicnext-web');
   assert.equal(findShareLinkStyle('echomusic-web')?.name, 'EchoMusic');
   assert.equal(findShareLinkStyle('echomusicnext-web')?.name, 'EchoMusicNext');
+  assert.equal(findShareLinkStyle('kugou-standard')?.name, '酷狗标准版');
+  assert.equal(findShareLinkStyle('kugou-concept')?.name, '酷狗概念版');
   for (const id of [
     null,
     undefined,
@@ -460,6 +474,7 @@ test('toCardSong handles host rows and empty sources without mutating input', ()
     coverUrl: '//c1.kgimg.com/{size}/cover.jpg',
     duration: 269,
     albumAudioId: '00123',
+    albumId: '978806',
   });
   assert.deepEqual(toCardSong(source), {
     title: '晴天',
@@ -468,6 +483,7 @@ test('toCardSong handles host rows and empty sources without mutating input', ()
     coverUrl: 'https://imge.kugou.com/400/cover.jpg',
     duration: 269,
     albumAudioId: '123',
+    albumId: '978806',
   });
 });
 
@@ -483,7 +499,7 @@ test('toCardSong joins metadata artists and prioritizes explicit seconds over mi
       coverUrl: 'https://example.com/second.jpg',
       duration: '125.5',
       durationMs: 999000,
-      data: { album_audio_id: 88 },
+      data: { album_audio_id: 88, album_id: 520 },
     }),
     {
       title: '首选歌名',
@@ -492,6 +508,7 @@ test('toCardSong joins metadata artists and prioritizes explicit seconds over mi
       coverUrl: 'https://example.com/first.jpg',
       duration: 125.5,
       albumAudioId: '88',
+      albumId: '520',
     },
   );
 });
@@ -513,6 +530,7 @@ test('toCardSong extracts a singer prefix and floors raw millisecond durations',
       coverUrl: 'https://imge.kugou.com/400/live.jpg',
       duration: 180,
       albumAudioId: '99',
+      albumId: '',
     },
   );
   assert.equal(toCardSong({ title: '前缀 - 歌曲', artist: '显式歌手' }).artist, '显式歌手');
@@ -560,6 +578,7 @@ test('mergeSong overlays only populated fields, normalizes covers and never muta
     coverUrl: 'https://example.com/base.jpg',
     duration: 200,
     albumAudioId: '1',
+    albumId: '10',
   });
   const overlay = Object.freeze({
     title: ' 行内歌名 ',
@@ -568,6 +587,7 @@ test('mergeSong overlays only populated fields, normalizes covers and never muta
     coverUrl: ' //c1.kgimg.com/{size}/row.jpg ',
     duration: 240,
     albumAudioId: ' 2 ',
+    albumId: ' 20 ',
   });
   assert.deepEqual(mergeSong(base, overlay), {
     title: '行内歌名',
@@ -576,6 +596,7 @@ test('mergeSong overlays only populated fields, normalizes covers and never muta
     coverUrl: 'https://imge.kugou.com/400/row.jpg',
     duration: 240,
     albumAudioId: '2',
+    albumId: '20',
   });
   assert.deepEqual(mergeSong(base, EMPTY_SONG), base);
   assert.deepEqual(mergeSong(base, { title: ' ', artist: null, duration: -1 }), base);
@@ -1576,7 +1597,7 @@ test('select-share-link-style switches published format; copy-link uses it and a
   assert.equal(f.states.at(-1).linkStyle, 'echomusicnext-web');
   assert.deepEqual(
     f.states.at(-1).linkStyles.map((style) => style.id),
-    ['echomusicnext-web', 'echomusic-web', 'kugou-concept'],
+    ['echomusicnext-web', 'echomusic-web', 'kugou-standard', 'kugou-concept'],
   );
 
   // 切换 EchoMusic 分享链接：发布 share.url / share.text 变为宿主可识别的 EchoMusic 网页链接
@@ -1614,6 +1635,292 @@ test('select-share-link-style switches published format; copy-link uses it and a
   await flushShareCommands();
   assert.equal(f.states.at(-1).linkStyle, 'echomusic-web');
   assert.equal(f.states.at(-1).share.url, echoUrl);
+});
+
+test('kugou-standard builds the official 20.9.0 intermediate url and text template', () => {
+  const song = {
+    title: '只是感觉',
+    artist: '逃跑计划',
+    hash: HASH,
+    albumAudioId: '12345',
+    albumId: '978806',
+    duration: 269,
+  };
+
+  // 中间长链严格按官方模板参数顺序；filename 走 URL 编码
+  assert.equal(
+    buildKugouStandardUrl(song),
+    `http://m.kugou.com/weibo/?action=single&filename=${encodeURIComponent('只是感觉')}` +
+      `&hash=${HASH}&issoft=1&timelen=269&chl=link&MicroBlog=2&album_id=978806`,
+  );
+  // 无专辑 id 时省略 album_id
+  assert.equal(
+    buildKugouStandardUrl({ ...song, albumId: '' }),
+    `http://m.kugou.com/weibo/?action=single&filename=${encodeURIComponent('只是感觉')}` +
+      `&hash=${HASH}&issoft=1&timelen=269&chl=link&MicroBlog=2`,
+  );
+  // 非法专辑 id / "0" 同样省略；时长缺失或非法按 0
+  for (const albumId of ['abc', '0', -1, null, undefined])
+    assert.ok(!buildKugouStandardUrl({ ...song, albumId }).includes('album_id='), String(albumId));
+  for (const duration of [null, undefined, -5, Number.NaN, 'bad'])
+    assert.ok(
+      buildKugouStandardUrl({ ...song, duration }).includes('timelen=0&'),
+      String(duration),
+    );
+  // 非法 hash 抛错
+  assert.throws(() => buildKugouStandardUrl({ ...song, hash: 'bad' }));
+
+  // chain 短链：只接受字母数字，非法码返回空串
+  assert.equal(
+    buildKugouChainUrl('1zcgf3eG8V2'),
+    'https://m.kugou.com/share/song.html?chain=1zcgf3eG8V2',
+  );
+  for (const bad of ['', '  ', 'ab', 'has space', 'a/b', null, undefined, 123])
+    assert.equal(buildKugouChainUrl(bad), '', String(bad));
+
+  // 文案：官方结构（全角书名号/括号，链接前有半角空格）
+  assert.equal(
+    buildKugouStandardText(song, 'https://m.kugou.com/share/song.html?chain=1zcgf3eG8V2'),
+    '分享逃跑计划的单曲《只是感觉》https://m.kugou.com/share/song.html?chain=1zcgf3eG8V2 （@酷狗音乐）',
+  );
+  // 未注入链接时回退中间长链（不应作为最终展示值，仅兜底）
+  assert.equal(
+    buildKugouStandardText(song),
+    `分享逃跑计划的单曲《只是感觉》http://m.kugou.com/weibo/?action=single` +
+      `&filename=${encodeURIComponent('只是感觉')}&hash=${HASH}&issoft=1&timelen=269` +
+      `&chl=link&MicroBlog=2&album_id=978806 （@酷狗音乐）`,
+  );
+  // 歌手缺失 / 官方「未知歌手」占位降级
+  for (const artist of ['', '  ', '未知歌手', null, undefined])
+    assert.equal(
+      buildKugouStandardText(
+        { ...song, artist },
+        'https://m.kugou.com/share/song.html?chain=abc123',
+      ),
+      '分享单曲《只是感觉》https://m.kugou.com/share/song.html?chain=abc123 （@酷狗音乐）',
+      String(artist),
+    );
+
+  // shareUrlForStyle / shareTextForStyle：注入 chain 时优先用短链
+  const chain = 'https://m.kugou.com/share/song.html?chain=1zcgf3eG8V2';
+  assert.equal(shareUrlForStyle(song, 'kugou-standard', chain), chain);
+  assert.equal(
+    shareTextForStyle(song, 'kugou-standard', chain),
+    buildKugouStandardText(song, chain),
+  );
+  // 未注入时回退中间长链
+  assert.equal(shareUrlForStyle(song, 'kugou-standard'), buildKugouStandardUrl(song));
+  assert.equal(shareTextForStyle(song, 'kugou-standard'), buildKugouStandardText(song));
+  assert.ok(shareTextForStyle(song, 'kugou-standard').includes('（@酷狗音乐）'));
+  assert.ok(!shareUrlForStyle(song, 'kugou-standard').includes('h5.kugou.com'));
+});
+
+test('kugou-standard signature matches the APK algorithm (sorted k=v, no separator, salt-wrapped md5)', () => {
+  // APK：ParamGenerator.t0 -> x0：按 key 升序，k=v 直接相连，无 & 分隔
+  assert.equal(buildKugouSignString({ b: 2, a: 1, c: 'x' }), 'a=1b=2c=x');
+  assert.equal(buildKugouSignString({}), '');
+  // 空 key 被跳过（APK 的 TextUtils.isEmpty 判断）
+  assert.equal(buildKugouSignString({ '': 'ignored', a: '1' }), 'a=1');
+
+  // 签名 = md5(salt + 排序串 + salt)
+  const params = { appid: '3116', mid: 'abc' };
+  const expected = createHash('md5')
+    .update(KUGOU_SIGNATURE_SALT + 'appid=3116mid=abc' + KUGOU_SIGNATURE_SALT)
+    .digest('hex');
+  assert.equal(buildKugouSignature(params), expected);
+  assert.equal(KUGOU_SIGNATURE_SALT, 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA');
+
+  // 设备标识：mid 32 位、dfid 20 位十六进制，uuid 固定 "-"
+  const identity = makeKugouIdentity(() => 0.5);
+  assert.match(identity.mid, /^[0-9a-f]{32}$/);
+  assert.match(identity.dfid, /^[0-9a-f]{20}$/);
+  assert.equal(identity.uuid, '-');
+});
+
+test('kugou-standard chain request carries the full official parameter set', () => {
+  const song = {
+    title: '只是感觉',
+    artist: '逃跑计划',
+    hash: HASH,
+    albumId: '978806',
+    duration: 269,
+  };
+  const identity = { mid: 'a'.repeat(32), dfid: 'b'.repeat(20), uuid: '-' };
+  const request = buildKugouChainRequest(song, identity, 1700000000);
+
+  assert.ok(request.url.startsWith(KUGOU_SHARE_SONG_API + '?'));
+  const query = new URL(request.url).searchParams;
+  // 官方必需参数
+  assert.equal(query.get('cmid'), '5');
+  assert.equal(query.get('bussiness'), 'song');
+  assert.equal(query.get('is_short'), '1');
+  assert.equal(query.get('pid'), 'android');
+  assert.equal(query.get('area_code'), '1');
+  assert.equal(query.get('appid'), '3116');
+  assert.equal(query.get('clientver'), '11440');
+  assert.equal(query.get('clienttime'), '1700000000');
+  assert.equal(query.get('hash'), HASH);
+  assert.equal(query.get('mid'), identity.mid);
+  assert.equal(query.get('dfid'), identity.dfid);
+  assert.equal(query.get('uuid'), '-');
+  // md5 = md5("kgclientshare"+hash)
+  assert.equal(
+    query.get('md5'),
+    createHash('md5')
+      .update('kgclientshare' + HASH)
+      .digest('hex'),
+  );
+  // url 参数出网时被编码；searchParams 解码一次后等于官方模板长链
+  assert.equal(query.get('url'), buildKugouStandardUrl(song));
+  // 原始 query 中确实是百分号编码过的
+  assert.ok(
+    request.url.includes('url=' + encodeURIComponent(buildKugouStandardUrl(song))),
+    'url must be percent-encoded on the wire',
+  );
+  // 签名可复算：用解码后的 url 原文参与签名
+  const signParams = {
+    cmid: 5,
+    md5: query.get('md5'),
+    bussiness: 'song',
+    is_short: 1,
+    url: buildKugouStandardUrl(song),
+    hash: HASH,
+    pid: 'android',
+    area_code: '1',
+    appid: '3116',
+    clienttime: '1700000000',
+    mid: identity.mid,
+    uuid: '-',
+    dfid: identity.dfid,
+    clientver: '11440',
+  };
+  assert.equal(query.get('signature'), buildKugouSignature(signParams));
+
+  // 请求头带设备标识（APK 的 WeiXinLinkFetcher$b.getHttpHeaders）
+  assert.equal(request.headers.mid, identity.mid);
+  assert.equal(request.headers.dfid, identity.dfid);
+  assert.equal(request.headers.uuid, '-');
+  assert.equal(request.headers.clienttime, '1700000000');
+
+  // 空 mid/dfid 直接拒绝（服务端返回 "error mid"）
+  assert.throws(() => buildKugouChainRequest(song, { mid: '', dfid: 'x', uuid: '-' }));
+  assert.throws(() => buildKugouChainRequest(song, { mid: 'x', dfid: '', uuid: '-' }));
+  // 非法 hash 抛错
+  assert.throws(() => buildKugouChainRequest({ ...song, hash: 'bad' }, identity, 1700000000));
+});
+
+test('parseKugouChainResponse accepts the official envelope and rejects failures', () => {
+  // 官方成功响应（实测）
+  assert.equal(
+    parseKugouChainResponse({
+      status: 1,
+      err_code: 0,
+      data: {
+        id: '1Acn38bG8V2',
+        short_path: 'https://m.kugou.com/share/song.html?chain=1Acn38bG8V2',
+      },
+    }),
+    'https://m.kugou.com/share/song.html?chain=1Acn38bG8V2',
+  );
+  // 只有 id 时自己拼
+  assert.equal(
+    parseKugouChainResponse({ status: 1, err_code: 0, data: { id: 'abc123' } }),
+    'https://m.kugou.com/share/song.html?chain=abc123',
+  );
+  // 失败码 / 缺数据 / 非对象
+  for (const bad of [
+    { status: 0, err_code: 20010, errmsg: 'params error', data: null },
+    { status: 0, err_code: 20006, errmsg: 'invalid signature', data: null },
+    { status: 1, err_code: 0, data: null },
+    { status: 1, err_code: 0, data: { id: 'ab' } },
+    null,
+    undefined,
+    'x',
+  ])
+    assert.equal(parseKugouChainResponse(bad), '', JSON.stringify(bad));
+});
+
+test('kugou-standard issues a chain link and copies the official text', async (t) => {
+  const f = activateHost(t, {
+    request: () =>
+      operation({
+        status: 200,
+        data: {
+          status: 1,
+          err_code: 0,
+          data: {
+            id: '1Acn38bG8V2',
+            short_path: 'https://m.kugou.com/share/song.html?chain=1Acn38bG8V2',
+          },
+        },
+      }),
+  });
+  const copy = f.commands.get('copy-link');
+  const select = f.commands.get('select-share-link-style');
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+
+  assert.equal(select({ id: 'kugou-standard' }), 'kugou-standard');
+  assert.equal(f.states.at(-1).linkStyle, 'kugou-standard');
+  assert.deepEqual(f.ioWrites.at(-1), { key: 'share-link-style', value: 'kugou-standard' });
+
+  // 切到标准版后预签发 chain
+  await flushShareCommands();
+  assert.equal(f.requests.length, 1);
+  assert.ok(f.requests[0].url.startsWith(KUGOU_SHARE_SONG_API));
+  assert.equal(f.requests[0].method, 'GET');
+  assert.equal(f.states.at(-1).share.url, 'https://m.kugou.com/share/song.html?chain=1Acn38bG8V2');
+
+  // 复制：官方文案 + chain 短链
+  assert.deepEqual(await copy(), { ok: true });
+  const text = f.textWrites.at(-1);
+  assert.equal(
+    text,
+    '分享周杰伦的单曲《晴天》https://m.kugou.com/share/song.html?chain=1Acn38bG8V2 （@酷狗音乐）',
+  );
+  assert.equal(f.states.at(-1).share.text, text);
+  // 同曲复用缓存，不再请求
+  assert.equal(f.requests.length, 1);
+  // 卡片二维码仍是酷狗官方卡片页，不受链接格式影响
+  assert.ok(f.states.at(-1).card.qrUrl.startsWith('https://h5.kugou.com/'));
+
+  // copy-link 一次性覆盖为概念版仍然正常
+  assert.deepEqual(await copy({ style: 'kugou-concept' }), { ok: true });
+  assert.equal(f.states.at(-1).linkStyle, 'kugou-standard');
+});
+
+test('kugou-standard falls back to the template url when chain issuance fails', async (t) => {
+  const f = activateHost(t, {
+    request: () =>
+      operation({ status: 200, data: { status: 0, err_code: 20010, errmsg: 'params error' } }),
+  });
+  const copy = f.commands.get('copy-link');
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+
+  assert.deepEqual(await copy({ style: 'kugou-standard' }), { ok: true });
+  assert.equal(
+    f.textWrites.at(-1),
+    `分享周杰伦的单曲《晴天》${buildKugouStandardUrl(CURRENT_SONG)} （@酷狗音乐）`,
+  );
+});
+
+test('kugou-standard reuses the persisted device identity across sessions', async (t) => {
+  const stored = { mid: 'c'.repeat(32), dfid: 'd'.repeat(20), uuid: '-' };
+  const f = activateHost(t, {
+    ioValues: { 'kugou-share-identity': stored },
+    request: () =>
+      operation({ status: 200, data: { status: 1, err_code: 0, data: { id: 'zzz111' } } }),
+  });
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-standard' });
+
+  const sent = new URL(f.requests[0].url).searchParams;
+  assert.equal(sent.get('mid'), stored.mid);
+  assert.equal(sent.get('dfid'), stored.dfid);
+  // 已有记录时不应再写新身份
+  assert.ok(!f.ioWrites.some((entry) => entry.key === 'kugou-share-identity'));
 });
 
 test('kugou-concept copies the same short link as the QR code (t1.kugou.com, shared cache, long-page fallback)', async (t) => {
