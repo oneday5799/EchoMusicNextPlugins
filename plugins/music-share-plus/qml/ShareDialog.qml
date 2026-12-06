@@ -27,6 +27,9 @@ Item {
     readonly property var card: (s && s.card) || null
     readonly property var share: (s && s.share) || null
     readonly property string stateTemplateId: (s && s.templateId) || ''
+    /** 分享链接格式清单与当前选中（入口发布；链接输出由宿主识别的格式） */
+    readonly property var linkStyles: (s && s.linkStyles) || []
+    readonly property string linkStyle: (s && s.linkStyle) || ''
     /** 弹层属于浮层，用浮层配色 */
     readonly property ThemeColors colors: Theme.floating
 
@@ -380,6 +383,13 @@ Item {
 
     function copyLink(): void {
         Backend.awaitOperation(root.plugin.executeCommand('copy-link', {})).then(null, function () {})
+    }
+
+    /** 切换分享链接格式：入口记下并重新发布；记不记上都不影响复制 */
+    function selectLinkStyle(id: string): void {
+        if (!id || id === root.linkStyle)
+            return
+        Backend.awaitOperation(root.plugin.executeCommand('select-share-link-style', { id: id })).then(null, function () {})
     }
 
     // ================= 复制图片 =================
@@ -784,12 +794,146 @@ Item {
             loading: root.busy
             onClicked: root.exportImage()
         }
-        EchoSoftButton {
+        // 复制链接：左半点击直接复制；右半点击展开链接格式列表
+        SplitButton {
             colors: root.colors
             width: actions2.half
             text: '复制链接'
             enabled: !root.busy
-            onClicked: root.copyLink()
+            menuVisible: root.linkStyles.length > 0
+            onActivated: root.copyLink()
+        }
+    }
+
+    /**
+     * 原生风格的复制链接分裂按钮：复用 EchoSoftButton 的配色/圆角/阴影
+     * （EchoActionBackground + Theme.controlRadius + EchoControlSize），
+     * 右半是 chevron-down，点开 EchoMenu 选择分享链接格式。
+     */
+    component SplitButton: Item {
+        id: split
+
+        property string text: ''
+        property bool menuVisible: true
+        property ThemeColors colors: Theme.floating
+
+        /** 左半点击 */
+        signal activated()
+
+        readonly property int rightWidth: 30
+        readonly property bool hovered: leftArea.containsMouse || rightArea.containsMouse
+        readonly property bool pressed: leftArea.pressed || rightArea.pressed
+        readonly property color foreground: split.colors.text
+        readonly property font buttonFont: Theme.font(12, Theme.semiboldWeight)
+
+        height: EchoControlSize.heightFor(EchoControlSize.Standard)
+        opacity: split.enabled ? 1 : 0.6
+
+        EchoActionBackground {
+            anchors.fill: parent
+            colors: split.colors
+            accent: false
+            pressed: split.pressed
+            highlighted: split.enabled && split.hovered
+        }
+
+        Item {
+            id: leftPart
+
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: divider.left
+
+            Label {
+                anchors.fill: parent
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                leftPadding: EchoControlSize.buttonPaddingFor(EchoControlSize.Standard)
+                rightPadding: 4
+                elide: Text.ElideRight
+                text: split.text
+                color: split.foreground
+                font: split.buttonFont
+            }
+            MouseArea {
+                id: leftArea
+
+                anchors.fill: parent
+                enabled: split.enabled
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    // 菜单开着时点左半：先收起（原生 CloseOnPressOutside 行为），再复制
+                    if (formatMenu.opened)
+                        formatMenu.close()
+                    split.activated()
+                }
+            }
+        }
+
+        Rectangle {
+            id: divider
+
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: rightPart.left
+            anchors.topMargin: 6
+            anchors.bottomMargin: 6
+            width: split.menuVisible ? 1 : 0
+            color: Theme.withAlpha(split.colors.text, 0.14)
+        }
+
+        Item {
+            id: rightPart
+
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: parent.right
+            width: split.menuVisible ? split.rightWidth : 0
+
+            EchoIcon {
+                anchors.centerIn: parent
+                width: 14
+                height: 14
+                name: formatMenu.opened ? 'chevron-up' : 'chevron-down'
+                color: split.foreground
+                visible: split.menuVisible
+            }
+            MouseArea {
+                id: rightArea
+
+                anchors.fill: parent
+                enabled: split.enabled && split.menuVisible
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: formatMenu.opened ? formatMenu.close() : formatMenu.open()
+            }
+        }
+
+        // 分享链接格式列表（宿主原生菜单）；选择后重新发布 share.url / share.text
+        EchoMenu {
+            id: formatMenu
+
+            x: split.width - width
+            // 向上展开：菜单底边贴近按钮顶边，留 4px
+            y: -formatMenu.height - 4
+            // 不用 CloseOnPressOutside：点右半展开按钮时不会先自动关掉再重新打开；
+            // 用 CloseOnPressOutsideParent：点按钮外仍关闭；右半再点一次由 onClicked 收起
+            closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+
+            Repeater {
+                model: root.linkStyles
+
+                EchoMenuEntry {
+                    required property var modelData
+
+                    text: String(modelData.name || '')
+                    checkable: true
+                    checked: modelData.id === root.linkStyle
+                    onTriggered: root.selectLinkStyle(String(modelData.id || ''))
+                }
+            }
         }
     }
 }

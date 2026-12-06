@@ -109,7 +109,7 @@ export function stripTitlePrefix(title: unknown): string {
 // ---------- 链接与文案 ----------
 
 /** 宿主自有的分享页（与主程序「分享」复制出的链接同一落地页）。 */
-const SHARE_PAGE_URL = 'https://hoowhoami.github.io/EchoMusicNext/share/';
+export const SHARE_PAGE_URL = 'https://hoowhoami.github.io/EchoMusicNext/share/';
 /** 卡片二维码用酷狗官方分享活动页（与官方歌曲卡片二维码同款）。 */
 const KUGOU_SONG_PAGE_URL = 'https://h5.kugou.com/v2/v-5a15aeb1/index.html';
 
@@ -132,6 +132,218 @@ export function buildShareText(title: unknown, url: unknown): string {
   return (
     'EchoMusic 给你分享了歌曲' + (name ? '「' + name + '」' : '') + '，快去看看吧\n' + trim(url)
   );
+}
+
+// ---------- EchoMusic 分享链接（参考 EchoMusic-main src/shared/share.ts） ----------
+//
+// 宿主 `parseShareTarget` 同时识别 `echomusic://` 与 `echomusicnext://` 协议，
+// 以及 https://hoowhoami.github.io/EchoMusic/share/ 与 .../EchoMusicNext/share/ 两个网页基址。
+// 这里提供纯函数构造各种链接格式；`SHARE_LINK_STYLES` 是弹窗「链接格式」可选项。
+
+/** EchoMusic 自己的分享协议（EchoMusicNext 宿主也识别）。 */
+export const SHARE_SCHEME = 'echomusic';
+/** EchoMusicNext 宿主的分享协议。 */
+export const ECHOMUSICNEXT_SHARE_SCHEME = 'echomusicnext';
+/** EchoMusic 自己的分享落地页（宿主也识别 EchoMusicNext 的 SHARE_PAGE_URL）。 */
+export const ECHOMUSIC_SHARE_WEB_BASE_URL = 'https://hoowhoami.github.io/EchoMusic/share/';
+
+export type ShareResourceType =
+  'song' | 'playlist' | 'artist' | 'album' | 'plugin' | 'listen-together';
+
+export type ShareTargetQuery = Record<string, string>;
+
+export interface ShareTarget {
+  type: ShareResourceType;
+  id: string;
+  title?: string;
+  sharer?: string;
+  query?: ShareTargetQuery;
+}
+
+const SHARE_TYPE_LABELS: Record<ShareResourceType, string> = {
+  song: '歌曲',
+  playlist: '歌单',
+  artist: '歌手',
+  album: '专辑',
+  plugin: '插件',
+  'listen-together': '一起听房间',
+};
+
+const PLUGIN_SHARE_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+function isShareResourceType(value: string): value is ShareResourceType {
+  return (
+    value === 'song' ||
+    value === 'playlist' ||
+    value === 'artist' ||
+    value === 'album' ||
+    value === 'plugin' ||
+    value === 'listen-together'
+  );
+}
+
+/** 酷狗歌曲分享 id：32 位十六进制 hash（与宿主 isSongShareId 同规则）。 */
+export function isSongShareId(value: unknown): boolean {
+  return normalizeHash(value) !== '';
+}
+
+/** 与宿主 validShareTarget 同规则：id 非空、≤512、不含 `/` 与 NUL；歌曲只认 32 位 hash；插件 id 限定字符集。 */
+export function isValidShareTarget(target: ShareTarget): boolean {
+  const id = trim(target.id);
+  if (!id || id.length > 512 || id.indexOf('/') >= 0 || id.indexOf('\0') >= 0) return false;
+  if (!isShareResourceType(target.type)) return false;
+  if (target.type === 'song') return isSongShareId(id);
+  if (target.type === 'plugin') return PLUGIN_SHARE_ID_RE.test(id);
+  return true;
+}
+
+function normalizeShareQuery(query: Record<string, unknown> | undefined): ShareTargetQuery {
+  const result: ShareTargetQuery = {};
+  if (!query) return result;
+  for (const key of Object.keys(query)) {
+    const name = trim(key);
+    const text = trim(query[key]);
+    if (name && text) result[name] = text;
+  }
+  return result;
+}
+
+function encodeQuery(pairs: ReadonlyArray<readonly [string, string]>): string {
+  return pairs
+    .map(([key, value]) => encodeURIComponent(key) + '=' + encodeURIComponent(value))
+    .join('&');
+}
+
+/**
+ * `echomusic://song/<hash>` 形式（scheme 默认 echomusic，可换 echomusicnext）；
+ * query 只保留非空项。与宿主 shareAppUrl / EchoMusic-main buildShareUrl 同规则。
+ */
+export function buildShareUrl(target: ShareTarget, scheme: string = SHARE_SCHEME): string {
+  const id = trim(target.id);
+  if (!isValidShareTarget(target)) throw new Error('Invalid share target');
+  const urlScheme = trim(scheme) || SHARE_SCHEME;
+  const query = normalizeShareQuery(target.query);
+  const pairs = Object.keys(query).map((key) => [key, query[key]] as const);
+  return (
+    urlScheme +
+    '://' +
+    target.type +
+    '/' +
+    encodeURIComponent(id) +
+    (pairs.length ? '?' + encodeQuery(pairs) : '')
+  );
+}
+
+/**
+ * 网页分享链接：无 query 时 `<base>?type=X&id=Y`；有 query 时 `<base>?target=<buildShareUrl 编码>`。
+ * 与宿主 shareWebUrl / EchoMusic-main buildShareWebUrl 同规则。
+ */
+export function buildShareWebUrl(target: ShareTarget, webBaseUrl: string): string {
+  const id = trim(target.id);
+  if (!isValidShareTarget(target)) throw new Error('Invalid share target');
+  const base = trim(webBaseUrl);
+  const query = normalizeShareQuery(target.query);
+  const appUrl = buildShareUrl(target);
+  const pairs: ReadonlyArray<readonly [string, string]> =
+    Object.keys(query).length === 0
+      ? [
+          ['type', target.type],
+          ['id', id],
+        ]
+      : [['target', appUrl]];
+  const joiner = base.indexOf('?') >= 0 ? '&' : '?';
+  return base + joiner + encodeQuery(pairs);
+}
+
+/** 与宿主 shareText / EchoMusic-main buildShareText 同格式；sharer 默认 EchoMusic。 */
+export function buildShareTextForTarget(target: ShareTarget, webBaseUrl: string): string {
+  return formatShareText(target, buildShareWebUrl(target, webBaseUrl));
+}
+
+/** 分享文案 + 已选链接。 */
+export function formatShareText(target: ShareTarget, url: string): string {
+  const title = trim(target.title);
+  const sharer = trim(target.sharer) || 'EchoMusic';
+  const label = SHARE_TYPE_LABELS[target.type];
+  const headline =
+    sharer + ' 给你分享了' + label + (title ? '「' + title + '」' : '') + '，快去看看吧';
+  return headline + '\n' + trim(url);
+}
+
+// ---------- 歌曲分享链接格式可选导出 ----------
+
+/** 歌曲分享链接输出格式：EchoMusicNext / EchoMusic 网页分享链接（宿主均可识别）+ 酷狗概念版短链。 */
+export type ShareLinkStyle = 'echomusicnext-web' | 'echomusic-web' | 'kugou-concept';
+
+/** 酷狗概念版：复制与二维码相同的短链（短链服务；失败回退酷狗官方长页，与二维码回退一致）。 */
+export const KUGOU_CONCEPT_STYLE = 'kugou-concept';
+
+export interface ShareLinkStyleInfo {
+  id: ShareLinkStyle;
+  name: string;
+}
+
+export const SHARE_LINK_STYLES: readonly ShareLinkStyleInfo[] = [
+  { id: 'echomusicnext-web', name: 'EchoMusicNext' },
+  { id: 'echomusic-web', name: 'EchoMusic' },
+  { id: KUGOU_CONCEPT_STYLE, name: '酷狗概念版' },
+];
+
+/** 首次安装默认 EchoMusicNext；之后由入口从宿主私有存储恢复上次设置。 */
+export const DEFAULT_SHARE_LINK_STYLE: ShareLinkStyle = 'echomusicnext-web';
+
+export function findShareLinkStyle(id: unknown): ShareLinkStyleInfo | null {
+  const wanted = typeof id === 'string' ? id : '';
+  for (const style of SHARE_LINK_STYLES) if (style.id === wanted) return style;
+  return null;
+}
+
+/** 参与分享链接构造的歌曲字段（title 用于分享文案，hash/albumAudioId 用于链接）。 */
+export interface SongShareInput {
+  title?: unknown;
+  hash: unknown;
+  albumAudioId?: unknown;
+}
+
+/** 歌曲 → ShareTarget：id 为小写 32 位 hash；albumAudioId 为正数时放入 query（与宿主 shareSong 同规则）。 */
+export function buildSongShareTarget(song: SongShareInput): ShareTarget {
+  const hash = normalizeHash(song.hash);
+  if (!hash) throw new Error('Invalid song share target');
+  const query: ShareTargetQuery = {};
+  const albumAudioId = trim(song.albumAudioId);
+  const num = Number(albumAudioId);
+  if (albumAudioId && Number.isFinite(num) && num > 0) query.albumAudioId = String(Math.trunc(num));
+  const target: ShareTarget = { type: 'song', id: hash };
+  const title = trim(song.title);
+  if (title) target.title = title;
+  if (Object.keys(query).length) target.query = query;
+  return target;
+}
+
+/** 酷狗概念版长链（二维码内容；短链服务不可用时的回退，与卡片二维码同一落地页）。 */
+export function buildKugouQrUrl(song: SongShareInput): string {
+  const hash = normalizeHash(song.hash);
+  if (!hash) throw new Error('Invalid song share target');
+  return buildSongQrUrl(hash, song.albumAudioId);
+}
+
+/** 按链接格式输出分享链接。酷狗概念版的短链需异步请求，这里返回其同步回退长链。 */
+export function shareUrlForStyle(song: SongShareInput, styleId: unknown): string {
+  const style = findShareLinkStyle(styleId)?.id ?? DEFAULT_SHARE_LINK_STYLE;
+  const hash = normalizeHash(song.hash);
+  if (!hash) throw new Error('Invalid song share target');
+  if (style === KUGOU_CONCEPT_STYLE) return buildKugouQrUrl(song);
+  if (style === 'echomusicnext-web') return buildSongShareUrl(hash);
+  return buildShareWebUrl(buildSongShareTarget(song), ECHOMUSIC_SHARE_WEB_BASE_URL);
+}
+
+/** 按链接格式输出分享文案；与宿主 shareText 同格式。酷狗概念版只复制链接本身。 */
+export function shareTextForStyle(song: SongShareInput, styleId: unknown): string {
+  const style = findShareLinkStyle(styleId)?.id ?? DEFAULT_SHARE_LINK_STYLE;
+  if (style === KUGOU_CONCEPT_STYLE) return shareUrlForStyle(song, style);
+  if (style === 'echomusicnext-web')
+    return buildShareText(trim(song.title), shareUrlForStyle(song, style));
+  return buildShareTextForTarget(buildSongShareTarget(song), ECHOMUSIC_SHARE_WEB_BASE_URL);
 }
 
 // ---------- 短链 ----------

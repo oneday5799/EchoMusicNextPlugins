@@ -10,21 +10,26 @@ import {
 } from 'echo:plugin-sdk';
 import {
   buildCardData,
-  buildShareText,
   buildShortLinkRequest,
   buildSongQrUrl,
-  buildSongShareUrl,
   CARD_TEMPLATES,
   dataUrlToBase64,
   decodeBase64,
+  DEFAULT_SHARE_LINK_STYLE,
   DEFAULT_TEMPLATE_ID,
+  findShareLinkStyle,
   findTemplate,
   mergeSong,
   normalizeHash,
   parseShortLink,
   pickAlbumAudioId,
+  KUGOU_CONCEPT_STYLE,
+  SHARE_LINK_STYLES,
+  shareTextForStyle,
+  shareUrlForStyle,
   toCardSong,
   type CardSong,
+  type ShareLinkStyle,
 } from './cardData.ts';
 
 // 分享弹窗（QML）直接导入本模块：异步命令的 Promise 适配与导出尺寸换算都在这里
@@ -47,10 +52,51 @@ interface ShareEntry {
 interface ShareSession {
   hash: string;
   albumAudioId: string;
+  title: string;
   /** 卡片二维码内容（长链） */
   qrUrl: string;
   card: ReturnType<typeof buildCardData>;
   share: { url: string; text: string; title: string; hash: string; albumAudioId: string };
+}
+
+/** 分享链接输入：歌名 + hash + album_audio_id。 */
+function shareInputOf(session: ShareSession) {
+  return {
+    title: session.title,
+    hash: session.hash,
+    albumAudioId: session.albumAudioId,
+  };
+}
+
+/** 按当前链接格式计算发布的分享信息。 */
+function shareFor(
+  session: ShareSession,
+  style: ShareLinkStyle,
+  shortLinkCache?: Map<string, string>,
+) {
+  const input = shareInputOf(session);
+  // 酷狗概念版：同步先用缓存的短链，否则回退二维码长链；复制时再异步请求短链
+  if (style === KUGOU_CONCEPT_STYLE) {
+    const cacheKey = session.hash + '|' + session.albumAudioId;
+    const url =
+      (shortLinkCache && shortLinkCache.get(cacheKey)) ||
+      session.qrUrl ||
+      shareUrlForStyle(input, style);
+    return {
+      url,
+      text: url,
+      title: session.title,
+      hash: session.hash,
+      albumAudioId: session.albumAudioId,
+    };
+  }
+  return {
+    url: shareUrlForStyle(input, style),
+    text: shareTextForStyle(input, style),
+    title: session.title,
+    hash: session.hash,
+    albumAudioId: session.albumAudioId,
+  };
 }
 
 function songNeedsMore(song: CardSong | null): boolean {
@@ -68,16 +114,51 @@ export function activate(ctx: EchoPluginContext) {
   let dialogOpening = false;
   let session: ShareSession | null = null;
   let selectedTemplateId = DEFAULT_TEMPLATE_ID;
+  // 分享链接输出格式：首次安装默认 EchoMusicNext；之后从宿主私有存储恢复上次设置
+  let selectedShareLinkStyle: ShareLinkStyle = DEFAULT_SHARE_LINK_STYLE;
+  // 恢复存储是异步的；用户已手动改过就不再被回填覆盖
+  let shareLinkStyleTouched = false;
   // 同一首歌的短链缓存（仅缓存成功结果），避免重复导出时反复请求
   const shortLinkCache = new Map<string, string>();
+
+  /** 宿主私有存储键：记住用户选择的分享链接格式。 */
+  const SHARE_LINK_STYLE_KEY = 'share-link-style';
+
+  // ---------- 分享链接格式持久化 ----------
+
+  /** 启动时从宿主私有存储恢复上次选择；无记录 / 非法 / 已移除的格式保持首次安装默认。 */
+  async function restoreShareLinkStyle(): Promise<void> {
+    try {
+      const saved = await awaitOperation(ctx.io.readValue(SHARE_LINK_STYLE_KEY));
+      if (disposed) return;
+      const style = findShareLinkStyle(saved);
+      if (style && !shareLinkStyleTouched && style.id !== selectedShareLinkStyle) {
+        selectedShareLinkStyle = style.id;
+        publish();
+      }
+    } catch (error) {
+      console.warn('[music-share-plus] 读取分享链接格式失败：' + errorText(error));
+    }
+  }
+
+  async function persistShareLinkStyle(id: ShareLinkStyle): Promise<void> {
+    try {
+      await awaitOperation(ctx.io.writeValue(SHARE_LINK_STYLE_KEY, id));
+    } catch (error) {
+      console.warn('[music-share-plus] 保存分享链接格式失败：' + errorText(error));
+    }
+  }
 
   // ---------- 状态发布 ----------
 
   function publish(): void {
     if (disposed || !session) return;
+    session.share = shareFor(session, selectedShareLinkStyle, shortLinkCache);
     ctx.ui.setState({
       templates: CARD_TEMPLATES.map((template) => ({ ...template })),
       templateId: selectedTemplateId,
+      linkStyles: SHARE_LINK_STYLES.map((style) => ({ ...style })),
+      linkStyle: selectedShareLinkStyle,
       card: { ...session.card },
       share: { ...session.share },
       version: PLUGIN_VERSION,
@@ -144,21 +225,17 @@ export function activate(ctx: EchoPluginContext) {
     const song = await resolveSong(hash, preferred);
     if (disposed) return;
     const albumAudioId = pickAlbumAudioId(song);
-    const url = buildSongShareUrl(hash);
     const qrUrl = buildSongQrUrl(hash, albumAudioId);
-    session = {
+    const created: ShareSession = {
       hash,
       albumAudioId,
+      title: song.title,
       qrUrl,
       card: buildCardData(song, '', qrUrl),
-      share: {
-        url,
-        text: buildShareText(song.title, url),
-        title: song.title,
-        hash,
-        albumAudioId,
-      },
+      share: { url: '', text: '', title: song.title, hash, albumAudioId },
     };
+    created.share = shareFor(created, selectedShareLinkStyle);
+    session = created;
     publish();
   }
 
@@ -237,27 +314,49 @@ export function activate(ctx: EchoPluginContext) {
     return selectedTemplateId;
   });
 
-  ctx.registerCommand('copy-link', async () => {
+  // 弹窗切换分享链接格式时记一下、写入宿主私有存储；下次启动沿用；重新发布分享信息
+  ctx.registerCommand('select-share-link-style', (args) => {
+    const style = findShareLinkStyle(args?.id);
+    if (style) {
+      shareLinkStyleTouched = true;
+      selectedShareLinkStyle = style.id;
+      publish();
+      void persistShareLinkStyle(style.id);
+    }
+    return selectedShareLinkStyle;
+  });
+
+  ctx.registerCommand('copy-link', async (args) => {
     if (!session) return { ok: false };
+    // 可选一次性覆盖链接格式；默认用当前选中的
+    const style = findShareLinkStyle(args?.style)?.id ?? selectedShareLinkStyle;
+    // 酷狗概念版：复制与二维码相同的短链（短链服务；失败回退二维码长链），裸链接
+    const text =
+      style === KUGOU_CONCEPT_STYLE
+        ? await resolveKugouShortLink(session)
+        : shareTextForStyle(shareInputOf(session), style);
     try {
-      await awaitOperation(ctx.clipboard.write(session.share.text));
-      void ctx.toast.success('分享链接已复制');
-      return { ok: true };
+      await awaitOperation(ctx.clipboard.write(text));
     } catch (error) {
       console.warn('[music-share-plus] 复制分享链接失败', error);
       void ctx.toast.warning('复制分享链接失败');
       return { ok: false };
     }
+    void ctx.toast.success('分享链接已复制');
+    // 短链缓存可能在请求中更新，重新发布；发布失败不影响已复制
+    try {
+      publish();
+    } catch (error) {
+      console.warn('[music-share-plus] 发布分享信息失败', error);
+    }
+    return { ok: true };
   });
 
-  // 导出图二维码用的短链；拿不到时返回空串，弹窗回退长链二维码
-  ctx.registerCommand('short-link', async (args) => {
-    const hash = normalizeHash(args?.hash);
-    if (!hash) return { url: '' };
-    const albumAudioId = typeof args?.albumAudioId === 'string' ? args.albumAudioId : '';
+  /** 短链服务请求（与二维码同一服务、同一缓存）；成功缓存，失败返回空串。 */
+  async function requestShortLink(hash: string, albumAudioId: string): Promise<string> {
     const cacheKey = hash + '|' + albumAudioId;
     const cached = shortLinkCache.get(cacheKey);
-    if (cached) return { url: cached };
+    if (cached) return cached;
     const request = buildShortLinkRequest(hash, albumAudioId);
     try {
       const response = await awaitOperation(
@@ -273,11 +372,26 @@ export function activate(ctx: EchoPluginContext) {
       const url = parseShortLink(response.data);
       if (url) shortLinkCache.set(cacheKey, url);
       else console.warn('[music-share-plus] 短链服务返回失败，二维码回退长链');
-      return { url };
+      return url;
     } catch (error) {
       console.warn('[music-share-plus] 短链服务请求失败，二维码回退长链：' + errorText(error));
-      return { url: '' };
+      return '';
     }
+  }
+
+  /** 酷狗概念版：与二维码相同的短链（短链服务；失败回退二维码长链）。 */
+  async function resolveKugouShortLink(session: ShareSession): Promise<string> {
+    const long = session.qrUrl || buildSongQrUrl(session.hash, session.albumAudioId);
+    const short = await requestShortLink(session.hash, session.albumAudioId);
+    return short || long;
+  }
+
+  // 导出图二维码用的短链；拿不到时返回空串，弹窗回退长链二维码
+  ctx.registerCommand('short-link', async (args) => {
+    const hash = normalizeHash(args?.hash);
+    if (!hash) return { url: '' };
+    const albumAudioId = typeof args?.albumAudioId === 'string' ? args.albumAudioId : '';
+    return { url: await requestShortLink(hash, albumAudioId) };
   });
 
   // 弹窗回传的是画布 toDataURL 的结果（data:image/png;base64,…）
@@ -452,6 +566,7 @@ export function activate(ctx: EchoPluginContext) {
     }
   }
   void watchRoute();
+  void restoreShareLinkStyle();
 
   ctx.onDispose(() => {
     disposed = true;

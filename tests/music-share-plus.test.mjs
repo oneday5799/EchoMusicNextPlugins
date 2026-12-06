@@ -6,15 +6,25 @@ import { activate } from '../plugins/music-share-plus/src/entry.ts';
 import {
   CARD_PROGRESS,
   CARD_TEMPLATES,
+  DEFAULT_SHARE_LINK_STYLE,
   DEFAULT_TEMPLATE_ID,
+  ECHOMUSIC_SHARE_WEB_BASE_URL,
+  ECHOMUSICNEXT_SHARE_SCHEME,
   EXPORT_MAX_RATIO,
   EXPORT_TARGET_HEIGHT,
+  SHARE_LINK_STYLES,
+  SHARE_PAGE_URL,
+  SHARE_SCHEME,
   SHORT_LINK_API,
   SHORT_LINK_TIMEOUT_MS,
   buildCardData,
   buildShareText,
+  buildShareTextForTarget,
+  buildShareUrl,
+  buildShareWebUrl,
   buildShortLinkRequest,
   buildSongQrUrl,
+  buildSongShareTarget,
   buildSongShareUrl,
   canvasLogicalSize,
   captureLayout,
@@ -22,14 +32,20 @@ import {
   dataUrlToBase64,
   decodeBase64,
   exportRatio,
+  findShareLinkStyle,
   findTemplate,
   formatDateText,
   formatDuration,
+  formatShareText,
+  isSongShareId,
+  isValidShareTarget,
   mergeSong,
   normalizeCover,
   normalizeHash,
   parseShortLink,
   pickAlbumAudioId,
+  shareTextForStyle,
+  shareUrlForStyle,
   stripTitlePrefix,
   toCardSong,
 } from '../plugins/music-share-plus/src/cardData.ts';
@@ -158,6 +174,163 @@ test('QR URLs omit missing, nonnumeric and nonpositive album audio IDs', () => {
       String(id),
     );
   }
+});
+
+// ---------- EchoMusic 分享链接格式可选导出 ----------
+
+const SHARE_SONG = { title: '晴天', hash: HASH, albumAudioId: '978806' };
+
+test('share link styles expose ids, names and a current default', () => {
+  assert.deepEqual(
+    SHARE_LINK_STYLES.map((style) => style.id),
+    ['echomusicnext-web', 'echomusic-web', 'kugou-concept'],
+  );
+  assert.equal(DEFAULT_SHARE_LINK_STYLE, 'echomusicnext-web');
+  assert.equal(findShareLinkStyle('echomusic-web')?.name, 'EchoMusic');
+  assert.equal(findShareLinkStyle('echomusicnext-web')?.name, 'EchoMusicNext');
+  for (const id of [
+    null,
+    undefined,
+    '',
+    'echomusic-app',
+    'echomusicnext-app',
+    'ECHOMUSIC-WEB',
+    'echomusic-web ',
+    'missing',
+    0,
+  ])
+    assert.equal(findShareLinkStyle(id), null, String(id));
+  // 未知格式回退默认
+  assert.equal(
+    shareUrlForStyle(SHARE_SONG, 'missing'),
+    shareUrlForStyle(SHARE_SONG, DEFAULT_SHARE_LINK_STYLE),
+  );
+});
+
+test('EchoMusic share protocol constants match the host and EchoMusic-main', () => {
+  assert.equal(SHARE_SCHEME, 'echomusic');
+  assert.equal(ECHOMUSICNEXT_SHARE_SCHEME, 'echomusicnext');
+  assert.equal(ECHOMUSIC_SHARE_WEB_BASE_URL, 'https://hoowhoami.github.io/EchoMusic/share/');
+  assert.equal(SHARE_PAGE_URL, 'https://hoowhoami.github.io/EchoMusicNext/share/');
+});
+
+test('song share target uses lowercase 32-hex hash and optional numeric albumAudioId', () => {
+  assert.deepEqual(
+    buildSongShareTarget({ ...SHARE_SONG, hash: HASH.toUpperCase(), title: ' 晴天 ' }),
+    {
+      type: 'song',
+      id: HASH,
+      title: '晴天',
+      query: { albumAudioId: '978806' },
+    },
+  );
+  // albumAudioId 缺失、非数字或非正数时不带 query
+  for (const id of [undefined, null, '', ' ', 'bad', '0', '-1', '1e3x']) {
+    assert.deepEqual(buildSongShareTarget({ title: '', hash: HASH, albumAudioId: id }), {
+      type: 'song',
+      id: HASH,
+    });
+  }
+  assert.throws(() => buildSongShareTarget({ title: '', hash: 'not-a-hash', albumAudioId: '' }));
+  assert.equal(isSongShareId(HASH.toUpperCase()), true);
+  assert.equal(isSongShareId('g'.repeat(32)), false);
+  assert.equal(isValidShareTarget({ type: 'song', id: HASH }), true);
+  assert.equal(isValidShareTarget({ type: 'song', id: 'short' }), false);
+  assert.equal(isValidShareTarget({ type: 'song', id: HASH, query: {} }), true);
+});
+
+test('buildShareUrl emits echomusic://<type>/<id> with trimmed non-empty query', () => {
+  assert.equal(buildShareUrl({ type: 'song', id: HASH }), `echomusic://song/${HASH}`);
+  assert.equal(
+    buildShareUrl({ type: 'song', id: HASH }, ECHOMUSICNEXT_SHARE_SCHEME),
+    `echomusicnext://song/${HASH}`,
+  );
+  assert.equal(
+    buildShareUrl({
+      type: 'song',
+      id: HASH,
+      query: { albumAudioId: '978806', empty: '', ' k ': ' v ', skip: '' },
+    }),
+    `echomusic://song/${HASH}?albumAudioId=978806&k=v`,
+  );
+  assert.throws(() => buildShareUrl({ type: 'song', id: 'nope' }));
+});
+
+test('buildShareWebUrl uses type/id form without query and target= form with query', () => {
+  assert.equal(
+    buildShareWebUrl({ type: 'song', id: HASH }, ECHOMUSIC_SHARE_WEB_BASE_URL),
+    `${ECHOMUSIC_SHARE_WEB_BASE_URL}?type=song&id=${HASH}`,
+  );
+  const withQuery = buildShareWebUrl(
+    { type: 'song', id: HASH, query: { albumAudioId: '978806' } },
+    ECHOMUSIC_SHARE_WEB_BASE_URL,
+  );
+  const parsed = new URL(withQuery);
+  assert.equal(parsed.origin + parsed.pathname, ECHOMUSIC_SHARE_WEB_BASE_URL);
+  assert.equal(parsed.searchParams.size, 1);
+  assert.equal(parsed.searchParams.get('target'), `echomusic://song/${HASH}?albumAudioId=978806`);
+  // 解码后的 target 本身也是宿主可识别的 echomusic 链接
+  assert.equal(
+    new URL(parsed.searchParams.get('target')).searchParams.get('albumAudioId'),
+    '978806',
+  );
+});
+
+test('shareUrlForStyle outputs host-recognizable links per style', () => {
+  assert.equal(
+    shareUrlForStyle(SHARE_SONG, 'echomusicnext-web'),
+    `${SHARE_PAGE_URL}?type=song&id=${HASH}`,
+  );
+  assert.equal(
+    shareUrlForStyle(SHARE_SONG, 'echomusic-web'),
+    `${ECHOMUSIC_SHARE_WEB_BASE_URL}?target=` +
+      encodeURIComponent(`echomusic://song/${HASH}?albumAudioId=978806`),
+  );
+  // 未知 / 已移除的格式回退默认
+  assert.equal(
+    shareUrlForStyle(SHARE_SONG, 'echomusic-app'),
+    shareUrlForStyle(SHARE_SONG, DEFAULT_SHARE_LINK_STYLE),
+  );
+  assert.throws(() =>
+    shareUrlForStyle({ title: '', hash: 'bad', albumAudioId: '' }, 'echomusic-web'),
+  );
+});
+
+test('shareTextForStyle keeps host wording; default style matches existing output', () => {
+  const song = { title: ' 晴天 ', hash: HASH, albumAudioId: '978806' };
+  // 默认格式与现状完全一致
+  assert.equal(
+    shareTextForStyle(song, DEFAULT_SHARE_LINK_STYLE),
+    `EchoMusic 给你分享了歌曲「晴天」，快去看看吧\n${SHARE_PAGE_URL}?type=song&id=${HASH}`,
+  );
+  assert.equal(
+    shareTextForStyle(song, DEFAULT_SHARE_LINK_STYLE),
+    shareTextForStyle(song, undefined),
+  );
+  {
+    const text = shareTextForStyle(song, 'echomusic-web');
+    const lines = text.split('\n');
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0], 'EchoMusic 给你分享了歌曲「晴天」，快去看看吧');
+    assert.equal(lines[1], shareUrlForStyle(song, 'echomusic-web'));
+  }
+  // 歌名缺省时不带「」
+  assert.equal(
+    shareTextForStyle({ title: ' ', hash: HASH, albumAudioId: '' }, 'echomusic-web'),
+    `EchoMusic 给你分享了歌曲，快去看看吧\n${ECHOMUSIC_SHARE_WEB_BASE_URL}?type=song&id=${HASH}`,
+  );
+});
+
+test('formatShareText and buildShareTextForTarget share the host wording', () => {
+  const target = { type: 'song', id: HASH, title: '晴天', sharer: '小明' };
+  assert.equal(
+    formatShareText(target, 'https://example.com/x'),
+    '小明 给你分享了歌曲「晴天」，快去看看吧\nhttps://example.com/x',
+  );
+  assert.equal(
+    buildShareTextForTarget({ type: 'song', id: HASH }, SHARE_PAGE_URL),
+    `EchoMusic 给你分享了歌曲，快去看看吧\n${SHARE_PAGE_URL}?type=song&id=${HASH}`,
+  );
 });
 
 test('share text keeps the host wording and omits brackets when the title is absent', () => {
@@ -723,6 +896,7 @@ function activateHost(
     dialogOperation,
     route = { name: 'search', resourceId: '', query: {} },
     existingParts = [],
+    ioValues = {},
   } = {},
 ) {
   const commands = new Map();
@@ -743,6 +917,8 @@ function activateHost(
   const playerObservers = [];
   const routeObservers = [];
   const parts = [...existingParts];
+  const ioStore = new Map(Object.entries(ioValues));
+  const ioWrites = [];
   const matches = (selector, part) =>
     (!selector.key || selector.key === part.key) &&
     (!selector.role || selector.role === part.role) &&
@@ -836,6 +1012,20 @@ function activateHost(
     toast: Object.fromEntries(
       ['warning', 'success'].map((level) => [level, (message) => notices.push({ level, message })]),
     ),
+    io: {
+      readValue(key) {
+        return operation(ioStore.get(key));
+      },
+      writeValue(key, value) {
+        ioStore.set(key, value);
+        ioWrites.push({ key, value });
+        return operation(undefined);
+      },
+      removeValue(key) {
+        ioStore.delete(key);
+        return operation(undefined);
+      },
+    },
     clipboard: {
       write(text) {
         textWrites.push(text);
@@ -865,6 +1055,8 @@ function activateHost(
     metadataCalls,
     queueCalls,
     requests,
+    ioStore,
+    ioWrites,
     models,
     batches,
     observers,
@@ -1105,6 +1297,7 @@ test('activate registers native-entry commands without opening a dialog', (t) =>
     'copy-link',
     'export-failed',
     'export-image',
+    'select-share-link-style',
     'select-template',
     'share-current-card',
     'share-entry',
@@ -1370,6 +1563,136 @@ test('copy-link writes the published share text rather than just its URL', async
   assert.equal(f.textWrites[0], f.states.at(-1).share.text);
   assert.notEqual(f.textWrites[0], f.states.at(-1).share.url);
   assert.deepEqual(f.notices.at(-1), { level: 'success', message: '分享链接已复制' });
+});
+
+test('select-share-link-style switches published format; copy-link uses it and accepts a one-shot style', async (t) => {
+  const f = activateHost(t);
+  const copy = f.commands.get('copy-link');
+  const select = f.commands.get('select-share-link-style');
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+
+  // 首次安装：无保存记录，默认 EchoMusicNext；EchoMusicNext / EchoMusic 网页链接 + 酷狗概念版短链
+  assert.equal(f.states.at(-1).linkStyle, 'echomusicnext-web');
+  assert.deepEqual(
+    f.states.at(-1).linkStyles.map((style) => style.id),
+    ['echomusicnext-web', 'echomusic-web', 'kugou-concept'],
+  );
+
+  // 切换 EchoMusic 分享链接：发布 share.url / share.text 变为宿主可识别的 EchoMusic 网页链接
+  const echoUrl =
+    `https://hoowhoami.github.io/EchoMusic/share/?target=` +
+    encodeURIComponent(`echomusic://song/${HASH}?albumAudioId=12345`);
+  assert.equal(select({ id: 'echomusic-web' }), 'echomusic-web');
+  assert.equal(f.states.at(-1).linkStyle, 'echomusic-web');
+  assert.equal(f.states.at(-1).share.url, echoUrl);
+  assert.ok(f.states.at(-1).share.text.endsWith(echoUrl));
+  assert.deepEqual(await copy(), { ok: true });
+  assert.equal(f.textWrites.at(-1), f.states.at(-1).share.text);
+  // 卡片二维码不受链接格式影响
+  assert.ok(f.states.at(-1).card.qrUrl.startsWith('https://h5.kugou.com/'));
+  // 写入宿主私有存储
+  assert.deepEqual(f.ioWrites.at(-1), { key: 'share-link-style', value: 'echomusic-web' });
+
+  // 未知 id / 已移除的应用链接格式不改变；copy-link 可一次性覆盖
+  assert.equal(select({ id: 'missing' }), 'echomusic-web');
+  assert.equal(select({ id: 'echomusic-app' }), 'echomusic-web');
+  assert.equal(f.states.at(-1).linkStyle, 'echomusic-web');
+  assert.deepEqual(await copy({ style: 'echomusicnext-web' }), { ok: true });
+  assert.ok(
+    f.textWrites
+      .at(-1)
+      .endsWith(`https://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=${HASH}`),
+  );
+  // 一次性覆盖不改当前选中，也不写入持久化
+  assert.equal(f.states.at(-1).linkStyle, 'echomusic-web');
+  assert.equal(f.ioWrites.length, 1);
+
+  // 弹窗重新打开沿用上次选择
+  f.dialogs[0].handle.close();
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.equal(f.states.at(-1).linkStyle, 'echomusic-web');
+  assert.equal(f.states.at(-1).share.url, echoUrl);
+});
+
+test('kugou-concept copies the same short link as the QR code (t1.kugou.com, shared cache, long-page fallback)', async (t) => {
+  // 短链服务成功：复制 t1.kugou.com 短链，且与二维码 short-link 命令共用缓存
+  const f = activateHost(t, {
+    request: () =>
+      operation({ status: 200, data: { code: 0, data: 'https://t1.kugou.com/songX' } }),
+  });
+  const copy = f.commands.get('copy-link');
+  const select = f.commands.get('select-share-link-style');
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.equal(select({ id: 'kugou-concept' }), 'kugou-concept');
+
+  assert.deepEqual(await copy(), { ok: true });
+  assert.equal(f.textWrites.at(-1), 'https://t1.kugou.com/songX');
+  // 裸链接，不带 EchoMusic 文案
+  assert.ok(!f.textWrites.at(-1).includes('给你分享了'));
+  // 与二维码同一短链服务、同一 hash|albumAudioId 缓存键
+  const request = f.requests.at(-1);
+  assert.equal(request.url, SHORT_LINK_API);
+  assert.equal(request.method, 'POST');
+  assert.deepEqual(JSON.parse(request.body), { hash: HASH, album_audio_id: 12345 });
+  assert.deepEqual(await f.commands.get('short-link')({ hash: HASH, albumAudioId: '12345' }), {
+    url: 'https://t1.kugou.com/songX',
+  });
+  // 发布信息与复制一致（短链缓存后同步）
+  assert.equal(f.states.at(-1).share.url, 'https://t1.kugou.com/songX');
+  assert.equal(f.states.at(-1).share.text, 'https://t1.kugou.com/songX');
+
+  // 短链服务失败：回退与二维码相同的酷狗官方长页
+  const fallback = activateHost(t); // 默认 request 返回 code:1
+  fallback.commands.get('share-current-card')();
+  await flushShareCommands();
+  fallback.commands.get('select-share-link-style')({ id: 'kugou-concept' });
+  assert.deepEqual(await fallback.commands.get('copy-link')(), { ok: true });
+  assert.equal(
+    fallback.textWrites.at(-1),
+    `https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}&album_audio_id=12345`,
+  );
+  // 失败不写缓存，可重试
+  assert.deepEqual(
+    await fallback.commands.get('short-link')({ hash: HASH, albumAudioId: '12345' }),
+    {
+      url: '',
+    },
+  );
+  fallback.dispose();
+});
+
+test('share link style persists across restarts via host private storage', async (t) => {
+  // 上次选择 EchoMusic：新 activate 从宿主私有存储恢复
+  const saved = activateHost(t, { ioValues: { 'share-link-style': 'echomusic-web' } });
+  await flushShareCommands();
+  saved.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.equal(saved.states.at(-1).linkStyle, 'echomusic-web');
+  assert.equal(
+    saved.states.at(-1).share.url,
+    `https://hoowhoami.github.io/EchoMusic/share/?target=${encodeURIComponent(`echomusic://song/${HASH}?albumAudioId=12345`)}`,
+  );
+
+  // 非法 / 已移除的保存值回退首次安装默认 EchoMusicNext
+  for (const value of [
+    'echomusic-app',
+    'echomusicnext-app',
+    'missing',
+    '',
+    null,
+    123,
+    { id: 'echomusic-web' },
+  ]) {
+    const f = activateHost(t, { ioValues: { 'share-link-style': value } });
+    await flushShareCommands();
+    f.commands.get('share-current-card')();
+    await flushShareCommands();
+    assert.equal(f.states.at(-1).linkStyle, 'echomusicnext-web', JSON.stringify(value));
+    f.dispose();
+  }
 });
 
 test('short-link caches successful results by normalized hash and album ID with a 3000ms timeout', async (t) => {

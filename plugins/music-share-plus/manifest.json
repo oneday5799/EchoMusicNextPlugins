@@ -26,6 +26,7 @@
       "ui.transactions",
       "ui.navigation",
       "ui.dialogs",
+      "storage",
       "ui.state",
       "ui.toast",
       "graphics.imageCapture",
