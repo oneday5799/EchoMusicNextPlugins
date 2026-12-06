@@ -11,6 +11,7 @@ import {
 import {
   buildCardData,
   buildKugouChainRequest,
+  buildKugouConceptText,
   buildKugouStandardText,
   buildSongQrUrl,
   CARD_TEMPLATES,
@@ -87,24 +88,12 @@ function shareInputOf(session: ShareSession) {
 /** 按当前链接格式计算发布的分享信息。 */
 function shareFor(session: ShareSession, style: ShareLinkStyle, kugouCache?: Map<string, string>) {
   const input = shareInputOf(session);
-  // 酷狗概念版：同步先用已签发的短链，未签发时回退 h5 落地页长链
-  if (style === KUGOU_CONCEPT_STYLE) {
+  // 酷狗各版：同步先用已签发的短链，未签发时回退长链，文案与标准版同模板
+  if (style === KUGOU_CONCEPT_STYLE || style === KUGOU_STANDARD_STYLE) {
     const short = kugouCache && kugouCache.get(session.hash);
-    const url = shareUrlForStyle(input, style, short);
     return {
-      url,
-      text: url,
-      title: session.title,
-      hash: session.hash,
-      albumAudioId: session.albumAudioId,
-    };
-  }
-  // 酷狗标准版：同步先用已签发的 chain，未签发时回退官方模板长链
-  if (style === KUGOU_STANDARD_STYLE) {
-    const chain = kugouCache && kugouCache.get(session.hash);
-    return {
-      url: shareUrlForStyle(input, style, chain),
-      text: shareTextForStyle(input, style, chain),
+      url: shareUrlForStyle(input, style, short),
+      text: shareTextForStyle(input, style, short),
       title: session.title,
       hash: session.hash,
       albumAudioId: session.albumAudioId,
@@ -399,12 +388,13 @@ export function activate(ctx: EchoPluginContext) {
     if (!session) return { ok: false };
     // 可选一次性覆盖链接格式；默认用当前选中的
     const style = findShareLinkStyle(args?.style)?.id ?? selectedShareLinkStyle;
-    // 酷狗概念版：签发 t1.kugou.com 短链（失败回退 h5 落地页长链），裸链接
-    // 酷狗标准版：先签发 chain 短链，失败回退官方模板长链，套官方文案
+    // 酷狗概念版：签发 t1.kugou.com 短链（失败回退 h5 落地页长链）
+    // 酷狗标准版：先签发 chain 短链，失败回退官方模板长链
+    // 两版都套与标准版同模板的官方文案，只是品牌标识不同
     let text: string;
     if (style === KUGOU_CONCEPT_STYLE) {
       const short = await resolveKugouChain(session, 'concept');
-      text = shareUrlForStyle(shareInputOf(session), style, short);
+      text = buildKugouConceptText(shareInputOf(session), short);
     } else if (style === KUGOU_STANDARD_STYLE) {
       const chain = await resolveKugouChain(session, 'standard');
       text = buildKugouStandardText(shareInputOf(session), chain);

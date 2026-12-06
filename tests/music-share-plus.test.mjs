@@ -21,6 +21,7 @@ import {
   buildKugouChainUrl,
   buildKugouSignature,
   buildKugouSignString,
+  buildKugouConceptText,
   buildKugouStandardText,
   buildKugouStandardUrl,
   makeKugouIdentity,
@@ -1670,6 +1671,25 @@ test('kugou-standard builds the official 20.9.0 intermediate url and text templa
   assert.equal(shareTextForStyle(song, 'kugou-standard'), buildKugouStandardText(song));
   assert.ok(shareTextForStyle(song, 'kugou-standard').includes('（@酷狗音乐）'));
   assert.ok(!shareUrlForStyle(song, 'kugou-standard').includes('h5.kugou.com'));
+
+  // 概念版文案与标准版同模板，只换品牌标识
+  assert.equal(
+    buildKugouConceptText(song, 'https://t1.kugou.com/1zcgf3eG8V2'),
+    '分享逃跑计划的单曲《只是感觉》https://t1.kugou.com/1zcgf3eG8V2 （@酷狗概念版）',
+  );
+  for (const artist of ['', '  ', '未知歌手', null, undefined])
+    assert.equal(
+      buildKugouConceptText({ ...song, artist }, 'https://t1.kugou.com/abc123'),
+      '分享单曲《只是感觉》https://t1.kugou.com/abc123 （@酷狗概念版）',
+      String(artist),
+    );
+  const t1 = 'https://t1.kugou.com/1zcgf3eG8V2';
+  assert.equal(shareUrlForStyle(song, 'kugou-concept', t1), t1);
+  assert.equal(shareTextForStyle(song, 'kugou-concept', t1), buildKugouConceptText(song, t1));
+  // 未注入短链时回退 h5 落地页长链
+  assert.equal(shareUrlForStyle(song, 'kugou-concept'), buildSongQrUrl(HASH, '12345'));
+  assert.equal(shareTextForStyle(song, 'kugou-concept'), buildKugouConceptText(song));
+  assert.ok(shareTextForStyle(song, 'kugou-concept').includes('（@酷狗概念版）'));
 });
 
 test('kugou-standard signature matches the APK algorithm (sorted k=v, no separator, salt-wrapped md5)', () => {
@@ -1980,8 +2000,11 @@ test('kugou-concept issues a t1.kugou.com short link through sharesong.php', asy
   await flushShareCommands();
 
   assert.deepEqual(await copy(), { ok: true });
-  // 裸链接，不带 EchoMusic 文案
-  assert.equal(f.textWrites.at(-1), 'https://t1.kugou.com/1An5FaeG8V2');
+  // 与标准版同模板的官方文案，品牌标识换成概念版
+  assert.equal(
+    f.textWrites.at(-1),
+    '分享周杰伦的单曲《晴天》https://t1.kugou.com/1An5FaeG8V2 （@酷狗概念版）',
+  );
   assert.ok(!f.textWrites.at(-1).includes('给你分享了'));
 
   // 请求走 sharesong.php，url 参数是概念版 h5 落地页
@@ -1997,7 +2020,10 @@ test('kugou-concept issues a t1.kugou.com short link through sharesong.php', asy
 
   // 发布信息与复制一致（短链缓存后同步）
   assert.equal(f.states.at(-1).share.url, 'https://t1.kugou.com/1An5FaeG8V2');
-  assert.equal(f.states.at(-1).share.text, 'https://t1.kugou.com/1An5FaeG8V2');
+  assert.equal(
+    f.states.at(-1).share.text,
+    '分享周杰伦的单曲《晴天》https://t1.kugou.com/1An5FaeG8V2 （@酷狗概念版）',
+  );
 
   // 短链签发失败：回退 h5 落地页长链
   const fallback = activateHost(t); // 默认 request 返回 code:1
@@ -2008,7 +2034,7 @@ test('kugou-concept issues a t1.kugou.com short link through sharesong.php', asy
   assert.deepEqual(await fallback.commands.get('copy-link')(), { ok: true });
   assert.equal(
     fallback.textWrites.at(-1),
-    `https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}&album_audio_id=12345`,
+    `分享周杰伦的单曲《晴天》https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}&album_audio_id=12345 （@酷狗概念版）`,
   );
   fallback.dispose();
 });
@@ -2041,7 +2067,10 @@ test('kugou-concept retries without album_audio_id when the server rejects it (3
   f.commands.get('select-share-link-style')({ id: 'kugou-concept' });
   await flushShareCommands();
   assert.deepEqual(await f.commands.get('copy-link')(), { ok: true });
-  assert.equal(f.textWrites.at(-1), 'https://t1.kugou.com/1AhashOnlyG8V2');
+  assert.equal(
+    f.textWrites.at(-1),
+    '分享周杰伦的单曲《晴天》https://t1.kugou.com/1AhashOnlyG8V2 （@酷狗概念版）',
+  );
   // 第一次带 album_audio_id，第二次只剩 hash
   assert.equal(requests.length, 2);
   assert.ok(new URL(requests[0].url).searchParams.get('url').includes('album_audio_id=12345'));

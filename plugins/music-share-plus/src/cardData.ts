@@ -591,6 +591,23 @@ export function buildKugouStandardText(song: SongShareInput, url?: string): stri
 }
 
 /**
+ * 酷狗概念版分享文案：与标准版同一模板，只把品牌标识换成概念版。
+ *   `分享%s的单曲《%s》%s （@酷狗概念版）`
+ *   `分享单曲《%s》%s （@酷狗概念版）`   ← 歌手为空或「未知歌手」时
+ * 反查 5.3.21 `com.kugou.android.lite`：`jr.a.Y1()` 的歌词分享用
+ * `（@酷狗概念版）`（全角括号，与标准版 `（@酷狗音乐）` 同构）。
+ */
+export function buildKugouConceptText(song: SongShareInput, url?: string): string {
+  // 默认给 h5 落地页；调用方传入已签发的 t1 短链时优先用短链
+  const link = trim(url) || buildKugouQrUrl(song);
+  const title = trim(song.title);
+  const singer = trim(song.artist);
+  if (singer && singer !== KUGOU_UNKNOWN_SINGER)
+    return '分享' + singer + '的单曲《' + title + '》' + link + ' （@酷狗概念版）';
+  return '分享单曲《' + title + '》' + link + ' （@酷狗概念版）';
+}
+
+/**
  * 按链接格式输出分享链接。酷狗概念版/标准版的短链需异步请求，
  * 这里返回同步回退值（概念版=二维码长链，标准版=官方模板长链）。
  * 需要真正短链时由入口异步补发后重新发布。
@@ -610,7 +627,7 @@ export function shareUrlForStyle(
   return buildShareWebUrl(buildSongShareTarget(song), ECHOMUSIC_SHARE_WEB_BASE_URL);
 }
 
-/** 按链接格式输出分享文案；与宿主 shareText 同格式。酷狗概念版只复制链接本身。 */
+/** 按链接格式输出分享文案；与宿主 shareText 同格式。酷狗两版用官方原文案。 */
 export function shareTextForStyle(
   song: SongShareInput,
   styleId: unknown,
@@ -618,7 +635,7 @@ export function shareTextForStyle(
 ): string {
   const style = findShareLinkStyle(styleId)?.id ?? DEFAULT_SHARE_LINK_STYLE;
   if (style === KUGOU_STANDARD_STYLE) return buildKugouStandardText(song, kugouChain);
-  if (style === KUGOU_CONCEPT_STYLE) return shareUrlForStyle(song, style, kugouChain);
+  if (style === KUGOU_CONCEPT_STYLE) return buildKugouConceptText(song, kugouChain);
   if (style === 'echomusicnext-web')
     return buildShareText(trim(song.title), shareUrlForStyle(song, style, kugouChain));
   return buildShareTextForTarget(buildSongShareTarget(song), ECHOMUSIC_SHARE_WEB_BASE_URL);
