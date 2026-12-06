@@ -1,14 +1,13 @@
-// 歌曲卡片分享 —— EchoMusicNext 插件入口
-//
-// 与旧 EchoMusic 插件的差异：
-//   - 旧插件劫持宿主的「分享」按钮（覆盖 share.copy / clipboard.writeText），点击分享时改为弹卡片；
-//     Next 不提供这种接管点，改为新增歌曲右键菜单项与播放栏按钮，另保留「分享当前歌曲卡片」命令。
-//   - 分享链接与分享文案沿用宿主 ShareTarget 的分享页与格式，卡片二维码仍用酷狗官方分享活动页。
-//   - 导出图由 QML 侧抓取（宿主 ImageCapture）后经画布转成 base64 交给这里的 export-image 命令写剪贴板。
-//
-// 歌曲渲染数据没有主程序扩展点，按 hash 从三层补齐：当前播放 → 播放队列 → 酷狗元信息接口。
-
-import { awaitOperation, type EchoPluginContext, type EchoPluginDialog } from 'echo:plugin-sdk';
+import {
+  awaitOperation,
+  type EchoPluginContext,
+  type EchoPluginDialog,
+  type EchoPluginRegistration,
+  type EchoUiBatch,
+  type EchoUiPartRef,
+  type HostNavigationState,
+  type UiPartEvent,
+} from 'echo:plugin-sdk';
 import {
   buildCardData,
   buildShareText,
@@ -38,6 +37,12 @@ const PLUGIN_VERSION = '1.0.0';
 const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
 /** 播放队列可能很长，按页查找 */
 const QUEUE_PAGE_SIZE = 500;
+
+interface ShareEntry {
+  part: EchoUiPartRef;
+  detail: boolean;
+  batch: EchoUiBatch | null;
+}
 
 interface ShareSession {
   hash: string;
@@ -97,20 +102,24 @@ export function activate(ctx: EchoPluginContext) {
     return null;
   }
 
-  async function fetchMetadata(hash: string): Promise<CardSong | null> {
+  /** 酷狗 krm_audio 只认数字 album_audio_id；没有 id 时不发起注定失败的请求。 */
+  async function fetchMetadata(albumAudioId: string): Promise<CardSong | null> {
+    if (!albumAudioId) return null;
     try {
-      const list = await awaitOperation(ctx.kugou.request('songMetadata', { ids: [hash] }));
+      const list = await awaitOperation(ctx.kugou.request('songMetadata', { ids: [albumAudioId] }));
       const items: unknown[] = Array.isArray(list) ? (list as unknown[]) : [];
-      // 只查了这一首：hash（部分 DTO 记作 id）对得上，或接口只回了一条，都认作它
       const matches = (item: unknown) => {
         const record = (item ?? {}) as Record<string, unknown>;
-        return normalizeHash(record.hash) === hash || normalizeHash(record.id) === hash;
+        return (
+          String(record.album_audio_id ?? '') === albumAudioId ||
+          String(record.id ?? '') === albumAudioId
+        );
       };
       const hit = items.find(matches) ?? (items.length === 1 ? items[0] : null);
       const song = toCardSong(hit);
       return song.coverUrl || song.artist || song.title ? song : null;
     } catch (error) {
-      console.warn('[music-card-share] 酷狗元信息查询失败', error);
+      console.warn('[music-share-plus] 酷狗元信息查询失败', error);
       return null;
     }
   }
@@ -125,7 +134,7 @@ export function activate(ctx: EchoPluginContext) {
       if (queued) base = mergeSong(queued, base);
     }
     if (songNeedsMore(base)) {
-      const meta = await fetchMetadata(hash);
+      const meta = await fetchMetadata(pickAlbumAudioId(base));
       if (meta) base = mergeSong(meta, base);
     }
     return mergeSong(base, toCardSong(preferred));
@@ -198,7 +207,7 @@ export function activate(ctx: EchoPluginContext) {
       // 正文异步加载期间用户按 Esc / 遮罩，宿主会取消未完成的打开操作（Canceled）：主动关闭，不提示
       const code = (error as { code?: string } | null)?.code;
       if (!disposed && code !== 'Canceled') {
-        console.warn('[music-card-share] 分享弹窗打开失败：' + errorText(error));
+        console.warn('[music-share-plus] 分享弹窗打开失败：' + errorText(error));
         void ctx.toast.warning('分享卡片打开失败');
       }
     } finally {
@@ -235,7 +244,7 @@ export function activate(ctx: EchoPluginContext) {
       void ctx.toast.success('分享链接已复制');
       return { ok: true };
     } catch (error) {
-      console.warn('[music-card-share] 复制分享链接失败', error);
+      console.warn('[music-share-plus] 复制分享链接失败', error);
       void ctx.toast.warning('复制分享链接失败');
       return { ok: false };
     }
@@ -263,10 +272,10 @@ export function activate(ctx: EchoPluginContext) {
       );
       const url = parseShortLink(response.data);
       if (url) shortLinkCache.set(cacheKey, url);
-      else console.warn('[music-card-share] 短链服务返回失败，二维码回退长链');
+      else console.warn('[music-share-plus] 短链服务返回失败，二维码回退长链');
       return { url };
     } catch (error) {
-      console.warn('[music-card-share] 短链服务请求失败，二维码回退长链：' + errorText(error));
+      console.warn('[music-share-plus] 短链服务请求失败，二维码回退长链：' + errorText(error));
       return { url: '' };
     }
   });
@@ -287,11 +296,10 @@ export function activate(ctx: EchoPluginContext) {
     }
     try {
       await awaitOperation(ctx.clipboard.writeImage(bytes));
-      const size = width > 0 && height > 0 ? '（' + width + '×' + height + '）' : '';
-      void ctx.toast.success('分享图片已复制' + size + '，去粘贴吧');
+      void ctx.toast.success('分享图片已复制，去粘贴吧');
       return { ok: true, width, height };
     } catch (error) {
-      console.warn('[music-card-share] 复制分享图片失败：' + errorText(error));
+      console.warn('[music-share-plus] 复制分享图片失败：' + errorText(error));
       void ctx.toast.warning('复制分享图片失败');
       return { ok: false, width, height };
     }
@@ -304,30 +312,153 @@ export function activate(ctx: EchoPluginContext) {
     return null;
   });
 
-  // ---------- 入口 ----------
+  const entries = new Map<string, ShareEntry>();
+  const entryLeases: Array<{ dispose(): void } | null> = [];
+  let route: HostNavigationState | null = null;
+  let routeRevision = 0;
+  let batchSerial = 0;
+  let navigationLease: EchoPluginRegistration | null = null;
 
-  ctx.ui.registerSongMenuItem('share-card', {
-    label: '生成分享卡片',
-    // 没有酷狗 hash 的曲目（本地音乐等）没有分享页与二维码
-    visible: (context) => Boolean(normalizeHash(context.track?.hash)),
-    onSelect: (context) => {
-      void openShare(context.track);
-    },
+  function detailSong() {
+    if (!navigationLease?.active || route?.name !== 'song-detail' || route.query.type !== 'music')
+      return null;
+    const query = route.query;
+    if (!normalizeHash(query.hash)) return null;
+    return { ...query, hash: query.hash, albumAudioId: query.mixSongId };
+  }
+
+  function refreshEntry(entry: ShareEntry) {
+    const song = entry.detail ? detailSong() : ctx.player.snapshot?.track;
+    if (!entry.part.valid || !normalizeHash(song?.hash)) {
+      entry.batch?.dispose();
+      entry.batch = null;
+      return;
+    }
+    if (entry.batch) return;
+    const selector = { id: entry.part.id };
+    entry.batch = ctx.ui.parts.applyBatch('share-entry-' + ++batchSerial, [
+      {
+        id: 'replacement',
+        selector,
+        definition: {
+          operation: 'insert',
+          position: 'before',
+          component: 'qml/ShareAction.qml',
+          gap: 0,
+        },
+      },
+      { id: 'original', selector, definition: { operation: 'hide' } },
+    ]);
+  }
+
+  function refreshEntries() {
+    if (!disposed) for (const entry of entries.values()) refreshEntry(entry);
+  }
+
+  function observeEntry(event: UiPartEvent, detail = false) {
+    if (disposed || event.type === 'event') return;
+    const part = event.part;
+    if (event.type === 'removed' || !part.valid) {
+      entries.get(part.id)?.batch?.dispose();
+      entries.delete(part.id);
+      return;
+    }
+    if (detail && part.visuals.glyph !== 'share') return;
+    let entry = entries.get(part.id);
+    if (!entry) {
+      entry = { part, detail, batch: null };
+      entries.set(part.id, entry);
+    }
+    refreshEntry(entry);
+  }
+
+  ctx.registerCommand('share-entry', (args) => {
+    const entry = entries.get(String(args?.partId ?? ''));
+    if (
+      disposed ||
+      !entry?.part.valid ||
+      !entry.part.state.enabled ||
+      entry.batch?.state !== 'active'
+    )
+      return null;
+    const song = entry.detail ? detailSong() : ctx.player.snapshot?.track;
+    if (normalizeHash(song?.hash)) void openShare(song);
+    return null;
   });
 
-  ctx.ui.registerPlayerbarActionDefinition('share-card', {
-    title: '生成分享卡片',
-    icon: 'music-share',
-    tooltip: '生成歌曲卡片分享',
-    defaultPlacement: 'right',
-    order: 100,
-    onClick: () => {
-      void openShare();
-    },
-  });
+  // 菜单模型投影会让宿主重建全部菜单行，因此沿用原生「分享」，另加一项。
+  entryLeases.push(
+    ctx.ui.registerSongMenuItem('share-card', {
+      label: '分享+',
+      visible: (context) => !disposed && !!normalizeHash(context?.track?.hash),
+      onSelect: (context) => {
+        // 宿主只在 visible 为真时调用；无效 hash 静默跳过，不误报“没有正在播放”
+        if (!disposed && normalizeHash(context?.track?.hash)) void openShare(context.track);
+      },
+    }),
+  );
+  entryLeases.push(
+    ctx.ui.parts.observe(
+      'player-share',
+      { owner: '@host', key: 'playerbar-action-share' },
+      observeEntry,
+      true,
+    ),
+  );
+  entryLeases.push(
+    ctx.ui.parts.observe(
+      'detail-share',
+      {
+        owner: '@host',
+        role: 'control.button',
+        ancestor: { key: 'songPageHeader' },
+      },
+      (event) => observeEntry(event, true),
+      true,
+    ),
+  );
+  entryLeases.push(ctx.onPlayerChanged('share-song', refreshEntries));
+
+  async function watchRoute() {
+    try {
+      const lease = await awaitOperation(
+        ctx.ui.navigation.observe('share-route', (state) => {
+          ++routeRevision;
+          route = state;
+          refreshEntries();
+        }),
+      );
+      if (disposed) {
+        lease.dispose();
+        return;
+      }
+      navigationLease = lease;
+      lease.activeChanged.connect(() => {
+        if (!lease.active) {
+          ++routeRevision;
+          route = null;
+          refreshEntries();
+        }
+      });
+      if (!lease.active) return;
+      const revision = routeRevision;
+      const state = await awaitOperation(ctx.ui.navigation.read());
+      if (!disposed && revision === routeRevision) {
+        route = state;
+        refreshEntries();
+      }
+    } catch (error) {
+      if (!disposed) console.warn('[music-share-plus] 详情分享保留宿主入口：' + errorText(error));
+    }
+  }
+  void watchRoute();
 
   ctx.onDispose(() => {
     disposed = true;
+    for (const lease of entryLeases) lease?.dispose();
+    navigationLease?.dispose();
+    for (const entry of entries.values()) entry.batch?.dispose();
+    entries.clear();
     disposeDialog();
     session = null;
     shortLinkCache.clear();

@@ -42,8 +42,8 @@ Item {
             xScale: slot.fit ? slot.fitScale : slot.width / Math.max(1, slot.cardWidth)
             yScale: slot.fit ? slot.fitScale : slot.height / Math.max(1, slot.cardHeight)
         }
-        x: slot.fit ? (slot.width - width * zoom.xScale) / 2 : 0
-        y: slot.fit ? (slot.height - height * zoom.yScale) / 2 : 0
+        x: slot.fit ? (slot.width - slot.cardWidth * zoom.xScale) / 2 : 0
+        y: slot.fit ? (slot.height - slot.cardHeight * zoom.yScale) / 2 : 0
     }
 
     // 数据逐项绑到卡片根（CardBase 的属性）上；模板实例化之前 instance 为空，Binding 空转

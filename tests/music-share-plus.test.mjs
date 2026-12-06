@@ -1,0 +1,1565 @@
+import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
+import { statSync } from 'node:fs';
+import test from 'node:test';
+import { activate } from '../plugins/music-share-plus/src/entry.ts';
+import {
+  CARD_PROGRESS,
+  CARD_TEMPLATES,
+  DEFAULT_TEMPLATE_ID,
+  EXPORT_MAX_RATIO,
+  EXPORT_TARGET_HEIGHT,
+  SHORT_LINK_API,
+  SHORT_LINK_TIMEOUT_MS,
+  buildCardData,
+  buildShareText,
+  buildShortLinkRequest,
+  buildSongQrUrl,
+  buildSongShareUrl,
+  canvasLogicalSize,
+  captureLayout,
+  captureLayoutAt,
+  dataUrlToBase64,
+  decodeBase64,
+  exportRatio,
+  findTemplate,
+  formatDateText,
+  formatDuration,
+  mergeSong,
+  normalizeCover,
+  normalizeHash,
+  parseShortLink,
+  pickAlbumAudioId,
+  stripTitlePrefix,
+  toCardSong,
+} from '../plugins/music-share-plus/src/cardData.ts';
+
+const HASH = '0123456789abcdef0123456789abcdef';
+const NOW = new Date(2026, 11, 6, 12, 0, 0);
+const EMPTY_SONG = {
+  title: '',
+  artist: '',
+  album: '',
+  coverUrl: '',
+  duration: 0,
+  albumAudioId: '',
+};
+
+// ---------- 模板与文本 ----------
+
+test('card templates expose all twelve ordered IDs, dimensions and existing QML files', () => {
+  assert.deepEqual(
+    CARD_TEMPLATES.map(({ id, file, width, height }) => [id, file, width, height]),
+    [
+      ['aurora', 'cards/AuroraCard.qml', 750, 1000],
+      ['banner', 'cards/BannerCard.qml', 750, 1000],
+      ['glass', 'cards/GlassCard.qml', 750, 1000],
+      ['kugou-album', 'cards/KugouAlbumCard.qml', 720, 1146],
+      ['kugou-camera', 'cards/KugouCameraCard.qml', 720, 1146],
+      ['kugou-liquid', 'cards/KugouLiquidCard.qml', 720, 1146],
+      ['kugou-nature', 'cards/KugouNatureCard.qml', 720, 1146],
+      ['kugou-player', 'cards/KugouPlayerCard.qml', 720, 1146],
+      ['kugou-simple', 'cards/KugouSimpleCard.qml', 720, 1146],
+      ['letter', 'cards/LetterCard.qml', 750, 1000],
+      ['tape', 'cards/TapeCard.qml', 750, 1000],
+      ['vinyl', 'cards/VinylCard.qml', 750, 1000],
+    ],
+  );
+  for (const template of CARD_TEMPLATES) {
+    assert.ok(template.name.trim(), template.id);
+    const file = new URL(`../plugins/music-share-plus/qml/${template.file}`, import.meta.url);
+    assert.equal(statSync(file).isFile(), true, template.file);
+    assert.equal(findTemplate(template.id), template);
+  }
+  assert.equal(DEFAULT_TEMPLATE_ID, 'aurora');
+  for (const id of [null, undefined, 0, {}, '', 'AURORA', ' aurora ', 'missing'])
+    assert.equal(findTemplate(id), null);
+});
+
+test('normalizeHash accepts only trimmed 32-digit hexadecimal strings', () => {
+  assert.equal(normalizeHash(` \t${HASH.toUpperCase()}\n`), HASH);
+  assert.equal(normalizeHash('0'.repeat(32)), '0'.repeat(32));
+  for (const value of [
+    null,
+    undefined,
+    123,
+    {},
+    '',
+    'a'.repeat(31),
+    'a'.repeat(33),
+    'g'.repeat(32),
+  ])
+    assert.equal(normalizeHash(value), '', String(value));
+  assert.equal(normalizeHash(`${HASH.slice(0, 16)} ${HASH.slice(16)}`), '');
+});
+
+test('formatDuration rounds seconds and preserves minutes beyond an hour', () => {
+  for (const [input, expected] of [
+    [0, '00:00'],
+    [9.49, '00:09'],
+    [9.5, '00:10'],
+    [59.49, '00:59'],
+    [59.5, '01:00'],
+    ['125', '02:05'],
+    [3600, '60:00'],
+    [6001, '100:01'],
+    [-30, '00:00'],
+    [Number.NaN, '00:00'],
+    ['invalid', '00:00'],
+    [null, '00:00'],
+    [undefined, '00:00'],
+  ])
+    assert.equal(formatDuration(input), expected, String(input));
+});
+
+test('formatDateText uses local calendar fields without zero padding', () => {
+  assert.equal(formatDateText(NOW), '2026年12月6日');
+  assert.equal(formatDateText(new Date(2024, 1, 29, 12)), '2024年2月29日');
+  assert.equal(formatDateText(new Date(2027, 0, 1, 0, 0, 0)), '2027年1月1日');
+});
+
+test('stripTitlePrefix removes only the first spaced separator and trims the result', () => {
+  assert.equal(stripTitlePrefix(' 海市蜃楼 - 三叔说 '), '三叔说');
+  assert.equal(stripTitlePrefix('歌手 - 歌曲 - 现场版'), '歌曲 - 现场版');
+  assert.equal(stripTitlePrefix(' 歌手-歌曲 '), '歌手-歌曲');
+  assert.equal(stripTitlePrefix('歌曲'), '歌曲');
+  assert.equal(stripTitlePrefix('歌手 - '), '歌手 -');
+  assert.equal(stripTitlePrefix(123), '123');
+  assert.equal(stripTitlePrefix(null), '');
+});
+
+// ---------- 分享链接与短链 ----------
+
+test('share and QR URLs use their respective landing pages and encode hash parameters', () => {
+  assert.equal(
+    buildSongShareUrl(` ${HASH} `),
+    `https://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=${HASH}`,
+  );
+  assert.equal(
+    buildSongShareUrl(' a&b /歌曲? '),
+    'https://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=a%26b%20%2F%E6%AD%8C%E6%9B%B2%3F',
+  );
+  assert.equal(
+    buildSongQrUrl(` ${HASH} `, ' 12345 '),
+    `https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}&album_audio_id=12345`,
+  );
+  const qr = new URL(buildSongQrUrl('a&b /歌曲?', 42));
+  assert.equal(qr.searchParams.get('hash'), 'a&b /歌曲?');
+  assert.equal(qr.searchParams.get('album_audio_id'), '42');
+  assert.equal(qr.searchParams.size, 2);
+  assert.equal(new URL(buildSongShareUrl(null)).searchParams.get('id'), '');
+});
+
+test('QR URLs omit missing, nonnumeric and nonpositive album audio IDs', () => {
+  for (const id of [null, undefined, '', ' ', 0, -1, '0', 'bad', Number.NaN, Infinity]) {
+    assert.equal(
+      buildSongQrUrl(HASH, id),
+      `https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}`,
+      String(id),
+    );
+  }
+});
+
+test('share text keeps the host wording and omits brackets when the title is absent', () => {
+  assert.equal(
+    buildShareText(' 晴天 ', ' https://example.com/song '),
+    'EchoMusic 给你分享了歌曲「晴天」，快去看看吧\nhttps://example.com/song',
+  );
+  assert.equal(buildShareText(' ', 'url'), 'EchoMusic 给你分享了歌曲，快去看看吧\nurl');
+  assert.equal(buildShareText(null, null), 'EchoMusic 给你分享了歌曲，快去看看吧\n');
+});
+
+test('short link requests POST JSON with a numeric optional ID and a three-second timeout', () => {
+  assert.equal(SHORT_LINK_API, 'https://echomusic-music-card-share.928233.xyz');
+  assert.equal(SHORT_LINK_TIMEOUT_MS, 3000);
+  assert.deepEqual(buildShortLinkRequest(HASH, ' 0012345 '), {
+    url: 'https://echomusic-music-card-share.928233.xyz',
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: { hash: HASH, album_audio_id: 12345 },
+    timeoutMs: 3000,
+  });
+  for (const id of [null, undefined, '', ' ', 0, -1, 'bad', Number.NaN, Infinity]) {
+    const request = buildShortLinkRequest(HASH, id);
+    assert.deepEqual(request.body, { hash: HASH }, String(id));
+    assert.equal(Object.hasOwn(request.body, 'album_audio_id'), false);
+  }
+});
+
+test('parseShortLink accepts successful HTTP(S) responses and rejects failed or malformed payloads', () => {
+  for (const url of [
+    'https://t1.kugou.com/abc',
+    'http://t1.kugou.com/abc',
+    'HTTPS://t1.kugou.com/abc',
+  ])
+    assert.equal(parseShortLink({ code: 0, data: url }), url);
+  for (const payload of [
+    null,
+    undefined,
+    [],
+    '{}',
+    {},
+    { code: 1, data: 'https://t1.kugou.com/abc' },
+    { code: '0', data: 'https://t1.kugou.com/abc' },
+    { code: 0, data: null },
+    { code: 0, data: { url: 'https://t1.kugou.com/abc' } },
+    { code: 0, data: '' },
+    { code: 0, data: '//t1.kugou.com/abc' },
+    { code: 0, data: 'javascript:alert(1)' },
+    { code: 0, data: 'ftp://t1.kugou.com/abc' },
+  ])
+    assert.equal(parseShortLink(payload), '', JSON.stringify(payload));
+});
+
+test('parseShortLink rejects a bare HTTP scheme with no destination host', () => {
+  assert.equal(parseShortLink({ code: 0, data: 'https://' }), '');
+});
+
+// ---------- 歌曲数据归一化 ----------
+
+test('normalizeCover expands all size placeholders and upgrades legacy Kugou URLs', () => {
+  assert.equal(
+    normalizeCover(' http://c1.kgimg.com/cover/{size}/album-{size}.jpg '),
+    'https://imge.kugou.com/cover/400/album-400.jpg',
+  );
+  assert.equal(normalizeCover('//c1.kgimg.com/cover.jpg'), 'https://imge.kugou.com/cover.jpg');
+  assert.equal(normalizeCover('http://example.com/a.jpg'), 'https://example.com/a.jpg');
+  assert.equal(normalizeCover('https://example.com/a.jpg'), 'https://example.com/a.jpg');
+  assert.equal(normalizeCover('file:///cover.jpg'), 'file:///cover.jpg');
+  assert.equal(normalizeCover(null), '');
+  assert.equal(normalizeCover('  '), '');
+});
+
+test('pickAlbumAudioId supports host, raw API and nested catalog fields', () => {
+  for (const key of ['albumAudioId', 'mixSongId', 'album_audio_id', 'mixsongid'])
+    assert.equal(pickAlbumAudioId({ [key]: ' 00123 ' }), '123', key);
+  for (const key of ['albumAudioId', 'album_audio_id', 'mixsongid'])
+    assert.equal(pickAlbumAudioId({ data: { [key]: 456 } }), '456', `data.${key}`);
+  assert.equal(
+    pickAlbumAudioId({ albumAudioId: 1, mixSongId: 2, album_audio_id: 3, mixsongid: 4 }),
+    '1',
+  );
+  assert.equal(pickAlbumAudioId({ mixSongId: 2, album_audio_id: 3 }), '2');
+  assert.equal(pickAlbumAudioId({ album_audio_id: 3, mixsongid: 4 }), '3');
+  assert.equal(pickAlbumAudioId({ mixsongid: 4, data: { albumAudioId: 5 } }), '4');
+  assert.equal(
+    pickAlbumAudioId({ data: { albumAudioId: 5, album_audio_id: 6, mixsongid: 7 } }),
+    '5',
+  );
+});
+
+test('pickAlbumAudioId skips unusable candidates before falling back to nested metadata', () => {
+  assert.equal(
+    pickAlbumAudioId({
+      albumAudioId: 0,
+      mixSongId: Number.NaN,
+      album_audio_id: -1,
+      mixsongid: 'bad',
+      data: { albumAudioId: Infinity, album_audio_id: '42' },
+    }),
+    '42',
+  );
+  for (const source of [null, undefined, '42', 42, {}, { data: '42' }])
+    assert.equal(pickAlbumAudioId(source), '');
+  for (const value of [null, '', ' ', 0, -1, 'bad', Number.NaN, Infinity])
+    assert.equal(pickAlbumAudioId({ albumAudioId: value }), '', String(value));
+});
+
+test('pickAlbumAudioId reads the host catalog identity without trusting cloud ids', () => {
+  // SongSummary.id is the MixSongID (album-audio identity) for every host catalog row.
+  assert.equal(pickAlbumAudioId({ id: '978806' }), '978806');
+  assert.equal(pickAlbumAudioId({ audio_id: 978806 }), '978806');
+  assert.equal(pickAlbumAudioId({ data: { audio_id: '555' } }), '555');
+  // Plugin/local rows carry scoped identities, and cloud rows reuse songId for the cloud file id.
+  for (const id of ['local:1', 'b81f7da6-c29c', '', ' 0 ', '12abc'])
+    assert.equal(pickAlbumAudioId({ id }), '', id);
+  assert.equal(pickAlbumAudioId({ songId: '123', albumId: '456' }), '');
+  assert.equal(pickAlbumAudioId({ albumAudioId: '1', id: '2' }), '1');
+});
+
+test('toCardSong handles host rows and empty sources without mutating input', () => {
+  for (const source of [null, undefined, 'song', 1, {}, []])
+    assert.deepEqual(toCardSong(source), EMPTY_SONG);
+  const source = Object.freeze({
+    title: ' 晴天 ',
+    artist: ' 周杰伦 ',
+    album: ' 叶惠美 ',
+    coverUrl: '//c1.kgimg.com/{size}/cover.jpg',
+    duration: 269,
+    albumAudioId: '00123',
+  });
+  assert.deepEqual(toCardSong(source), {
+    title: '晴天',
+    artist: '周杰伦',
+    album: '叶惠美',
+    coverUrl: 'https://imge.kugou.com/400/cover.jpg',
+    duration: 269,
+    albumAudioId: '123',
+  });
+});
+
+test('toCardSong joins metadata artists and prioritizes explicit seconds over milliseconds', () => {
+  assert.deepEqual(
+    toCardSong({
+      title: '首选歌名',
+      songname: '备用歌名',
+      artists: [{ name: ' 甲 ' }, null, {}, { name: ' ' }, { name: '乙' }],
+      artist: '不采用的歌手',
+      albumName: ' 专辑 ',
+      cover: 'http://example.com/first.jpg',
+      coverUrl: 'https://example.com/second.jpg',
+      duration: '125.5',
+      durationMs: 999000,
+      data: { album_audio_id: 88 },
+    }),
+    {
+      title: '首选歌名',
+      artist: '甲 / 乙',
+      album: '专辑',
+      coverUrl: 'https://example.com/first.jpg',
+      duration: 125.5,
+      albumAudioId: '88',
+    },
+  );
+});
+
+test('toCardSong extracts a singer prefix and floors raw millisecond durations', () => {
+  assert.deepEqual(
+    toCardSong({
+      filename: ' 歌手 - 歌曲 - 现场版 ',
+      artists: [null, { name: '' }],
+      album_name: ' 现场专辑 ',
+      sizable_cover: '//c1.kgimg.com/{size}/live.jpg',
+      timelength: '180999',
+      mixsongid: 99,
+    }),
+    {
+      title: '歌曲 - 现场版',
+      artist: '歌手',
+      album: '现场专辑',
+      coverUrl: 'https://imge.kugou.com/400/live.jpg',
+      duration: 180,
+      albumAudioId: '99',
+    },
+  );
+  assert.equal(toCardSong({ title: '前缀 - 歌曲', artist: '显式歌手' }).artist, '显式歌手');
+  assert.equal(
+    toCardSong({ title: '无前缀', artists: [{ name: '' }], artist: '歌手' }).artist,
+    '歌手',
+  );
+  assert.equal(toCardSong({ duration: -1, time_length: '61', durationMs: 1000 }).duration, 61);
+  assert.equal(toCardSong({ duration: Infinity, durationMs: 12999 }).duration, 12);
+  assert.equal(toCardSong({ durationMs: 0, timelength: 'bad', duration_128: 2345 }).duration, 2);
+  assert.equal(toCardSong({ duration: 'bad', durationMs: -1000 }).duration, 0);
+});
+
+test('toCardSong accepts catalog field aliases and skips blank higher-priority text', () => {
+  for (const key of ['title', 'songname', 'audio_name', 'name', 'filename', 'ori_audio_name'])
+    assert.equal(toCardSong({ [key]: ' 歌曲 ' }).title, '歌曲', key);
+  for (const key of ['artist', 'author_name', 'singername', 'singer', 'AuthorName'])
+    assert.equal(toCardSong({ [key]: ' 歌手 ' }).artist, '歌手', key);
+  for (const key of ['album', 'albumName', 'album_name', 'albumname', 'album_title', 'AlbumName'])
+    assert.equal(toCardSong({ [key]: ' 专辑 ' }).album, '专辑', key);
+  for (const key of [
+    'cover',
+    'coverUrl',
+    'cover_url',
+    'album_sizable_cover',
+    'sizable_cover',
+    'pic',
+    'imgurl',
+    'img',
+    'image',
+  ])
+    assert.equal(
+      toCardSong({ [key]: '//example.com/a.jpg' }).coverUrl,
+      'https://example.com/a.jpg',
+      key,
+    );
+  assert.equal(toCardSong({ title: ' ', songname: null, audio_name: '备用' }).title, '备用');
+});
+
+test('mergeSong overlays only populated fields, normalizes covers and never mutates sources', () => {
+  const base = Object.freeze({
+    title: '接口歌名',
+    artist: '接口歌手',
+    album: '接口专辑',
+    coverUrl: 'https://example.com/base.jpg',
+    duration: 200,
+    albumAudioId: '1',
+  });
+  const overlay = Object.freeze({
+    title: ' 行内歌名 ',
+    artist: ' 行内歌手 ',
+    album: ' 行内专辑 ',
+    coverUrl: ' //c1.kgimg.com/{size}/row.jpg ',
+    duration: 240,
+    albumAudioId: ' 2 ',
+  });
+  assert.deepEqual(mergeSong(base, overlay), {
+    title: '行内歌名',
+    artist: '行内歌手',
+    album: '行内专辑',
+    coverUrl: 'https://imge.kugou.com/400/row.jpg',
+    duration: 240,
+    albumAudioId: '2',
+  });
+  assert.deepEqual(mergeSong(base, EMPTY_SONG), base);
+  assert.deepEqual(mergeSong(base, { title: ' ', artist: null, duration: -1 }), base);
+  assert.deepEqual(mergeSong(base, { duration: Number.NaN }), base);
+  assert.deepEqual(mergeSong(base, null), base);
+  assert.notEqual(mergeSong(base, null), base);
+  assert.deepEqual(mergeSong(null, null), EMPTY_SONG);
+  assert.deepEqual(mergeSong(null, { title: '新歌' }), { ...EMPTY_SONG, title: '新歌' });
+});
+
+// ---------- 渲染数据 ----------
+
+test('buildCardData produces normalized labels and fixed decorative playback progress', () => {
+  assert.equal(CARD_PROGRESS, 0.42);
+  assert.deepEqual(
+    buildCardData(
+      {
+        title: ' 歌手 - 歌曲 ',
+        artist: ' 显式歌手 ',
+        album: ' 专辑 ',
+        coverUrl: '//c1.kgimg.com/{size}/cover.jpg',
+        duration: 200,
+      },
+      '不采用的备用歌名',
+      'https://t1.kugou.com/abc',
+      NOW,
+    ),
+    {
+      name: '歌曲',
+      artist: '显式歌手',
+      album: '专辑',
+      coverUrl: 'https://imge.kugou.com/400/cover.jpg',
+      duration: 200,
+      progress: 0.42,
+      playedText: '01:24',
+      remainText: '-01:56',
+      qrUrl: 'https://t1.kugou.com/abc',
+      dateText: '2026年12月6日',
+    },
+  );
+});
+
+test('buildCardData uses fallback titles, infers missing artists and tolerates absent metadata', () => {
+  assert.deepEqual(buildCardData(null, ' ', '', NOW), {
+    name: '未知歌曲',
+    artist: '未知歌手',
+    album: '',
+    coverUrl: '',
+    duration: 0,
+    progress: 0.42,
+    playedText: '00:00',
+    remainText: '-00:00',
+    qrUrl: '',
+    dateText: '2026年12月6日',
+  });
+  const fallback = buildCardData({ title: ' ' }, ' 歌手 - 备用歌名 - 现场 ', '', NOW);
+  assert.equal(fallback.name, '备用歌名 - 现场');
+  assert.equal(fallback.artist, '歌手');
+  assert.equal(buildCardData({ title: '歌手 - 歌曲' }, '', '', NOW).artist, '歌手');
+  assert.equal(buildCardData({ title: '歌曲' }, '', '', NOW).artist, '未知歌手');
+  for (const duration of [-1, Number.NaN, undefined]) {
+    const data = buildCardData({ duration }, '', '', NOW);
+    assert.equal(data.duration, 0);
+    assert.equal(data.playedText, '00:00');
+    assert.equal(data.remainText, '-00:00');
+  }
+});
+
+// ---------- 图片字节 ----------
+
+test('dataUrlToBase64 removes only the metadata prefix and leaves raw base64 intact', () => {
+  assert.equal(dataUrlToBase64('data:image/png;base64,TWFu'), 'TWFu');
+  assert.equal(dataUrlToBase64('TWFu'), 'TWFu');
+  assert.equal(dataUrlToBase64('data:image/png;base64, TQ==\n'), ' TQ==\n');
+  assert.equal(dataUrlToBase64('data:image/png;base64,a,b'), 'a,b');
+  assert.equal(dataUrlToBase64('data:image/png;base64,'), '');
+  assert.equal(dataUrlToBase64(''), '');
+});
+
+for (const [name, bytes] of [
+  ['text length mod 3 = 0', Buffer.from('Man')],
+  ['text length mod 3 = 1 (== padding)', Buffer.from('M')],
+  ['text length mod 3 = 2 (= padding)', Buffer.from('Ma')],
+  ['binary length mod 3 = 0', Buffer.from([0, 127, 128, 253, 254, 255])],
+  ['binary length mod 3 = 1 (== padding)', Buffer.from([0, 127, 128, 253, 254, 255, 16])],
+  ['binary length mod 3 = 2 (= padding)', Buffer.from([0, 127, 128, 253, 254, 255, 16, 129])],
+  ['UTF-8 bytes', Buffer.from('音乐')],
+]) {
+  test(`decodeBase64 matches Node Buffer for ${name}`, () => {
+    const encoded = bytes.toString('base64');
+    const decoded = decodeBase64(encoded);
+    assert.ok(decoded instanceof ArrayBuffer, encoded);
+    assert.equal(decoded.byteLength, bytes.length, encoded);
+    assert.deepEqual(Buffer.from(decoded), Buffer.from(encoded, 'base64'), encoded);
+  });
+}
+
+test('decodeBase64 ignores ASCII whitespace without changing binary bytes', () => {
+  const encoded = ' \tAH+A\r\n/f7/ \n';
+  const decoded = decodeBase64(encoded);
+  assert.ok(decoded instanceof ArrayBuffer);
+  assert.deepEqual(Buffer.from(decoded), Buffer.from(encoded, 'base64'));
+});
+
+test('decodeBase64 preserves padded bytes when whitespace surrounds the padding', () => {
+  const encoded = ' T\tW\rE\n= ';
+  const decoded = decodeBase64(encoded);
+  assert.ok(decoded instanceof ArrayBuffer);
+  assert.deepEqual(Buffer.from(decoded), Buffer.from(encoded, 'base64'));
+});
+
+test('decodeBase64 rejects empty, misaligned, illegal-character and misplaced-padding input', () => {
+  for (const encoded of [
+    '',
+    ' \t\r\n',
+    'T',
+    'TQ',
+    'TWE',
+    'TWFuA',
+    'TW!u',
+    'TW_u',
+    'TW-u',
+    'TW你u',
+    '=TQ=',
+    'TQ=A',
+    'T===',
+    '====',
+    'TQ==AAAA',
+    'AA=AAA==',
+    'TWE==',
+  ])
+    assert.equal(decodeBase64(encoded), null, JSON.stringify(encoded));
+});
+
+test('decodeBase64 preserves a padded PNG including the complete IEND trailer', () => {
+  // 1×1 PNG，共 68 字节（长度模 3 = 2）；尾部必须逐字节保留，而不仅是 PNG 签名正确。
+  const encoded =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const expected = Buffer.from(encoded, 'base64');
+  assert.equal(expected.length, 68);
+  assert.equal(expected.subarray(-12).toString('hex'), '0000000049454e44ae426082');
+  const decoded = decodeBase64(dataUrlToBase64(`data:image/png;base64,${encoded}`));
+  assert.ok(decoded instanceof ArrayBuffer);
+  const actual = Buffer.from(decoded);
+  assert.equal(actual.length, expected.length);
+  assert.equal(actual.subarray(-12).toString('hex'), expected.subarray(-12).toString('hex'));
+  assert.deepEqual(actual, expected);
+});
+
+// ---------- 导出尺寸 ----------
+
+test('exportRatio targets 2048 pixels in height and clamps enlargement to one through three', () => {
+  assert.equal(EXPORT_TARGET_HEIGHT, 2048);
+  assert.equal(EXPORT_MAX_RATIO, 3);
+  assert.equal(exportRatio(750, 1000), 2.048);
+  assert.ok(Math.abs(exportRatio(720, 1146) - 1.787085514834206) < 1e-12);
+  assert.equal(exportRatio(1, 1000), 2.048);
+  assert.equal(exportRatio(750, 2048), 1);
+  assert.equal(exportRatio(750, 4096), 1);
+  assert.equal(exportRatio(750, 100), 3);
+  assert.equal(exportRatio(750, 0), 3);
+  assert.equal(exportRatio(750, -1), 3);
+});
+
+// 每档分别列出 [逻辑宽, 逻辑高, 像素宽, 像素高]，不从待测实现生成期望值。
+const CAPTURE_CASES = [
+  [1, [1536, 2048, 1536, 2048], [1287, 2048, 1287, 2048]],
+  [1.25, [1229, 1638, 1536, 2048], [1029, 1638, 1286, 2048]],
+  [1.5, [1024, 1365, 1536, 2048], [858, 1365, 1287, 2048]],
+  [1.875, [819, 1092, 1536, 2048], [686, 1092, 1286, 2048]],
+  [2, [768, 1024, 1536, 2048], [643, 1024, 1286, 2048]],
+  [2.5, [614, 819, 1535, 2048], [515, 819, 1288, 2048]],
+];
+
+function assertCaptureConsistency(plan, width, height, dpr) {
+  for (const [logical, pixels] of [
+    [plan.logicalWidth, plan.pixelWidth],
+    [plan.logicalHeight, plan.pixelHeight],
+  ]) {
+    assert.ok(Number.isInteger(logical) && logical >= 1);
+    assert.ok(Number.isInteger(pixels) && pixels >= 1);
+    // 宿主抓图先除 DPR，再由 Qt 乘回来；Canvas 回传也必须得到同一物理像素数。
+    assert.equal(Math.round(pixels / dpr), logical);
+    assert.equal(Math.round(Math.round(pixels / dpr) * dpr), pixels);
+    assert.equal(canvasLogicalSize(pixels, dpr), logical);
+    assert.equal(Math.round(canvasLogicalSize(pixels, dpr) * dpr), pixels);
+  }
+  assert.ok(Math.abs(plan.scaleX * width - plan.logicalWidth) < 1e-9);
+  assert.ok(Math.abs(plan.scaleY * height - plan.logicalHeight) < 1e-9);
+}
+
+for (const [dpr, standard, kugou] of CAPTURE_CASES) {
+  test(`capture layout and Canvas round trips stay pixel-exact for all templates at DPR ${dpr}`, () => {
+    for (const { id, width, height } of CARD_TEMPLATES) {
+      const plan = captureLayout(width, height, dpr);
+      assert.deepEqual(
+        [plan.logicalWidth, plan.logicalHeight, plan.pixelWidth, plan.pixelHeight],
+        height === 1000 ? standard : kugou,
+        id,
+      );
+      assert.deepEqual(captureLayoutAt(width, height, exportRatio(width, height), dpr), plan, id);
+      assertCaptureConsistency(plan, width, height, dpr);
+      for (const ratio of [1, 1.2, 1.6]) {
+        const retry = captureLayoutAt(width, height, ratio, dpr);
+        assertCaptureConsistency(retry, width, height, dpr);
+        assert.ok(retry.pixelWidth <= plan.pixelWidth, id);
+        assert.ok(retry.pixelHeight <= plan.pixelHeight, id);
+        assert.ok(Math.abs(retry.pixelWidth - width * ratio) <= dpr / 2 + 0.5, id);
+        assert.ok(Math.abs(retry.pixelHeight - height * ratio) <= dpr / 2 + 0.5, id);
+      }
+    }
+  });
+}
+
+test('captureLayoutAt uses the caller ratio for reduced-resolution retries', () => {
+  assert.deepEqual(captureLayoutAt(750, 1000, 1.5, 1.25), {
+    logicalWidth: 900,
+    logicalHeight: 1200,
+    pixelWidth: 1125,
+    pixelHeight: 1500,
+    scaleX: 1.2,
+    scaleY: 1.2,
+  });
+  assert.deepEqual(captureLayoutAt(750, 1000, 0.5, 1.25), {
+    logicalWidth: 300,
+    logicalHeight: 400,
+    pixelWidth: 375,
+    pixelHeight: 500,
+    scaleX: 0.4,
+    scaleY: 0.4,
+  });
+});
+
+test('captureLayoutAt falls back for invalid ratios and DPRs and keeps a nonempty stage', () => {
+  const unscaled = {
+    logicalWidth: 750,
+    logicalHeight: 1000,
+    pixelWidth: 750,
+    pixelHeight: 1000,
+    scaleX: 1,
+    scaleY: 1,
+  };
+  for (const ratio of [0, -1, Number.NaN, Infinity, undefined])
+    assert.deepEqual(captureLayoutAt(750, 1000, ratio, 1), unscaled);
+  for (const dpr of [0, 0.75, -1, Number.NaN, Infinity, 8.1, undefined])
+    assert.deepEqual(captureLayoutAt(750, 1000, 1, dpr), unscaled);
+  assert.deepEqual(captureLayoutAt(0, 0, 1, 1), {
+    logicalWidth: 1,
+    logicalHeight: 1,
+    pixelWidth: 1,
+    pixelHeight: 1,
+    scaleX: 1,
+    scaleY: 1,
+  });
+  assertCaptureConsistency(captureLayoutAt(750, 1000, 1, 8), 750, 1000, 8);
+});
+
+test('canvasLogicalSize rejects impossible pixel sizes instead of silently resampling', () => {
+  assert.equal(canvasLogicalSize(1536, 1), 1536);
+  assert.equal(canvasLogicalSize(2048, 1.25), 1638);
+  assert.equal(canvasLogicalSize(2048, 1.5), 1365);
+  assert.equal(canvasLogicalSize(2048, 1.875), 1092);
+  assert.equal(canvasLogicalSize(2048, 2), 1024);
+  assert.equal(canvasLogicalSize(1535, 2.5), 614);
+  assert.equal(canvasLogicalSize(1536, 2.5), 0);
+  assert.equal(canvasLogicalSize(3, 2), 0);
+  assert.equal(canvasLogicalSize(1, 2), 0);
+  assert.equal(canvasLogicalSize(16, 8), 2);
+  for (const pixels of [0, -1, 1.5, Number.NaN]) assert.equal(canvasLogicalSize(pixels, 1), 0);
+  for (const dpr of [0, -1, 0.5, Number.NaN, Infinity, 8.1])
+    assert.equal(canvasLogicalSize(2048, dpr), 0);
+});
+
+// ---------- entry.ts：真实 activate 与宿主边界 ----------
+
+const CURRENT_SONG = {
+  hash: HASH,
+  title: '晴天',
+  artist: '周杰伦',
+  album: '叶惠美',
+  coverUrl: 'https://example.com/current.jpg',
+  duration: 269,
+  albumAudioId: '12345',
+};
+const OTHER_HASH = 'abcdef0123456789abcdef0123456789';
+const OTHER_SONG = { ...CURRENT_SONG, hash: OTHER_HASH, title: '另一首', albumAudioId: '' };
+const operation = (result) => ({ state: 2, result });
+
+function hostSignal() {
+  const listeners = new Set();
+  return {
+    connect: (callback) => listeners.add(callback),
+    disconnect: (callback) => listeners.delete(callback),
+    emit: () => [...listeners].forEach((callback) => callback()),
+  };
+}
+
+function pendingOperation() {
+  const op = { state: 0, result: undefined, completed: hostSignal() };
+  return {
+    op,
+    resolve(result) {
+      op.result = result;
+      op.state = 2;
+      op.completed.emit();
+    },
+  };
+}
+
+function activateHost(
+  t,
+  {
+    track = CURRENT_SONG,
+    snapshots = [],
+    queues = {},
+    metadata = () => operation([]),
+    request = () => operation({ status: 200, data: { code: 1 } }),
+    dialogOperation,
+    route = { name: 'search', resourceId: '', query: {} },
+    existingParts = [],
+  } = {},
+) {
+  const commands = new Map();
+  const menus = new Map();
+  const playerbar = new Map();
+  const states = [];
+  const dialogs = [];
+  const notices = [];
+  const textWrites = [];
+  const imageWrites = [];
+  const metadataCalls = [];
+  const queueCalls = [];
+  const requests = [];
+  const disposers = [];
+  const models = [];
+  const batches = [];
+  const observers = [];
+  const playerObservers = [];
+  const routeObservers = [];
+  const parts = [...existingParts];
+  const matches = (selector, part) =>
+    (!selector.key || selector.key === part.key) &&
+    (!selector.role || selector.role === part.role) &&
+    (!selector.ancestor || selector.ancestor.key === part.ancestorKey);
+  const registration = () => ({
+    active: true,
+    activeChanged: hostSignal(),
+    dispose() {
+      if (!this.active) return;
+      this.active = false;
+      this.activeChanged.emit();
+    },
+  });
+  const ctx = {
+    player: { snapshot: { track } },
+    playlist: {
+      snapshot: snapshots,
+      tracks(key, offset, count) {
+        queueCalls.push({ key, offset, count });
+        return (queues[key] ?? []).slice(offset, offset + count);
+      },
+    },
+    kugou: {
+      request(name, args) {
+        metadataCalls.push({ name, args });
+        return metadata(name, args);
+      },
+    },
+    net: {
+      request(options) {
+        requests.push(options);
+        return request(options);
+      },
+    },
+    onPlayerChanged(id, callback) {
+      const handle = registration();
+      playerObservers.push({ callback, handle });
+      return handle;
+    },
+    ui: {
+      navigation: {
+        read: () => operation(route),
+        observe(id, callback) {
+          const handle = registration();
+          routeObservers.push({ callback, handle });
+          return operation(handle);
+        },
+      },
+      parts: {
+        contributeModel(id, selector, definition, provider) {
+          const handle = registration();
+          models.push({ id, selector, definition, provider, handle });
+          return handle;
+        },
+        observe(id, selector, callback, immediate) {
+          const handle = registration();
+          observers.push({ id, selector, callback, handle });
+          // Mirrors EchoPluginUiParts::observe: pre-existing matches are only
+          // announced when the observer asks for immediate delivery.
+          if (immediate)
+            for (const part of parts)
+              if (matches(selector, part)) callback({ type: 'added', part });
+          return handle;
+        },
+        applyBatch(id, entries) {
+          const handle = { ...registration(), state: 'active', changed: hostSignal() };
+          batches.push({ id, entries, handle });
+          return handle;
+        },
+      },
+      setState: (state) => states.push(state),
+      registerSongMenuItem(id, definition) {
+        const handle = registration();
+        menus.set(id, definition);
+        return handle;
+      },
+      registerPlayerbarActionDefinition: (id, definition) => playerbar.set(id, definition),
+      showDialog(options) {
+        const handle = {
+          closed: hostSignal(),
+          closeCount: 0,
+          close() {
+            this.closeCount += 1;
+            this.closed.emit();
+          },
+        };
+        dialogs.push({ options, handle });
+        return dialogOperation ?? operation(handle);
+      },
+    },
+    toast: Object.fromEntries(
+      ['warning', 'success'].map((level) => [level, (message) => notices.push({ level, message })]),
+    ),
+    clipboard: {
+      write(text) {
+        textWrites.push(text);
+        return operation(undefined);
+      },
+      writeImage(bytes) {
+        imageWrites.push(bytes);
+        return operation(undefined);
+      },
+    },
+    registerCommand: (id, handler) => commands.set(id, handler),
+    onDispose: (callback) => disposers.push(callback),
+  };
+  const dispose = () => disposers.forEach((callback) => callback());
+  activate(ctx);
+  t.after(dispose);
+  return {
+    ctx,
+    commands,
+    menus,
+    playerbar,
+    states,
+    dialogs,
+    notices,
+    textWrites,
+    imageWrites,
+    metadataCalls,
+    queueCalls,
+    requests,
+    models,
+    batches,
+    observers,
+    emitPart(part, type = 'added') {
+      if (type === 'added') parts.push(part);
+      else if (type === 'removed') parts.splice(parts.indexOf(part), 1);
+      for (const { selector, callback, handle } of observers) {
+        if (!handle.active || !matches(selector, part)) continue;
+        callback({ type, part });
+      }
+    },
+    changeTrack(track) {
+      ctx.player.snapshot.track = track;
+      for (const { callback, handle } of playerObservers) if (handle.active) callback();
+    },
+    revokeNavigation() {
+      for (const { handle } of routeObservers) handle.dispose();
+    },
+    changeRoute(next) {
+      route = next;
+      for (const { callback, handle } of routeObservers) if (handle.active) callback(next);
+    },
+    dispose,
+  };
+}
+
+function sharePart(key, id = key) {
+  return {
+    id,
+    key,
+    owner: '@host',
+    role: 'control.button',
+    valid: true,
+    visible: true,
+    state: { enabled: true },
+    visuals: { glyph: 'share', text: '分享' },
+    ancestorKey: key === 'detail-share' ? 'songPageHeader' : '',
+  };
+}
+
+function selectSong(f, track) {
+  const [, definition] = [...f.menus.entries()][0];
+  definition.onSelect({ track });
+}
+
+function clickPlayerShare(f, part = sharePart('playerbar-action-share')) {
+  f.emitPart(part);
+  f.commands.get('share-entry')({ partId: part.id });
+}
+
+// 入口回调刻意不返回 openShare 的 Promise；让已完成的宿主 operation 的微任务自然跑完。
+const flushShareCommands = () => new Promise((resolve) => setImmediate(resolve));
+
+test('activate keeps the native menu share and registers one 分享+ entry instead of a model projection', (t) => {
+  const f = activateHost(t);
+  assert.equal(f.playerbar.size, 0, 'must not add a second playerbar share action');
+  assert.equal(f.models.length, 0, 'a menu model projection rebuilds every host menu');
+  assert.equal(f.menus.size, 1);
+  const [id, definition] = [...f.menus.entries()][0];
+  assert.equal(typeof id, 'string');
+  assert.equal(definition.label, '分享+');
+  assert.equal(typeof definition.onSelect, 'function');
+  assert.equal(typeof f.commands.get('share-entry'), 'function');
+});
+
+test('song-menu entry is offered only for hashable songs and shares that song', async (t) => {
+  const f = activateHost(t);
+  const [, definition] = [...f.menus.entries()][0];
+  assert.equal(definition.visible({ track: CURRENT_SONG }), true);
+  for (const context of [{}, { track: { hash: 'local' } }, { track: { hash: '' } }])
+    assert.equal(definition.visible(context), false);
+  definition.onSelect({ track: OTHER_SONG });
+  await flushShareCommands();
+  assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
+  assert.equal(f.dialogs.length, 1);
+});
+
+test('toolbar replaces each source once with an atomic insert-and-hide batch', (t) => {
+  const f = activateHost(t);
+  for (const key of ['playerbar-action-share']) {
+    const part = sharePart(key);
+    f.emitPart(part);
+    f.emitPart(part, 'changed');
+    const batch = f.batches.at(-1);
+    assert.ok(batch, 'each native share control needs a replacement batch');
+    assert.equal(batch.entries.length, 2);
+    assert.ok(batch.entries.every((entry) => entry.selector.id === part.id));
+    const definitions = batch.entries.map((entry) => entry.definition);
+    assert.ok(definitions.some((d) => d.operation === 'hide'));
+    assert.ok(
+      definitions.some(
+        (d) =>
+          d.operation === 'insert' &&
+          d.position === 'before' &&
+          d.component === 'qml/ShareAction.qml',
+      ),
+    );
+  }
+  assert.equal(f.batches.length, 1);
+  f.emitPart(sharePart('playerbar-action-copyInfo'));
+  assert.equal(f.batches.length, 1);
+});
+
+test('entries attach to share controls that already exist when the plugin activates', (t) => {
+  const f = activateHost(t, { existingParts: [sharePart('playerbar-action-share')] });
+  assert.equal(f.batches.length, 1, 'an already mounted playerbar share needs a replacement');
+});
+
+test('overflow sharing stays native without a safe keyboard and popup replacement contract', async (t) => {
+  const f = activateHost(t);
+  const part = sharePart('playerbarMenuAction-host/share');
+  f.emitPart(part);
+  f.emitPart(part, 'changed');
+  assert.equal(f.batches.length, 0);
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.states.length, 0);
+});
+
+test('replacement uses playback at click time and restores native controls without a hash', async (t) => {
+  const f = activateHost(t);
+  const part = sharePart('playerbar-action-share');
+  f.emitPart(part);
+  assert.equal(f.batches.length, 1);
+  f.changeTrack({ ...CURRENT_SONG, hash: OTHER_HASH, title: '切换后的歌曲' });
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
+  f.changeTrack({ title: '本地音乐' });
+  assert.equal(f.batches[0].handle.active, false);
+  f.changeTrack(CURRENT_SONG);
+  assert.equal(f.batches.length, 2);
+});
+
+test('detail replacement uses route song rather than current playback', async (t) => {
+  const f = activateHost(t, {
+    route: {
+      name: 'song-detail',
+      resourceId: '42',
+      query: {
+        type: 'music',
+        hash: OTHER_HASH,
+        title: '详情歌曲',
+        artist: '详情歌手',
+        mixSongId: '42',
+      },
+    },
+  });
+  const part = sharePart('detail-share');
+  f.emitPart(part);
+  await flushShareCommands();
+  assert.equal(f.batches.length, 1);
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
+  assert.equal(f.states.at(-1).share.title, '详情歌曲');
+  assert.equal(f.states.at(-1).share.albumAudioId, '42');
+});
+
+test('invalid or unrelated detail routes restore native sharing and never fall back to playback', async (t) => {
+  const f = activateHost(t, {
+    route: {
+      name: 'song-detail',
+      resourceId: '42',
+      query: { type: 'music', hash: OTHER_HASH },
+    },
+  });
+  const part = sharePart('detail-share');
+  f.emitPart(part);
+  await flushShareCommands();
+  assert.equal(f.batches.length, 1);
+  for (const route of [
+    { name: 'song-detail', resourceId: '99', query: { type: 'music' } },
+    { name: 'album-detail', resourceId: '99', query: { hash: HASH } },
+  ]) {
+    f.changeRoute(route);
+    f.commands.get('share-entry')({ partId: part.id });
+    await flushShareCommands();
+    assert.equal(f.batches[0].handle.active, false);
+    assert.equal(f.dialogs.length, 0);
+  }
+});
+
+test('revoking navigation restores detail sharing and does not reuse the cached song on new pages', async (t) => {
+  const f = activateHost(t, {
+    route: {
+      name: 'song-detail',
+      resourceId: '42',
+      query: { type: 'music', hash: OTHER_HASH },
+    },
+  });
+  const part = sharePart('detail-share');
+  f.emitPart(part);
+  await flushShareCommands();
+  assert.equal(f.batches.length, 1);
+  f.revokeNavigation();
+  assert.equal(f.batches[0].handle.active, false);
+  f.changeRoute({ name: 'song-detail', resourceId: '99', query: { type: 'music', hash: HASH } });
+  const next = sharePart('detail-share', 'new-detail');
+  f.emitPart(next);
+  f.commands.get('share-entry')({ partId: next.id });
+  await flushShareCommands();
+  assert.equal(f.batches.length, 1);
+  assert.equal(f.dialogs.length, 0);
+  clickPlayerShare(f);
+  await flushShareCommands();
+  assert.equal(f.states.at(-1).share.hash, HASH);
+});
+
+test('removed and recreated controls release old batches and disposal restores all entries', async (t) => {
+  const f = activateHost(t);
+  await flushShareCommands();
+  const old = sharePart('playerbar-action-share', 'old-instance');
+  f.emitPart(old);
+  assert.equal(f.batches.length, 1);
+  old.valid = false;
+  f.emitPart(old, 'removed');
+  assert.equal(f.batches[0].handle.active, false);
+  const next = sharePart('playerbar-action-share', 'next-instance');
+  f.emitPart(next);
+  assert.equal(f.batches.length, 2);
+  f.commands.get('share-entry')({ partId: old.id });
+  next.state.enabled = false;
+  f.commands.get('share-entry')({ partId: next.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 0);
+  f.dispose();
+  assert.ok(f.batches.every((batch) => !batch.handle.active));
+  assert.ok(f.models.every((model) => !model.handle.active));
+  assert.ok(f.observers.every((observer) => !observer.handle.active));
+  f.emitPart(sharePart('playerbar-action-share', 'after-dispose'));
+  assert.equal(f.batches.length, 2);
+});
+
+test('activate registers native-entry commands without opening a dialog', (t) => {
+  const f = activateHost(t);
+  assert.deepEqual([...f.commands.keys()].sort(), [
+    'copy-link',
+    'export-failed',
+    'export-image',
+    'select-template',
+    'share-current-card',
+    'share-entry',
+    'short-link',
+  ]);
+  assert.deepEqual(f.states, []);
+  assert.deepEqual(f.dialogs, []);
+  assert.deepEqual(f.metadataCalls, []);
+  assert.deepEqual(f.requests, []);
+});
+
+test('invalid native contexts stay untouched while the explicit current-song command warns', async (t) => {
+  const f = activateHost(t);
+  for (const track of [undefined, { title: '本地音乐' }, { hash: 'invalid' }]) {
+    f.changeTrack(track);
+    assert.equal(f.commands.get('share-current-card')(), null);
+    clickPlayerShare(f);
+    selectSong(f, track);
+  }
+  await flushShareCommands();
+  assert.equal(f.batches.length, 0);
+  assert.equal(f.notices.length, 3);
+  for (const notice of f.notices)
+    assert.deepEqual(notice, { level: 'warning', message: '当前没有正在播放的歌曲' });
+  assert.deepEqual(f.dialogs, []);
+  assert.deepEqual(f.states, []);
+  assert.deepEqual(f.metadataCalls, []);
+  assert.deepEqual(f.queueCalls, []);
+});
+
+test('playerbar opens the current song and publishes share text without unnecessary lookups', async (t) => {
+  const f = activateHost(t);
+  clickPlayerShare(f);
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  assert.deepEqual(f.dialogs[0].options, {
+    component: 'qml/ShareDialog.qml',
+    width: 900,
+    title: '分享歌曲卡片',
+    modal: true,
+    closeOnMask: true,
+  });
+  assert.equal(f.states.length, 1);
+  const state = f.states[0];
+  assert.equal(state.templateId, 'aurora');
+  assert.equal(state.templates.length, 12);
+  assert.equal(state.card.name, '晴天');
+  assert.equal(state.card.artist, '周杰伦');
+  assert.equal(state.card.coverUrl, 'https://example.com/current.jpg');
+  assert.equal(state.card.duration, 269);
+  assert.equal(
+    state.card.qrUrl,
+    `https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}&album_audio_id=12345`,
+  );
+  assert.deepEqual(state.share, {
+    hash: HASH,
+    albumAudioId: '12345',
+    title: '晴天',
+    url: `https://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=${HASH}`,
+    text: `EchoMusic 给你分享了歌曲「晴天」，快去看看吧\nhttps://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=${HASH}`,
+  });
+  assert.deepEqual(f.queueCalls, []);
+  assert.deepEqual(f.metadataCalls, []);
+  assert.deepEqual(f.notices, []);
+});
+
+test('the QR url carries album_audio_id taken from the host catalog identity', async (t) => {
+  const f = activateHost(t, {
+    track: {
+      hash: HASH,
+      id: '978806',
+      title: '晴天',
+      artist: '周杰伦',
+      coverUrl: 'https://example.com/current.jpg',
+      duration: 269,
+    },
+  });
+  clickPlayerShare(f);
+  await flushShareCommands();
+  assert.equal(
+    f.states.at(-1).card.qrUrl,
+    `https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}&album_audio_id=978806`,
+  );
+  assert.equal(f.states.at(-1).share.albumAudioId, '978806');
+});
+
+test('metadata enrichment uses the numeric album-audio id and is skipped without one', async (t) => {
+  const withoutId = activateHost(t, { track: { hash: HASH, title: '缺封面', artist: '歌手' } });
+  clickPlayerShare(withoutId);
+  await flushShareCommands();
+  assert.deepEqual(withoutId.metadataCalls, [], 'songMetadata rejects hash arguments');
+
+  const withId = activateHost(t, {
+    track: { hash: HASH, id: '978806', title: '晴天', artist: '周杰伦' },
+    metadata: () =>
+      operation([
+        {
+          album_audio_id: 978806,
+          songname: '接口歌名',
+          imgurl: 'https://example.com/m.jpg',
+          duration: 269,
+        },
+      ]),
+  });
+  clickPlayerShare(withId);
+  await flushShareCommands();
+  assert.deepEqual(withId.metadataCalls, [{ name: 'songMetadata', args: { ids: ['978806'] } }]);
+  assert.equal(withId.states.at(-1).card.coverUrl, 'https://example.com/m.jpg');
+});
+
+test('song menu merges preferred, current, active queue and matching metadata before publishing', async (t) => {
+  const f = activateHost(t, {
+    track: { hash: HASH, title: '当前歌名', artist: '当前歌手' },
+    snapshots: [
+      { key: 'inactive', active: false, count: 1 },
+      { key: 'active', active: true, count: 2 },
+    ],
+    queues: {
+      inactive: [{ ...CURRENT_SONG, album: '不能采用的非活跃队列' }],
+      active: [
+        { hash: OTHER_HASH, album: '无关歌曲' },
+        {
+          hash: HASH.toUpperCase(),
+          title: '队列歌名',
+          artist: '队列歌手',
+          album: '队列专辑',
+          albumAudioId: '77',
+        },
+      ],
+    },
+    metadata: () =>
+      operation([
+        {
+          hash: OTHER_HASH,
+          title: '不能采用的元信息',
+          duration: 999,
+          coverUrl: 'https://example.com/wrong.jpg',
+        },
+        {
+          album_audio_id: 77,
+          title: '接口歌名',
+          artist: '接口歌手',
+          album: '接口专辑',
+          cover: '//c1.kgimg.com/{size}/metadata.jpg',
+          durationMs: 200000,
+        },
+      ]),
+  });
+  const track = { hash: ` ${HASH.toUpperCase()} `, title: '菜单歌名', albumAudioId: '00042' };
+  selectSong(f, track);
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.states.length, 1);
+  assert.deepEqual(f.queueCalls, [{ key: 'active', offset: 0, count: 500 }]);
+  assert.deepEqual(f.metadataCalls, [{ name: 'songMetadata', args: { ids: ['77'] } }]);
+  const { dateText, ...card } = f.states[0].card;
+  assert.match(dateText, /^\d{4}年\d{1,2}月\d{1,2}日$/);
+  assert.deepEqual(card, {
+    name: '菜单歌名',
+    artist: '当前歌手',
+    album: '队列专辑',
+    coverUrl: 'https://imge.kugou.com/400/metadata.jpg',
+    duration: 200,
+    progress: 0.42,
+    playedText: '01:24',
+    remainText: '-01:56',
+    qrUrl: `https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}&album_audio_id=42`,
+  });
+  assert.deepEqual(f.states[0].share, {
+    hash: HASH,
+    albumAudioId: '42',
+    title: '菜单歌名',
+    url: `https://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=${HASH}`,
+    text: `EchoMusic 给你分享了歌曲「菜单歌名」，快去看看吧\nhttps://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=${HASH}`,
+  });
+});
+
+test('song menu switches an open dialog to the selected hash instead of the current song', async (t) => {
+  const f = activateHost(t, {
+    snapshots: [{ key: 'active', active: true, count: 1 }],
+    queues: {
+      active: [{ ...CURRENT_SONG, hash: OTHER_HASH, artist: '另一位歌手', duration: 180 }],
+    },
+  });
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.equal(f.states.at(-1).share.hash, HASH);
+  selectSong(f, { hash: OTHER_HASH, title: '菜单另选' });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.states.length, 2);
+  const state = f.states.at(-1);
+  assert.equal(state.share.hash, OTHER_HASH);
+  assert.equal(state.share.title, '菜单另选');
+  assert.equal(state.card.name, '菜单另选');
+  assert.equal(state.card.artist, '另一位歌手');
+  assert.equal(state.card.duration, 180);
+  assert.deepEqual(f.metadataCalls, []);
+});
+
+test('repeated entrypoint clicks do not duplicate metadata work or an opening dialog', async (t) => {
+  const metadata = pendingOperation();
+  const dialog = pendingOperation();
+  const f = activateHost(t, {
+    track: { hash: HASH, title: '晴天', albumAudioId: '77' },
+    metadata: () => metadata.op,
+    dialogOperation: dialog.op,
+  });
+  f.commands.get('share-current-card')();
+  f.commands.get('share-current-card')();
+  clickPlayerShare(f);
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  assert.equal(f.metadataCalls.length, 1);
+  assert.deepEqual(f.dialogs, []);
+  assert.deepEqual(f.states, []);
+
+  metadata.resolve([CURRENT_SONG]);
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.states.length, 1);
+  f.commands.get('share-current-card')();
+  clickPlayerShare(f);
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.metadataCalls.length, 1);
+  assert.equal(f.states.length, 1);
+  dialog.resolve(f.dialogs[0].handle);
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  assert.deepEqual(f.notices, []);
+});
+
+test('select-template remembers valid choices when the dialog closes and reopens', async (t) => {
+  const f = activateHost(t);
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.equal(f.states.at(-1).templateId, 'aurora');
+  const select = f.commands.get('select-template');
+  assert.equal(select({ id: 'tape' }), 'tape');
+  assert.equal(select({ id: 'missing' }), 'tape');
+  assert.equal(select(), 'tape');
+  f.dialogs[0].handle.close();
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 2);
+  assert.equal(f.states.at(-1).templateId, 'tape');
+  assert.equal(f.states.at(-1).share.hash, HASH);
+});
+
+test('copy-link writes the published share text rather than just its URL', async (t) => {
+  const f = activateHost(t);
+  const copy = f.commands.get('copy-link');
+  assert.deepEqual(await copy(), { ok: false });
+  assert.deepEqual(f.textWrites, []);
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.deepEqual(await copy(), { ok: true });
+  assert.deepEqual(f.textWrites, [
+    `EchoMusic 给你分享了歌曲「晴天」，快去看看吧\nhttps://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=${HASH}`,
+  ]);
+  assert.equal(f.textWrites[0], f.states.at(-1).share.text);
+  assert.notEqual(f.textWrites[0], f.states.at(-1).share.url);
+  assert.deepEqual(f.notices.at(-1), { level: 'success', message: '分享链接已复制' });
+});
+
+test('short-link caches successful results by normalized hash and album ID with a 3000ms timeout', async (t) => {
+  const urls = [
+    'https://t1.kugou.com/first',
+    'https://t1.kugou.com/album',
+    'https://t1.kugou.com/song',
+  ];
+  const f = activateHost(t, {
+    request: () => operation({ status: 200, data: { code: 0, data: urls.shift() } }),
+  });
+  const shortLink = f.commands.get('short-link');
+  assert.deepEqual(await shortLink({ hash: 'invalid' }), { url: '' });
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(await shortLink({ hash: ` ${HASH.toUpperCase()} `, albumAudioId: '12345' }), {
+    url: 'https://t1.kugou.com/first',
+  });
+  assert.deepEqual(await shortLink({ hash: HASH, albumAudioId: '12345' }), {
+    url: 'https://t1.kugou.com/first',
+  });
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(await shortLink({ hash: HASH, albumAudioId: '67890' }), {
+    url: 'https://t1.kugou.com/album',
+  });
+  assert.deepEqual(await shortLink({ hash: OTHER_HASH, albumAudioId: '12345' }), {
+    url: 'https://t1.kugou.com/song',
+  });
+  assert.deepEqual(await shortLink({ hash: HASH, albumAudioId: '12345' }), {
+    url: 'https://t1.kugou.com/first',
+  });
+  assert.equal(f.requests.length, 3);
+  assert.deepEqual(
+    f.requests.map(({ body }) => JSON.parse(body)),
+    [
+      { hash: HASH, album_audio_id: 12345 },
+      { hash: HASH, album_audio_id: 67890 },
+      { hash: OTHER_HASH, album_audio_id: 12345 },
+    ],
+  );
+  for (const { body, ...options } of f.requests) {
+    assert.equal(typeof body, 'string');
+    assert.deepEqual(options, {
+      url: 'https://echomusic-music-card-share.928233.xyz',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      responseType: 'json',
+      timeoutMs: 3000,
+    });
+  }
+});
+
+test('short-link failures preserve the long QR URL and remain retryable until success', async (t) => {
+  const responses = [
+    operation({ status: 200, data: { code: 1, data: 'https://t1.kugou.com/rejected' } }),
+    operation({ status: 200, data: { code: 0, data: 'javascript:alert(1)' } }),
+    { state: 3, errorCode: 'Timeout', errorMessage: 'short-link timeout' },
+    operation({ status: 200, data: { code: 0, data: 'https://t1.kugou.com/retried' } }),
+  ];
+  const f = activateHost(t, { request: () => responses.shift() });
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  const shortLink = f.commands.get('short-link');
+  const args = { hash: HASH, albumAudioId: '12345' };
+  const longQrUrl = `https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}&album_audio_id=12345`;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    assert.deepEqual(await shortLink(args), { url: '' });
+    assert.equal(f.requests.length, attempt);
+    assert.equal(f.states.at(-1).card.qrUrl, longQrUrl);
+  }
+  assert.deepEqual(await shortLink(args), { url: 'https://t1.kugou.com/retried' });
+  assert.deepEqual(await shortLink(args), { url: 'https://t1.kugou.com/retried' });
+  assert.equal(f.requests.length, 4);
+  assert.ok(f.requests.every(({ timeoutMs }) => timeoutMs === 3000));
+  assert.equal(f.states.length, 1);
+  assert.equal(f.states[0].card.qrUrl, longQrUrl);
+  assert.deepEqual(f.notices, []);
+});
+
+test('export-image writes the complete padded PNG bytes to the host clipboard', async (t) => {
+  const f = activateHost(t);
+  const encoded =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const result = await f.commands.get('export-image')({
+    dataUrl: `data:image/png;base64,${encoded}`,
+    width: 1536.4,
+    height: 2047.6,
+  });
+  assert.deepEqual(result, { ok: true, width: 1536, height: 2048 });
+  assert.equal(f.imageWrites.length, 1);
+  assert.ok(f.imageWrites[0] instanceof ArrayBuffer);
+  const actual = Buffer.from(f.imageWrites[0]);
+  assert.equal(actual.length, 68);
+  assert.deepEqual(actual, Buffer.from(encoded, 'base64'));
+  assert.equal(actual.subarray(-12).toString('hex'), '0000000049454e44ae426082');
+  assert.deepEqual(f.textWrites, []);
+  assert.deepEqual(f.notices, [{ level: 'success', message: '分享图片已复制，去粘贴吧' }]);
+});
+
+test('export-image rejects malformed Base64 without writing clipboard image bytes', async (t) => {
+  const f = activateHost(t);
+  for (const encoded of ['', 'TQ', 'TW!u', 'TQ=A', 'TQ==AAAA']) {
+    assert.deepEqual(
+      await f.commands.get('export-image')({
+        dataUrl: `data:image/png;base64,${encoded}`,
+        width: 750,
+        height: 1000,
+      }),
+      { ok: false, width: 750, height: 1000 },
+      encoded,
+    );
+  }
+  assert.deepEqual(f.imageWrites, []);
+  assert.equal(f.notices.length, 5);
+  for (const notice of f.notices)
+    assert.deepEqual(notice, { level: 'warning', message: '复制分享图片失败' });
+});
+
+test('export-image rejects decoded payloads over 8 MiB without writing the clipboard', async (t) => {
+  const f = activateHost(t);
+  const encoded = Buffer.alloc(8 * 1024 * 1024 + 1, 0x80).toString('base64');
+  assert.deepEqual(
+    await f.commands.get('export-image')({
+      dataUrl: `data:image/png;base64,${encoded}`,
+      width: 1536,
+      height: 2048,
+    }),
+    { ok: false, width: 1536, height: 2048 },
+  );
+  assert.deepEqual(f.imageWrites, []);
+  assert.deepEqual(f.notices, [{ level: 'warning', message: '复制分享图片失败：图片超过 8 MiB' }]);
+});
+
+test('dispose closes the active dialog, clears the share session and blocks every open entrypoint', async (t) => {
+  const f = activateHost(t);
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  const handle = f.dialogs[0].handle;
+  assert.equal(handle.closeCount, 0);
+  f.dispose();
+  assert.equal(handle.closeCount, 1);
+  f.commands.get('share-current-card')();
+  clickPlayerShare(f);
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.states.length, 1);
+  assert.deepEqual(await f.commands.get('copy-link')(), { ok: false });
+  assert.deepEqual(f.textWrites, []);
+  assert.deepEqual(f.metadataCalls, []);
+  assert.deepEqual(f.notices, []);
+  f.dispose();
+  assert.equal(handle.closeCount, 1);
+});
+
+test('dispose during metadata lookup prevents late state publication and dialog opening', async (t) => {
+  const metadata = pendingOperation();
+  const f = activateHost(t, {
+    track: { hash: HASH, albumAudioId: '77' },
+    metadata: () => metadata.op,
+  });
+  f.commands.get('share-current-card')();
+  assert.equal(f.metadataCalls.length, 1);
+  f.dispose();
+  metadata.resolve([CURRENT_SONG]);
+  await flushShareCommands();
+  clickPlayerShare(f);
+  await flushShareCommands();
+  assert.equal(f.metadataCalls.length, 1);
+  assert.deepEqual(f.states, []);
+  assert.deepEqual(f.dialogs, []);
+  assert.deepEqual(f.notices, []);
+});
+
+test('dispose during showDialog closes the late handle and never reopens it', async (t) => {
+  const dialog = pendingOperation();
+  const f = activateHost(t, { dialogOperation: dialog.op });
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  const handle = f.dialogs[0].handle;
+  f.dispose();
+  assert.equal(handle.closeCount, 0);
+  dialog.resolve(handle);
+  await flushShareCommands();
+  assert.equal(handle.closeCount, 1);
+  f.commands.get('share-current-card')();
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.states.length, 1);
+  assert.deepEqual(f.notices, []);
+});

@@ -37,6 +37,7 @@ Item {
 
     // ---- 导出状态 ----
     property bool busy: false
+    property var exportCard: null
     /** 「复制图片」按钮上显示的阶段文案 */
     property string phase: ''
     /** 舞台尺寸方案（captureLayoutAt 的返回值） */
@@ -82,7 +83,7 @@ Item {
     readonly property real bodyHeight: parent && parent.parent ? parent.parent.height : implicitHeight
 
     readonly property real widePreviewHeight: Math.max(120, page.height - padTop - padBottom)
-    readonly property real widePreviewWidth: Math.max(120, Math.min(previewMaxWidth, Math.floor(widePreviewHeight * cardAspect), page.width - padSide - columnGap - sideMinWidth))
+    readonly property real widePreviewWidth: Math.max(120, Math.min(previewMaxWidth, page.width - padSide - columnGap - sideMinWidth))
 
     implicitHeight: wide ? wideHeight : narrowContent.height + padTop + padBottom
 
@@ -112,24 +113,30 @@ Item {
                 id: preview
 
                 x: root.padSide
-                y: root.padTop + Math.max(0, (root.widePreviewHeight - height) / 2)
+                y: root.padTop
                 width: root.widePreviewWidth
-                height: Math.round(width / root.cardAspect)
+                height: root.widePreviewHeight
 
-                CardShadow {
-                    cornerRadius: 16
-                    offset: Qt.vector2d(0, 10)
-                    blur: 22
-                    color: '#48000000'
-                }
-                RoundedClip {
-                    anchors.fill: parent
-                    radius: 16
+                Item {
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width, Math.floor(parent.height * root.cardAspect))
+                    height: Math.round(width / root.cardAspect)
 
-                    CardSlot {
+                    CardShadow {
+                        cornerRadius: 16
+                        offset: Qt.vector2d(0, 10)
+                        blur: 22
+                        color: '#48000000'
+                    }
+                    RoundedClip {
                         anchors.fill: parent
-                        source: root.wide && root.card ? root.templateUrl(root.template) : ''
-                        card: root.card
+                        radius: 16
+
+                        CardSlot {
+                            anchors.fill: parent
+                            source: root.wide && root.card ? root.templateUrl(root.template) : ''
+                            card: root.card
+                        }
                     }
                 }
             }
@@ -202,16 +209,22 @@ Item {
                 SongLine {
                     width: parent.width
                 }
-                RoundedClip {
-                    width: Math.min(parent.width, root.previewMaxWidth, Math.round(620 * root.cardAspect))
-                    height: Math.round(width / root.cardAspect)
+                Item {
+                    width: Math.min(parent.width, root.previewMaxWidth)
+                    height: Math.min(620, Math.round(width / 0.75))
                     anchors.horizontalCenter: parent.horizontalCenter
-                    radius: 16
 
-                    CardSlot {
-                        anchors.fill: parent
-                        source: !root.wide && root.card ? root.templateUrl(root.template) : ''
-                        card: root.card
+                    RoundedClip {
+                        anchors.centerIn: parent
+                        width: Math.min(parent.width, Math.floor(parent.height * root.cardAspect))
+                        height: Math.round(width / root.cardAspect)
+                        radius: 16
+
+                        CardSlot {
+                            anchors.fill: parent
+                            source: !root.wide && root.card ? root.templateUrl(root.template) : ''
+                            card: root.card
+                        }
                     }
                 }
                 ActionRow {
@@ -234,6 +247,7 @@ Item {
         id: stage
 
         x: root.offscreenX
+        card: root.exportCard
         fit: false
     }
 
@@ -251,7 +265,7 @@ Item {
         onImageLoaded: root.onImageLoaded()
         onPaint: root.paintReadback()
         // 画过图才算回传完成：画布改尺寸、重建时同样会触发 painted，那时图还没画上去
-        onPainted: if (readback.isImageLoaded(root.imageUrl)) root.consumeReadback()
+        onPainted: if (readback.isImageLoaded(root.imageUrl)) Qt.callLater(root.consumeReadback)
     }
 
     Connections {
@@ -351,8 +365,8 @@ Item {
     }
 
     function pixelRatio(): real {
-        var window = root.Window.window
-        return window ? window.effectiveDevicePixelRatio : Screen.devicePixelRatio
+        var ratio = root.Screen.devicePixelRatio
+        return ratio > 0 ? ratio : 1
     }
 
     // ================= 交互 =================
@@ -372,6 +386,7 @@ Item {
     function exportImage(): void {
         if (busy || !card || !template)
             return
+        exportCard = card
         busy = true
         attempt = 0
         ratio = Backend.exportRatio(template.width, template.height)
@@ -392,7 +407,7 @@ Item {
     }
 
     /** 导出图二维码用的短链；拿不到就回退长链 */
-    function fetchShortLink() {
+    function fetchShortLink(): var {
         return new Promise(function (resolve) {
             var session = root.share
             if (!session || !session.hash) {
@@ -411,7 +426,7 @@ Item {
     }
 
     /** 实例化舞台 → 等图片 → 抓图 → 回传，返回图片的 data URL */
-    function captureAndRead() {
+    function captureAndRead(): var {
         return prepareStage()
             .then(function () { return settleStage() })
             .then(function () { return grabStage() })
@@ -419,7 +434,7 @@ Item {
             .then(function (dataUrl) { return acceptImage(dataUrl) })
     }
 
-    function prepareStage() {
+    function prepareStage(): var {
         return new Promise(function (resolve, reject) {
             var item = root.template
             if (!item) {
@@ -444,19 +459,19 @@ Item {
     }
 
     /** 等封面、前景素材等图片就绪，再留几帧让图层、着色器稳定下来 */
-    function settleStage() {
+    function settleStage(): var {
         return delay(50)
             .then(function () {
                 return waitUntil(function () { return stage.pendingImages() === 0 }, 6000, 'timeout')
             })
             .then(null, function () {
                 // 图片迟迟不就绪也照常导出，和预览里看到的一致
-                console.warn('[music-card-share] 舞台图片加载超时，按当前画面导出')
+                console.warn('[music-share-plus] 舞台图片加载超时，按当前画面导出')
             })
             .then(function () { return delay(160) })
     }
 
-    function grabStage() {
+    function grabStage(): var {
         return new Promise(function (resolve, reject) {
             var plan = root.plan
             var captured
@@ -497,7 +512,7 @@ Item {
     }
 
     /** 画布按像素原样加载抓图文件；加载完成由 imageLoaded 接手 */
-    function readBack(captured) {
+    function readBack(captured: var): var {
         return new Promise(function (resolve, reject) {
             var url = String(captured.url || '')
             if (!url) {
@@ -536,8 +551,10 @@ Item {
 
     function consumeReadback(): void {
         var job = readbackJob
-        if (!job || job.done)
+        if (!job || job.done || job.reading)
             return
+        // toDataURL 会同步触发 painted，必须在读取前阻止重入。
+        job.reading = true
         var dataUrl
         try {
             dataUrl = String(readback.toDataURL('image/png'))
@@ -569,7 +586,7 @@ Item {
      * 导出分辨率重来（PNG 字节数大致与像素数成正比），比原版回退成截预览区清晰得多。
      * 仍超出时带 toast 标记抛出，入口把这个原因直接提示给用户。
      */
-    function acceptImage(dataUrl: string) {
+    function acceptImage(dataUrl: string): var {
         var comma = dataUrl.indexOf(',')
         var bytes = Math.floor((comma >= 0 ? dataUrl.length - comma - 1 : dataUrl.length) * 3 / 4)
         if (bytes <= maxImageBytes)
@@ -585,7 +602,7 @@ Item {
         return captureAndRead()
     }
 
-    function sendImage(dataUrl: string) {
+    function sendImage(dataUrl: string): var {
         var plan = root.plan
         return Backend.awaitOperation(root.plugin.executeCommand('export-image', {
             dataUrl: dataUrl,
@@ -614,6 +631,7 @@ Item {
         readbackWatchdog.stop()
         stage.source = ''
         stage.qrUrl = ''
+        exportCard = null
         plan = null
         phase = ''
         busy = false
@@ -623,7 +641,7 @@ Item {
     }
 
     function failExport(error): void {
-        console.warn('[music-card-share] 导出分享图片失败：' + (error && error.message ? error.message : String(error)))
+        console.warn('[music-share-plus] 导出分享图片失败：' + (error && error.message ? error.message : String(error)))
         finishExport()
         // 带提示的原因（如导出图超限）直接给用户看，其余环节的失败用入口的通用提示
         Backend.awaitOperation(root.plugin.executeCommand('export-failed', {
@@ -632,7 +650,7 @@ Item {
     }
 
     /** 每 30 毫秒检查一次，超时按 reason 失败 */
-    function waitUntil(check, timeoutMs: real, reason: string) {
+    function waitUntil(check: var, timeoutMs: real, reason: string): var {
         return new Promise(function (resolve, reject) {
             poll.job = { resolve: resolve, reject: reject }
             poll.check = check
@@ -642,7 +660,7 @@ Item {
         })
     }
 
-    function delay(ms: real) {
+    function delay(ms: real): var {
         return new Promise(function (resolve) {
             once.callback = resolve
             once.interval = ms

@@ -1,4 +1,4 @@
-// 歌曲卡片分享 —— 纯数据函数：模板清单、歌曲数据归一化、链接与文案构造、导出尺寸换算。
+// 音乐分享+ —— 纯数据函数：模板清单、歌曲数据归一化、链接与文案构造、导出尺寸换算。
 // 不依赖 SDK，也不被 QML 直接导入（入口会转出其中几个给分享弹窗用）。
 
 export interface CardTemplate {
@@ -168,7 +168,12 @@ export function parseShortLink(payload: unknown): string {
   if (!payload || typeof payload !== 'object') return '';
   const record = payload as Record<string, unknown>;
   const url = record.data;
-  if (record.code !== 0 || typeof url !== 'string' || !/^https?:\/\//i.test(url)) return '';
+  if (
+    record.code !== 0 ||
+    typeof url !== 'string' ||
+    !/^https?:\/\/[^/?#\s]+(?:[/?#][^\s]*)?$/i.test(url)
+  )
+    return '';
   return url;
 }
 
@@ -229,6 +234,7 @@ export function pickAlbumAudioId(source: unknown): string {
     record.mixSongId,
     record.album_audio_id,
     record.mixsongid,
+    record.audio_id,
   ];
   // 宿主曲目对象把未公开的目录字段收在 data 里
   if (data && typeof data === 'object')
@@ -236,13 +242,21 @@ export function pickAlbumAudioId(source: unknown): string {
       (data as Record<string, unknown>).albumAudioId,
       (data as Record<string, unknown>).album_audio_id,
       (data as Record<string, unknown>).mixsongid,
+      (data as Record<string, unknown>).audio_id,
     );
-  for (const value of candidates) {
-    if (value == null || value === '') continue;
+  const positive = (value: unknown): string => {
+    if (value == null || value === '') return '';
     const num = Number(value);
-    if (Number.isFinite(num) && num > 0) return String(num);
+    return Number.isFinite(num) && num > 0 ? String(num) : '';
+  };
+  for (const value of candidates) {
+    const id = positive(value);
+    if (id) return id;
   }
-  return '';
+  // 曲库行的 id 就是 MixSongID（云盘行也一样），而插件/本地行的 id 带 scheme 前缀，
+  // 只接受纯数字，避免把 UUID 或 plugin_source 当成目录 id。
+  const text = trim(record.id);
+  return /^\d+$/.test(text) && positive(text) ? text : '';
 }
 
 /**
@@ -419,6 +433,7 @@ export function decodeBase64(text: string): ArrayBuffer | null {
       packed = packed * 64 + value;
     }
     const count = Math.min(3, bytes.length - cursor);
+    packed >>>= (3 - count) * 2;
     for (let i = count - 1; i >= 0; i -= 1) {
       bytes[cursor + i] = packed & 0xff;
       packed = Math.floor(packed / 256);

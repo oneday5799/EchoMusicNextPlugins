@@ -41,7 +41,7 @@ Item {
             }
             return { count: count, runs: runs };
         } catch (error) {
-            console.warn('[music-card-share] 二维码生成失败', error);
+            console.warn('[music-share-plus] 二维码生成失败', error);
             return { count: 0, runs: [] };
         }
     }

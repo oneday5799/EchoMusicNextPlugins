@@ -1,8 +1,8 @@
 {
   "format": "echomod",
   "schemaVersion": 1,
-  "id": "music-card-share",
-  "name": "歌曲卡片分享",
+  "id": "music-share-plus",
+  "name": "音乐分享+",
   "version": "1.0.0",
   "description": "把歌曲生成精致的分享卡片：12 种样式，一键复制高清图片与分享链接。",
   "author": "Oneday5799",
@@ -21,7 +21,10 @@
       "kugou.api",
       "net.request",
       "ui.songMenu",
-      "ui.playerbar",
+      "ui.parts",
+      "ui.composition",
+      "ui.transactions",
+      "ui.navigation",
       "ui.dialogs",
       "ui.state",
       "ui.toast",
@@ -29,7 +32,7 @@
       "clipboard.write"
     ]
   },
-  "capabilities": ["kugouApi", "unrestrictedNetwork"],
+  "capabilities": ["kugouApi", "unrestrictedNetwork", "navigation"],
   "contexts": ["main"],
   "tags": ["分享", "卡片", "share"]
 }
