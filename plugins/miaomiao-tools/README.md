@@ -72,13 +72,22 @@
 ## 速刷模式
 
 设置里只控制「播放页右侧是否出现速刷按钮」；按钮本身是会话内开关（不持久化，重启后默认退出），
-样式与宿主播放页右侧「译」「音」按钮同款（36×36 `EchoSoftButton`、白色调配色、「刷」字文本按钮），
-与工具条同列排在工具条内容下方，激活态用强调色区分。
+样式与宿主播放页右侧「译」「音」按钮同款（36×36 `EchoSoftButton`、「刷」字文本按钮）。
+通过 `lyricOffsetAction-0` + `position: after` 直接插入宿主 `PlaybackLyricTools`（参照 apple-music-style），
+与宿主按钮共享列布局、`EchoUiPartPalette`、`opacity` / `enabled` 显隐及 200ms 自动隐藏；
+组件自身的 `visible` 只表示设置开关，激活态用强调色区分，不阻止工具栏自动隐藏。
 
 点击进入速刷后：
 
-- 高潮数据来自 `kugou.request('songClimax', { hash })`（毫秒区间，与宿主进度条上的高潮标记
-  同源），按 hash 缓存最近 32 首；
+- 高潮数据来自宿主只读模型 `ctx.player.climax`（与宿主进度条上的高潮标记同源）；
+  在 `requires.features` 声明 `playback.climax`，不再调用 `kugou.request('songClimax', ...)`，
+  读取高潮本身也不需要 `kugouApi`；
+- 每行 `start/end` 是宿主归一化后的 0–1 比例，不是毫秒；乘以 `climaxchange` 回调快照或
+  当前播放快照的 `durationMs` 可换算时间。`start===end` 表示单点；速刷只选择有正时长的
+  高潮区间。无数据时 `count` 为 0，越界 `row(i)` 返回空对象，该曲目按正常方式播放；
+- `climaxchange` 在标记异步到达、时长变化使标记重新归一化、切歌、账号会话变化或切到 MV
+  音源清空数据时发出；即使数量不变，内容变化也通知，内容未变不重复通知。播放进度判定仍随
+  `timeupdate` 采样；QML 也可直接使用 `climax` 模型或监听 `climax.changed`；
 - 换歌或开启速刷时，若当前位置还没进高潮，跳到所选高潮段的起点。曲目绑定按曲目身份
   （`track.id`，为空时用 hash 兜底）逐拍与实时快照核对——宿主 `clock.trackSeq` 恒为 "0"
   （`PlaybackService::m_sequence` 从不自增），不能用于区分曲目；
@@ -88,8 +97,7 @@
 - 播放到高潮结束标记点后调用 `player.next()` 切下一首，同一次高潮只触发一次；回到高潮
   起点之前（单曲循环重播、手动回退）会重新允许跳转与切歌；
 - 多段高潮取起点最早的一段（对齐宿主进度条上第一组标记，即通常意义的副歌）；区间超出曲目
-  时长时截断到时长；拿不到高潮数据（未知 hash 返回 `[{}]`、拉取失败）的曲目按正常方式播放，
-  10s 节流重试。
+  时长时截断到时长；
 
 已知局限：切歌走宿主 `next()`，播放模式（单曲循环/随机）仍由宿主决定；提前切歌不触发
 「完播经验」的完播判定（正常播完才有）。
@@ -123,10 +131,10 @@
 
 ## 兼容性
 
-- `requires.hostVersion: >=0.1.10`（完播经验依赖新版会员字段与 `userGradeInfo.listening_speed`），
-  `sdkVersion: >=1.0.0 <2.0.0`。
-- 需要 `kugouApi` 能力（会员档位与 `songMv`/`videoUrl`）与 `audioSource` 能力（MV 音频解析器）；
-  未登录时按无 VIP 计算，MV音频不可用。
+- `requires.hostVersion: >=0.1.12`（完播经验依赖新版会员字段与 `userGradeInfo.listening_speed`；
+  速刷依赖 `playback.climax` 与 `climaxchange`），`sdkVersion: >=1.0.0 <2.0.0`。
+- 插件整体需要 `kugouApi` 能力（会员档位与 `songMv`/`videoUrl`）与 `audioSource` 能力（MV 音频解析器）；
+  高潮标记本身无需额外授权。未登录时按无 VIP 计算，MV音频不可用。
 - 所有开关状态通过 `ctx.io` 持久化，重启后恢复。
 - 停用再启用会重置会话内状态（当前曲目、点击去重窗口、节流时间戳），会员请求以启用轮次
   校验，旧请求的回调不会写入新会话的缓存。

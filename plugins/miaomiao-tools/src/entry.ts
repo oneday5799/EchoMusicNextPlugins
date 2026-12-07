@@ -30,14 +30,12 @@ import {
   type VipCache,
 } from './settings';
 import {
-  SPEEDRUN_CACHE_LIMIT,
   SPEEDRUN_SEEK_ATTEMPTS,
   SPEEDRUN_SEEK_RETRY_MS,
-  parseClimaxSegments,
+  climaxSegmentsFromModel,
   pickSpeedInterval,
   shouldJumpToStart,
   shouldSkipClimax,
-  type SpeedInterval,
 } from './speedrun';
 import { collectMvHashes, pickMvVideo, usableMvUrls, type MvVideo } from './mv';
 
@@ -71,22 +69,14 @@ let previewTickAt = 0;
 
 /** 速刷模式的会话内开关：只在播放页按钮上切换，不持久化，重启后默认关闭。 */
 let speedrunActive = false;
-/** 速刷数据缓存：hash → 高潮区间列表（空数组表示该曲目没有高潮数据）；可跨启用轮次复用。 */
-const climaxCache = new Map<string, SpeedInterval[]>();
-/** 在途的 songClimax 拉取，按 hash 去重；不同曲目并发互不阻塞，避免快速切歌时新歌等满重试节流。 */
-const climaxPending = new Set<string>();
 
 interface SpeedTrack {
   /** 绑定曲目的身份（track.id，空时用 hash 兜底）；跨歌换绑靠它与实时快照比对。 */
   identity: string;
-  hash: string;
-  segments: SpeedInterval[];
   /** 起播跳转已尝试的次数；加载期不发起 seek 也不消耗预算，起播后按节流重试。 */
   seekAttempts: number;
   lastSeekAt: number;
   skipped: boolean;
-  /** 本曲目高潮数据的最近一次拉取时间，失败重试按它节流。 */
-  lastFetchAt: number;
 }
 
 let speedTrack: SpeedTrack | null = null;
@@ -309,24 +299,27 @@ const statePayload = (ctx: EchoPluginContext): Record<string, JsonValue> => ({
   vipSpeedSource: effectiveSpeed.source,
 });
 
-const currentTrackIdentity = (ctx: EchoPluginContext): string => trackIdentity(ctx.player.snapshot);
+const currentTrackIdentity = (ctx: EchoPluginContext, snapshot?: PlaybackSnapshot | null): string =>
+  trackIdentity(snapshot ?? ctx.player.snapshot);
 
-/** 用「当前」曲目时长从缓存的区间列表里挑出本曲目实际使用的高潮段。 */
-const pickedSegment = (ctx: EchoPluginContext, track: SpeedTrack): SpeedInterval | null => {
-  const durationMs = Number(ctx.player.snapshot?.durationMs);
-  return pickSpeedInterval(track.segments, Number.isFinite(durationMs) ? durationMs : 0);
+/** 从宿主 read-only 高潮模型读取当前曲目标记，并按事件/实时时长换算。 */
+const pickedSegment = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot | null) => {
+  const snapshot = eventSnapshot ?? ctx.player.snapshot;
+  const reportedDurationMs = Number(snapshot?.durationMs);
+  const durationMs = Number.isFinite(reportedDurationMs) ? reportedDurationMs : 0;
+  return pickSpeedInterval(climaxSegmentsFromModel(ctx.player.climax, durationMs), durationMs);
 };
 
-const jumpToClimaxStart = (ctx: EchoPluginContext): void => {
+const jumpToClimaxStart = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot): void => {
   const track = speedTrack;
   if (!track || !speedrunActive || disposed) return;
-  const snapshot = ctx.player.snapshot;
+  const snapshot = eventSnapshot ?? ctx.player.snapshot;
   if (!snapshot || !snapshot.hasTrack) return;
-  if (currentTrackIdentity(ctx) !== track.identity) return;
+  if (currentTrackIdentity(ctx, snapshot) !== track.identity) return;
   // 加载期宿主会静默丢弃 seek（PlaybackService::seek 在 m_loading 时直接返回），
   // 此时既不发起也不消耗重试预算，等起播后的 timeupdate 再试。
   if (snapshot.loading || snapshot.displayState === 'loading') return;
-  const segment = pickedSegment(ctx, track);
+  const segment = pickedSegment(ctx, snapshot);
   if (!segment) return;
   const position = Number(snapshot.positionMs);
   if (!shouldJumpToStart(Number.isFinite(position) ? position : -1, segment)) return;
@@ -338,61 +331,26 @@ const jumpToClimaxStart = (ctx: EchoPluginContext): void => {
   );
 };
 
-const fetchClimax = (ctx: EchoPluginContext, hash: string): void => {
-  if (disposed || climaxPending.has(hash) || !ctx.active) return;
-  const round = generation;
-  climaxPending.add(hash);
-  const request = awaitOperation(ctx.kugou.request('songClimax', { hash }))
-    .then((response) => {
-      if (round !== generation || disposed) return;
-      const segments = parseClimaxSegments(response);
-      // Map 保持插入序，超限时淘汰最旧的 hash。
-      climaxCache.delete(hash);
-      climaxCache.set(hash, segments);
-      while (climaxCache.size > SPEEDRUN_CACHE_LIMIT) {
-        const oldest = climaxCache.keys().next().value;
-        if (oldest === undefined) break;
-        climaxCache.delete(oldest);
-      }
-      if (speedTrack && speedTrack.hash === hash) {
-        speedTrack.segments = segments;
-        jumpToClimaxStart(ctx);
-      }
-      return undefined;
-    })
-    .then(
-      () => undefined,
-      () => undefined,
-    );
-  void request.then(() => {
-    climaxPending.delete(hash);
-  });
-};
-
-const beginSpeedTrack = (ctx: EchoPluginContext): void => {
+const beginSpeedTrack = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot): void => {
   speedTrack = null;
   if (!speedrunActive || disposed || !ctx.active) return;
-  const snapshot = ctx.player.snapshot;
-  const hash = String(snapshot?.track?.hash ?? '');
-  if (!snapshot || !snapshot.hasTrack || !/^[0-9a-fA-F]{32}$/.test(hash)) return;
+  const snapshot = eventSnapshot ?? ctx.player.snapshot;
+  if (!snapshot || !snapshot.hasTrack) return;
   speedTrack = {
     identity: trackIdentity(snapshot),
-    hash,
-    segments: climaxCache.get(hash) ?? [],
     seekAttempts: 0,
     lastSeekAt: 0,
     skipped: false,
-    lastFetchAt: Date.now(),
   };
-  if (speedTrack.segments.length > 0) jumpToClimaxStart(ctx);
-  else fetchClimax(ctx, hash);
+  jumpToClimaxStart(ctx, snapshot);
 };
 
-const runSpeedTick = (ctx: EchoPluginContext): void => {
+const runSpeedTick = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot): void => {
   if (!speedrunActive || disposed) return;
   // MV 音频与录音室音轨时长/时间轴不同：MV 绑定期间暂停速刷的跳转与切歌判定。
   if (mvBindingActive(ctx)) return;
-  const identity = currentTrackIdentity(ctx);
+  const snapshot = eventSnapshot ?? ctx.player.snapshot;
+  const identity = currentTrackIdentity(ctx, snapshot);
   if (!identity) {
     speedTrack = null;
     return;
@@ -400,26 +358,13 @@ const runSpeedTick = (ctx: EchoPluginContext): void => {
   // 绑定与实时快照按曲目身份逐拍核对：trackchange 时序再怎么飘，
   // 最迟到下一次 timeupdate 也会换绑到当前曲目。
   if (!speedTrack || speedTrack.identity !== identity) {
-    beginSpeedTrack(ctx);
+    beginSpeedTrack(ctx, snapshot);
     return;
   }
   const track = speedTrack;
-  if (track.segments.length === 0) {
-    // 数据拉取失败时按 10s 节流重试；确认过没有高潮数据的曲目不再重试。
-    if (
-      !climaxCache.has(track.hash) &&
-      !climaxPending.has(track.hash) &&
-      Date.now() - track.lastFetchAt >= 10000
-    ) {
-      track.lastFetchAt = Date.now();
-      fetchClimax(ctx, track.hash);
-    }
-    return;
-  }
-  const snapshot = ctx.player.snapshot;
   const position = Number(snapshot?.positionMs);
   const finitePosition = Number.isFinite(position) ? position : -1;
-  const segment = pickedSegment(ctx, track);
+  const segment = pickedSegment(ctx, snapshot);
   if (!segment) return;
   if (shouldJumpToStart(finitePosition, segment)) {
     // 回到高潮起点之前（单曲循环重播 / 手动回退）：重新允许跳转与切歌。
@@ -434,7 +379,7 @@ const runSpeedTick = (ctx: EchoPluginContext): void => {
     shouldJumpToStart(finitePosition, segment) &&
     Date.now() - track.lastSeekAt >= SPEEDRUN_SEEK_RETRY_MS
   ) {
-    jumpToClimaxStart(ctx);
+    jumpToClimaxStart(ctx, snapshot);
     return;
   }
   if (!track.skipped && shouldSkipClimax(finitePosition, segment)) {
@@ -616,7 +561,7 @@ export function activate(ctx: EchoPluginContext) {
   activeTrack = null;
   lastActivated = { key: '', at: 0 };
   previewTickAt = 0;
-  // 速刷是会话内开关：重新启用后回到未激活态；hash 键的高潮缓存可复用。
+  // 速刷是会话内开关：重新启用后回到未激活态；宿主高潮模型始终是唯一数据源。
   speedrunActive = false;
   speedTrack = null;
   return Promise.all([
@@ -691,11 +636,12 @@ export function activate(ctx: EchoPluginContext) {
 
     const speedrunContribution = ctx.ui.parts.contribute(
       'speed-run',
-      { role: 'playback.page' },
+      { key: 'lyricOffsetAction-0', surface: 'playback' },
       {
         operation: 'insert',
-        position: 'foreground',
+        position: 'after',
         component: 'qml/SpeedRun.qml',
+        layout: { preferredWidth: 36, preferredHeight: 36 },
       },
     );
     if (!speedrunContribution) throw new Error(ctx.ui.parts.errorMessage);
@@ -750,9 +696,9 @@ export function activate(ctx: EchoPluginContext) {
     ctx.player.on(
       'miaomiao-preview',
       'timeupdate',
-      () => {
+      (snapshot) => {
         syncMvBinding(ctx);
-        runSpeedTick(ctx);
+        runSpeedTick(ctx, snapshot);
         if (!desired.nextPreview || !activeTrack) return;
         showPreview(ctx);
       },
@@ -762,14 +708,25 @@ export function activate(ctx: EchoPluginContext) {
     ctx.player.on(
       'miaomiao-track',
       'trackchange',
-      () => {
+      (snapshot) => {
         rememberTrack(ctx);
         syncMvBinding(ctx);
-        beginSpeedTrack(ctx);
+        beginSpeedTrack(ctx, snapshot);
         // 每首歌检查一次会员缓存是否过期；10 分钟 TTL 内直接复用。
         loadVipDetail(ctx);
       },
       true,
+    );
+
+    // 高潮标记异步到达、时长重新归一化、换歌/会话/MV 变化都以此通知为准；
+    // 即使 count 不变，宿主也会在内容变化时发出 climaxchange。
+    ctx.player.on(
+      'miaomiao-climax',
+      'climaxchange',
+      (snapshot) => {
+        runSpeedTick(ctx, snapshot);
+      },
+      false,
     );
 
     ctx.player.on(
@@ -815,10 +772,9 @@ export function deactivate() {
   effectiveSpeed = UNKNOWN_SPEED;
   activeTrack = null;
   previewTickAt = 0;
-  // 速刷是会话内状态；在途的高潮请求回调会因 generation/disposed 校验自行作废。
+  // 速刷是会话内状态；高潮模型由宿主维护，插件不保留自己的缓存或在途请求。
   speedrunActive = false;
   speedTrack = null;
-  climaxPending.clear();
   // MV音频绑定同样是会话内状态；解析器随作用域销毁一并失效。
   mvBinding = null;
 }

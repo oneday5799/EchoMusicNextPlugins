@@ -1,7 +1,7 @@
 /**
  * 速刷模式的纯决策逻辑（供单测与 entry 使用）。
- * 高潮数据来自 kugou.request('songClimax', { hash })，返回毫秒区间数组；
- * entry 据此决定起播跳转点与切歌时机，QML 按钮只负责开关展示。
+ * 高潮数据来自宿主 ctx.player.climax；每行 start/end 是归一化 0–1 比例，
+ * entry 乘以当前 durationMs 后交给毫秒区间判定，QML 按钮只负责开关展示。
  */
 
 /** 一段高潮区间（毫秒）。 */
@@ -10,42 +10,34 @@ export interface SpeedInterval {
   readonly endMs: number;
 }
 
-/** 高潮缓存条数上限；按 hash 缓存，够覆盖一次连续听歌的曲目量。 */
-export const SPEEDRUN_CACHE_LIMIT = 32;
+/** 宿主 read-only 模型的结构子集。 */
+export interface ClimaxModel {
+  readonly count: number;
+  row(index: number): Record<string, unknown>;
+}
 
-const toMs = (value: unknown): number | null => {
-  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
-  if (typeof value === 'string' && value.trim() !== '' && /^\d+$/.test(value.trim()))
-    return Number(value.trim());
-  return null;
-};
-
-const readItem = (item: unknown): SpeedInterval | null => {
-  if (!item || typeof item !== 'object') return null;
-  const record = item as Record<string, unknown>;
-  const start = toMs(record.start_ms ?? record.startMs ?? record.start_time);
-  const end = toMs(record.end_ms ?? record.endMs ?? record.end_time);
-  if (start === null || end === null || end <= start) return null;
-  return { startMs: start, endMs: end };
+const fraction = (value: unknown): number | null => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.min(1, Math.max(0, value));
 };
 
 /**
- * 解析 songClimax 响应：裸数组或 { data: [...] } 皆可，字段兼容
- * start_ms/end_ms 与 start_time/end_time，毫秒数字或纯数字字符串。
- * 无法解析或没有有效区间时返回空数组（该曲目按无高潮处理）。
+ * 把宿主归一化的高潮标记换算成毫秒区间。
+ * `start===end` 的单点会原样保留；是否可用于速刷由 pickSpeedInterval 决定。
  */
-export const parseClimaxSegments = (response: unknown): SpeedInterval[] => {
-  let list: unknown[] = [];
-  if (Array.isArray(response)) {
-    list = response;
-  } else if (response && typeof response === 'object') {
-    const data = (response as Record<string, unknown>).data;
-    if (Array.isArray(data)) list = data;
-  }
+export const climaxSegmentsFromModel = (
+  model: ClimaxModel | null | undefined,
+  durationMs: number,
+): SpeedInterval[] => {
+  if (!model || !Number.isFinite(durationMs) || durationMs <= 0) return [];
+  const count = Number.isFinite(model.count) ? Math.max(0, Math.floor(model.count)) : 0;
   const result: SpeedInterval[] = [];
-  for (const item of list) {
-    const interval = readItem(item);
-    if (interval) result.push(interval);
+  for (let index = 0; index < count; index += 1) {
+    const row = model.row(index) || {};
+    const start = fraction(row.start);
+    const end = fraction(row.end);
+    if (start === null || end === null) continue;
+    result.push({ startMs: start * durationMs, endMs: end * durationMs });
   }
   return result;
 };
@@ -53,7 +45,7 @@ export const parseClimaxSegments = (response: unknown): SpeedInterval[] => {
 /**
  * 从候选区间中挑出本曲目使用的「高潮段」：取起点最早的一段（与宿主进度条上
  * 第一组高潮标记对齐，即通常意义的「副歌」）。判定始终使用**当前**曲目时长：
- * 拉取响应时曲目可能尚未加载完，时长还不可信。
+ * 宿主标记异步到达或时长变化时会重新归一化，必须按实时 durationMs 换算。
  * 与宿主 PlaybackClimaxModel 一致：start <= 0 或 start >= 时长的区间丢弃；
  * 结束点超出时长时截断到时长；没有可用区间返回 null（不跳转、不提前切歌）。
  */
@@ -63,6 +55,7 @@ export const pickSpeedInterval = (
 ): SpeedInterval | null => {
   let best: SpeedInterval | null = null;
   for (const segment of segments) {
+    if (segment.endMs <= segment.startMs) continue;
     if (segment.startMs <= 0) continue;
     if (durationMs > 0 && segment.startMs >= durationMs) continue;
     if (!best || segment.startMs < best.startMs) best = segment;

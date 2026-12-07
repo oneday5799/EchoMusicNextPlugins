@@ -19,7 +19,7 @@ import {
   toArray,
 } from '../plugins/miaomiao-tools/src/settings.ts';
 import {
-  parseClimaxSegments,
+  climaxSegmentsFromModel,
   pickSpeedInterval,
   shouldJumpToStart,
   shouldSkipClimax,
@@ -434,23 +434,27 @@ test('settings expose the speedrun switch and normalize strictly', () => {
   assert.equal(normalizeSettings({}).speedrun, false);
 });
 
-test('climax segments parse from arrays, wrappers and string units', () => {
-  // songClimax 约定输出：毫秒区间数组。
-  assert.deepEqual(parseClimaxSegments([{ start_ms: 61000, end_ms: 92000 }]), [
+test('host climax markers convert normalized fractions against live duration', () => {
+  const model = (rows) => ({
+    count: rows.length,
+    row: (index) => rows[index] ?? {},
+  });
+  // 宿主输出 0–1 比例；乘回调/实时快照的 durationMs 得到毫秒。
+  assert.deepEqual(climaxSegmentsFromModel(model([{ start: 0.61, end: 0.92 }]), 100000), [
     { startMs: 61000, endMs: 92000 },
   ]);
-  // 字符串毫秒与 start_time/end_time 字段名同样接受。
-  assert.deepEqual(parseClimaxSegments([{ start_time: '60000', end_time: '90000' }]), [
-    { startMs: 60000, endMs: 90000 },
+  // start===end 表示单点，不在模型读取层丢弃。
+  assert.deepEqual(climaxSegmentsFromModel(model([{ start: 0.5, end: 0.5 }]), 60000), [
+    { startMs: 30000, endMs: 30000 },
   ]);
-  assert.deepEqual(parseClimaxSegments({ data: [{ start_ms: 1, end_ms: 2 }] }), [
-    { startMs: 1, endMs: 2 },
-  ]);
-  // 未知 hash 返回 [{}]：解析成空数组，按无高潮处理。
-  assert.deepEqual(parseClimaxSegments([{}]), []);
-  assert.deepEqual(parseClimaxSegments(null), []);
-  assert.deepEqual(parseClimaxSegments([{ start_ms: 5, end_ms: 5 }]), []);
-  assert.deepEqual(parseClimaxSegments([{ start_ms: 9, end_ms: 2 }]), []);
+  // 无数据 count=0、越界 row={} 或缺字段：按无高潮处理。
+  assert.deepEqual(climaxSegmentsFromModel(model([]), 60000), []);
+  assert.deepEqual(climaxSegmentsFromModel(model([{}]), 60000), []);
+  assert.deepEqual(climaxSegmentsFromModel(null, 60000), []);
+  assert.deepEqual(climaxSegmentsFromModel(model([{ start: 0.5, end: 0.5 }]), 0), []);
+  // 越界访问返回空对象；读取层只转换宿主已归一化的合法行。
+  const shortModel = { count: 1, row: () => ({}) };
+  assert.deepEqual(climaxSegmentsFromModel(shortModel, 60000), []);
 });
 
 test('pickSpeedInterval keeps the earliest segment and validates against the live duration', () => {
@@ -480,6 +484,18 @@ test('pickSpeedInterval keeps the earliest segment and validates against the liv
   });
   assert.equal(pickSpeedInterval([{ startMs: 150000, endMs: 180000 }], 100000), null);
   assert.equal(pickSpeedInterval([{ startMs: 0, endMs: 5000 }], 0), null);
+  assert.equal(pickSpeedInterval([{ startMs: 30000, endMs: 30000 }], 60000), null);
+  // 无效早期标记不能挡住后面的可用高潮段。
+  assert.deepEqual(
+    pickSpeedInterval(
+      [
+        { startMs: 5000, endMs: 4000 },
+        { startMs: 10000, endMs: 20000 },
+      ],
+      60000,
+    ),
+    { startMs: 10000, endMs: 20000 },
+  );
   assert.equal(pickSpeedInterval([], 60000), null);
 });
 
