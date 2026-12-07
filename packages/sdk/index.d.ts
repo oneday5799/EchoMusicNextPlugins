@@ -306,6 +306,8 @@ declare module 'echo:plugin-sdk' {
     readonly lyrics: LyricsInfo;
   }
   export type PlaybackEvent =
+    | 'climaxchange'
+    | 'favoritechange'
     | 'trackchange'
     | 'statechange'
     | 'play'
@@ -1008,6 +1010,9 @@ declare module 'echo:plugin-sdk' {
   }
   export interface EchoPluginReadModel {
     readonly __qtListModel: unique symbol;
+    readonly count: number;
+    /** Rows are ready to read when this signal fires, including same-count updates. */
+    readonly changed: QtSignal;
     row(index: number): Record<string, JsonValue>;
   }
   export type AudioSourceStage =
@@ -1241,6 +1246,10 @@ declare module 'echo:plugin-sdk' {
     readonly speed: number;
     readonly queue: EchoPluginReadModel;
     readonly lyrics: EchoPluginReadModel;
+    /** Host progress markers. row(i) has start/end fractions in [0, 1];
+     * start === end represents a point. No kugouApi capability is needed.
+     * Observe climax.changed or player.on(..., 'climaxchange', ...). */
+    readonly climax: EchoPluginReadModel;
     readonly changed: QtSignal;
     readonly positionChanged: QtSignal;
     play(): EchoPluginOperation;
