@@ -213,6 +213,65 @@ test('sharer name is used for kugou concept/standard + EchoMusic share text', ()
   assert.ok(shareTextForStyle(song, 'echomusic-web').startsWith('xxx 给你分享了歌曲「迷迭香」'));
 });
 
+test('分享用户名 setting defaults on and applies to every share style', async (t) => {
+  const f = activateHost(t, {
+    metadata(name) {
+      if (name === 'userDetail') return operation({ nickname: 'Kugou昵称' });
+      return operation([]);
+    },
+  });
+  const copy = f.commands.get('copy-link');
+  const setShareUsername = f.commands.get('set-share-username');
+  const styles = ['echomusicnext-web', 'echomusic-web', 'kugou-standard', 'kugou-concept'];
+
+  await flushShareCommands();
+  assert.deepEqual(f.settingsComponents, ['qml/Settings.qml']);
+  assert.notEqual(f.states.at(-1)?.shareUsername, false);
+
+  const [, definition] = [...f.menus.entries()][0];
+  definition.onSelect({ track: { ...CURRENT_SONG } });
+  await flushShareCommands();
+  for (const style of styles) {
+    await copy({ style });
+    assert.ok(f.textWrites.at(-1).startsWith('Kugou昵称'), style);
+  }
+
+  const userDetailCalls = f.metadataCalls.filter((call) => call.name === 'userDetail').length;
+  assert.equal(await setShareUsername({ enabled: false }), false);
+  assert.equal(f.ioStore.get('share-username'), false);
+  assert.equal(f.states.at(-1).shareUsername, false);
+  for (const style of styles) {
+    await copy({ style });
+    assert.ok(f.textWrites.at(-1).startsWith('EchoMusicNext用户'), style);
+  }
+  assert.ok(!f.textWrites.at(-1).startsWith('Kugou昵称'));
+  assert.equal(
+    f.metadataCalls.filter((call) => call.name === 'userDetail').length,
+    userDetailCalls,
+  );
+
+  assert.equal(await setShareUsername({ enabled: true }), true);
+  assert.equal(f.ioStore.get('share-username'), true);
+  await copy({ style: 'kugou-standard' });
+  assert.ok(f.textWrites.at(-1).startsWith('Kugou昵称'));
+});
+
+test('分享用户名 restores saved disabled setting; missing value defaults on', async (t) => {
+  const disabled = activateHost(t, { ioValues: { 'share-username': false } });
+  await flushShareCommands();
+  assert.equal(disabled.states.at(-1).shareUsername, false);
+
+  const defaultOn = activateHost(t);
+  await flushShareCommands();
+  assert.notEqual(defaultOn.states.at(-1)?.shareUsername, false);
+  assert.ok(
+    readFileSync(
+      new URL('../plugins/music-share-plus/qml/Settings.qml', import.meta.url),
+      'utf8',
+    ).includes('checked: settingsRoot.s.shareUsername !== false'),
+  );
+});
+
 test('share link styles expose ids, names and a current default', () => {
   assert.deepEqual(
     SHARE_LINK_STYLES.map((style) => style.id),
@@ -921,6 +980,7 @@ function activateHost(
   const disposers = [];
   const models = [];
   const batches = [];
+  const settingsComponents = [];
   const observers = [];
   const playerObservers = [];
   const routeObservers = [];
@@ -931,6 +991,7 @@ function activateHost(
     (!selector.key || selector.key === part.key) &&
     (!selector.role || selector.role === part.role) &&
     (!selector.ancestor || selector.ancestor.key === part.ancestorKey);
+  let uiState = {};
   const registration = () => ({
     active: true,
     activeChanged: hostSignal(),
@@ -967,6 +1028,11 @@ function activateHost(
       return handle;
     },
     ui: {
+      state: uiState,
+      registerSettings(component) {
+        settingsComponents.push(component);
+        return registration();
+      },
       navigation: {
         read: () => operation(route),
         observe(id, callback) {
@@ -997,7 +1063,11 @@ function activateHost(
           return handle;
         },
       },
-      setState: (state) => states.push(state),
+      setState(state) {
+        states.push(state);
+        uiState = state;
+        this.state = state;
+      },
       registerSongMenuItem(id, definition) {
         const handle = registration();
         menus.set(id, definition);
@@ -1067,6 +1137,7 @@ function activateHost(
     ioWrites,
     models,
     batches,
+    settingsComponents,
     observers,
     emitPart(part, type = 'added') {
       if (type === 'added') parts.push(part);
@@ -1307,6 +1378,7 @@ test('activate registers native-entry commands without opening a dialog', (t) =>
     'export-image',
     'select-share-link-style',
     'select-template',
+    'set-share-username',
     'share-current-card',
     'share-entry',
     'short-link',

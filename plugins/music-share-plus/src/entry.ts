@@ -43,13 +43,15 @@ export { awaitOperation } from 'echo:plugin-sdk';
 export { captureLayout, captureLayoutAt, exportRatio } from './cardData.ts';
 
 // 与 manifest.version 同步（宿主上下文不暴露 manifest）
-const PLUGIN_VERSION = '1.0.0';
+const PLUGIN_VERSION = '1.0.1';
 /** 宿主剪贴板图片上限 */
 const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
 /** 播放队列可能很长，按页查找 */
 const QUEUE_PAGE_SIZE = 500;
 /** sharesong.php 单次签发请求超时（毫秒）；失败后 `shareUrlForStyle` / `buildKugou*Text` 回退长链 */
 const KUGOU_CHAIN_TIMEOUT_MS = 5000;
+/** 分享文案用户名开关关闭时使用的分享者。 */
+const SHARE_USERNAME_DISABLED = 'EchoMusicNext用户';
 
 interface ShareEntry {
   part: EchoUiPartRef;
@@ -153,11 +155,18 @@ function kugouCacheKey(session: ShareSession): string {
 
 export function activate(ctx: EchoPluginContext) {
   let disposed = false;
+
+  // 插件设置页：分享文案是否使用真实用户名；默认开启，状态由 host private storage 持久化。
+  ctx.ui.registerSettings('qml/Settings.qml');
   let dialogHandle: EchoPluginDialog | null = null;
   let dialogActive = false;
   let dialogOpening = false;
   let session: ShareSession | null = null;
   let selectedTemplateId = DEFAULT_TEMPLATE_ID;
+  /** 分享文案使用真实用户名；首次安装默认开启。 */
+  let shareUsername = true;
+  // 恢复存储是异步的；用户已手动改过就不再被回填覆盖
+  let shareUsernameTouched = false;
   // 分享链接输出格式：首次安装默认 EchoMusicNext；之后从宿主私有存储恢复上次设置
   let selectedShareLinkStyle: ShareLinkStyle = DEFAULT_SHARE_LINK_STYLE;
   // 恢复存储是异步的；用户已手动改过就不再被回填覆盖
@@ -171,6 +180,8 @@ export function activate(ctx: EchoPluginContext) {
   let kugouIdentity: KugouDeviceIdentity | null = null;
   let kugouIdentityLoading: Promise<KugouDeviceIdentity> | null = null;
 
+  /** 宿主私有存储键：分享文案用户名开关；默认开启。 */
+  const SHARE_USERNAME_KEY = 'share-username';
   /** 宿主私有存储键：记住用户选择的分享链接格式。 */
   const SHARE_LINK_STYLE_KEY = 'share-link-style';
   /** 宿主私有存储键：酷狗短链的设备标识（mid/dfid/uuid）。 */
@@ -188,7 +199,22 @@ export function activate(ctx: EchoPluginContext) {
     return style === KUGOU_CONCEPT_STYLE ? kugouConceptCache : kugouChainCache;
   }
 
-  // ---------- 分享链接格式持久化 ----------
+  // ---------- 设置持久化 ----------
+
+  /** 启动时恢复分享用户名开关；仅已保存 `false` 时关闭，缺省 / 非法值保持默认开启。 */
+  async function restoreShareUsername(): Promise<void> {
+    try {
+      const saved = await awaitOperation(ctx.io.readValue(SHARE_USERNAME_KEY));
+      if (disposed || shareUsernameTouched) return;
+      shareUsername = saved !== false;
+      if (session) {
+        session.sharer = await sharerName();
+        publish();
+      } else if (!shareUsername) publishSettings();
+    } catch (error) {
+      console.warn('[music-share-plus] 读取分享用户名设置失败：' + errorText(error));
+    }
+  }
 
   /** 启动时从宿主私有存储恢复上次选择；无记录 / 非法 / 已移除的格式保持首次安装默认。 */
   async function restoreShareLinkStyle(): Promise<void> {
@@ -215,6 +241,12 @@ export function activate(ctx: EchoPluginContext) {
 
   // ---------- 状态发布 ----------
 
+  /** `setState` 为整体替换；设置页可在无分享 session 时也能读写开关。 */
+  function publishSettings(): void {
+    if (disposed) return;
+    ctx.ui.setState({ ...(ctx.ui.state || {}), shareUsername });
+  }
+
   function publish(style: ShareLinkStyle = selectedShareLinkStyle): void {
     if (disposed || !session) return;
     session.share = shareFor(session, style, kugouCacheFor(style));
@@ -225,6 +257,7 @@ export function activate(ctx: EchoPluginContext) {
       linkStyle: selectedShareLinkStyle,
       card: { ...session.card },
       share: { ...session.share },
+      shareUsername,
       version: PLUGIN_VERSION,
     });
   }
@@ -286,8 +319,9 @@ export function activate(ctx: EchoPluginContext) {
     return mergeSong(base, toCardSong(preferred));
   }
 
-  /** 当前 kugou/EchoMusic 登录用户名；取不到时 `formatShareText`. `EchoMusic`. */
+  /** 分享用户名开关开启时取 Kugou 昵称；关闭时使用固定分享者。 */
   async function sharerName(): Promise<string> {
+    if (!shareUsername) return SHARE_USERNAME_DISABLED;
     try {
       const profile = (await awaitOperation(ctx.kugou.request('userDetail', {}))) as {
         nickname?: unknown;
@@ -408,6 +442,25 @@ export function activate(ctx: EchoPluginContext) {
     const template = findTemplate(args?.id);
     if (template) selectedTemplateId = template.id;
     return selectedTemplateId;
+  });
+
+  // 插件设置页：分享文案用户名开关
+  ctx.registerCommand('set-share-username', async (args) => {
+    if (disposed) return shareUsername;
+    shareUsernameTouched = true;
+    shareUsername = args?.enabled === true;
+
+    if (session) {
+      session.sharer = await sharerName();
+      publish();
+    } else publishSettings();
+
+    try {
+      await awaitOperation(ctx.io.writeValue(SHARE_USERNAME_KEY, shareUsername));
+    } catch (error) {
+      console.warn('[music-share-plus] 保存分享用户名设置失败：' + errorText(error));
+    }
+    return shareUsername;
   });
 
   // 弹窗切换分享链接格式时记一下、写入宿主私有存储；下次启动沿用；重新发布分享信息
@@ -767,6 +820,7 @@ export function activate(ctx: EchoPluginContext) {
     }
   }
   void watchRoute();
+  void restoreShareUsername();
   void restoreShareLinkStyle();
 
   ctx.onDispose(() => {

@@ -1,6 +1,6 @@
 # 音乐分享+ (music-share-plus)
 
-把歌曲生成精致分享卡片：12 种样式，一键复制高清图片；分享链接支持 EchoMusicNext / EchoMusic / 酷狗标准版 / 酷狗概念版，并记住上次选择。
+音乐分享功能增强：提供多种分享样式；生成 EchoMusicNext/EchoMusic/酷狗标准版/酷狗概念版 分享链接；自动识别 原版/Next版分享链接。
 
 ## 分享链接格式
 
@@ -44,7 +44,7 @@
 ```bash
 node --import ./tests/helpers/register-echo-sdk.mjs --test tests/music-share-plus.test.mjs
 npx echo-plugin build plugins/music-share-plus --out dist
-npx echo-plugin validate dist/music-share-plus-1.0.0.echomod
+npx echo-plugin validate dist/music-share-plus-1.0.1.echomod
 ```
 
 Shader：5 个 `.frag` → `.qsb`；QML `SplitButton`；`Theme.floating`。见 `AGENTS.md`（根）。
