@@ -19,8 +19,10 @@ import {
   buildCardData,
   buildKugouChainRequest,
   buildKugouChainUrl,
+  buildKugouQrUrl,
   buildKugouSignature,
   buildKugouSignString,
+  buildKugouStandardShareFallbackUrl,
   buildKugouConceptText,
   buildKugouStandardText,
   buildKugouStandardUrl,
@@ -1583,7 +1585,12 @@ test('select-share-link-style switches published format; copy-link uses it and a
       .at(-1)
       .endsWith(`https://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=${HASH}`),
   );
-  // 一次性覆盖不改当前选中，也不写入持久化
+  // 一次性覆盖：本次发布 share 按覆盖格式重算，但不改当前选中、不写入持久化
+  assert.ok(
+    String(f.states.at(-1).share.url).endsWith(
+      `https://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=${HASH}`,
+    ),
+  );
   assert.equal(f.states.at(-1).linkStyle, 'echomusic-web');
   assert.equal(f.ioWrites.length, 1);
 
@@ -1593,6 +1600,45 @@ test('select-share-link-style switches published format; copy-link uses it and a
   await flushShareCommands();
   assert.equal(f.states.at(-1).linkStyle, 'echomusic-web');
   assert.equal(f.states.at(-1).share.url, echoUrl);
+});
+
+test('kugou share triggers kugou metadata enrichment when share-only fields are missing, per style', async (t) => {
+  // kugou-standard：album_id 缺失时补查；echomusicnext-web：不查
+  const base = {
+    hash: HASH,
+    title: '晴天',
+    artist: '周杰伦',
+    album: '叶惠美',
+    coverUrl: 'https://example.com/c.jpg',
+    duration: 269,
+    albumAudioId: '12345',
+  };
+  const kugou = activateHost(t, {
+    track: { ...base }, // albumId 缺
+    metadata: () => operation([{ album_audio_id: 12345, album_id: '978806', artist: '周杰伦' }]),
+  });
+  kugou.commands.get('select-share-link-style')({ id: 'kugou-standard' });
+  selectSong(kugou, { hash: HASH, title: '晴天' });
+  await flushShareCommands();
+  assert.ok(
+    kugou.metadataCalls.some((c) => c.name === 'songMetadata' && c.args.ids[0] === '12345'),
+  );
+
+  const plain = activateHost(t, { track: { ...base } }); // albumId 缺
+  plain.commands.get('select-share-link-style')({ id: 'echomusicnext-web' });
+  selectSong(plain, { hash: HASH, title: '晴天' });
+  await flushShareCommands();
+  assert.deepEqual(plain.metadataCalls, []);
+
+  // kugou-concept：album_audio_id / album_id / artist 缺也补；
+  const concept = activateHost(t, {
+    track: { ...base, artist: '' }, // albumId/artist 缺；albumAudioId 在
+    metadata: () => operation([{ album_audio_id: 12345, album_id: '978806', artist: '周杰伦' }]),
+  });
+  concept.commands.get('select-share-link-style')({ id: 'kugou-concept' });
+  selectSong(concept, { hash: HASH, title: '晴天' });
+  await flushShareCommands();
+  assert.ok(concept.metadataCalls.length >= 1);
 });
 
 test('kugou-standard builds the official 20.9.0 intermediate url and text template', () => {
@@ -1609,13 +1655,13 @@ test('kugou-standard builds the official 20.9.0 intermediate url and text templa
   assert.equal(
     buildKugouStandardUrl(song),
     `http://m.kugou.com/weibo/?action=single&filename=${encodeURIComponent('只是感觉')}` +
-      `&hash=${HASH}&issoft=1&timelen=269&chl=link&MicroBlog=2&album_id=978806`,
+      `&hash=${HASH}&issoft=1&timelen=269000&chl=link&MicroBlog=2&album_id=978806`,
   );
   // 无专辑 id 时省略 album_id
   assert.equal(
     buildKugouStandardUrl({ ...song, albumId: '' }),
     `http://m.kugou.com/weibo/?action=single&filename=${encodeURIComponent('只是感觉')}` +
-      `&hash=${HASH}&issoft=1&timelen=269&chl=link&MicroBlog=2`,
+      `&hash=${HASH}&issoft=1&timelen=269000&chl=link&MicroBlog=2`,
   );
   // 非法专辑 id / "0" 同样省略；时长缺失或非法按 0
   for (const albumId of ['abc', '0', -1, null, undefined])
@@ -1641,12 +1687,10 @@ test('kugou-standard builds the official 20.9.0 intermediate url and text templa
     buildKugouStandardText(song, 'https://m.kugou.com/share/song.html?chain=1zcgf3eG8V2'),
     '分享逃跑计划的单曲《只是感觉》https://m.kugou.com/share/song.html?chain=1zcgf3eG8V2 （@酷狗音乐）',
   );
-  // 未注入链接时回退中间长链（不应作为最终展示值，仅兜底）
+  // 未注入链接时回退**用户可点**分享长链（`m.kugou.com/share/?action=single…`, 不用 `m.kugou.com/weibo` `ifs`）
   assert.equal(
     buildKugouStandardText(song),
-    `分享逃跑计划的单曲《只是感觉》http://m.kugou.com/weibo/?action=single` +
-      `&filename=${encodeURIComponent('只是感觉')}&hash=${HASH}&issoft=1&timelen=269` +
-      `&chl=link&MicroBlog=2&album_id=978806 （@酷狗音乐）`,
+    `分享逃跑计划的单曲《只是感觉》${buildKugouStandardShareFallbackUrl(song)} （@酷狗音乐）`,
   );
   // 歌手缺失 / 官方「未知歌手」占位降级
   for (const artist of ['', '  ', '未知歌手', null, undefined])
@@ -1666,8 +1710,8 @@ test('kugou-standard builds the official 20.9.0 intermediate url and text templa
     shareTextForStyle(song, 'kugou-standard', chain),
     buildKugouStandardText(song, chain),
   );
-  // 未注入时回退中间长链
-  assert.equal(shareUrlForStyle(song, 'kugou-standard'), buildKugouStandardUrl(song));
+  // 未注入时回退用户可点分享长链
+  assert.equal(shareUrlForStyle(song, 'kugou-standard'), buildKugouStandardShareFallbackUrl(song));
   assert.equal(shareTextForStyle(song, 'kugou-standard'), buildKugouStandardText(song));
   assert.ok(shareTextForStyle(song, 'kugou-standard').includes('（@酷狗音乐）'));
   assert.ok(!shareUrlForStyle(song, 'kugou-standard').includes('h5.kugou.com'));
@@ -1687,7 +1731,7 @@ test('kugou-standard builds the official 20.9.0 intermediate url and text templa
   assert.equal(shareUrlForStyle(song, 'kugou-concept', t1), t1);
   assert.equal(shareTextForStyle(song, 'kugou-concept', t1), buildKugouConceptText(song, t1));
   // 未注入短链时回退 h5 落地页长链
-  assert.equal(shareUrlForStyle(song, 'kugou-concept'), buildSongQrUrl(HASH, '12345'));
+  assert.equal(shareUrlForStyle(song, 'kugou-concept'), buildKugouQrUrl(song));
   assert.equal(shareTextForStyle(song, 'kugou-concept'), buildKugouConceptText(song));
   assert.ok(shareTextForStyle(song, 'kugou-concept').includes('（@酷狗概念版）'));
 });
@@ -1842,10 +1886,12 @@ test('kugou-concept chain request swaps only the url template and clientver', ()
   const cq = new URL(concept.url).searchParams;
   const sq = new URL(standard.url).searchParams;
 
-  // url 参数 = 概念版 h5 落地页（含 album_audio_id），且出网时百分号编码
-  assert.equal(cq.get('url'), buildSongQrUrl(HASH, '12345678'));
+  // url 参数 = 概念版 h5 落地页（hash + album_id + album_audio_id），且出网时百分号编码
+  assert.equal(cq.get('url'), buildKugouQrUrl(song));
   assert.ok(cq.get('url').includes('h5.kugou.com/v2/v-5a15aeb1/index.html?hash=' + HASH));
-  assert.ok(concept.url.includes('url=' + encodeURIComponent(buildSongQrUrl(HASH, '12345678'))));
+  assert.ok(cq.get('url').includes('album_id=36895840'));
+  assert.ok(cq.get('url').includes('album_audio_id=12345678'));
+  assert.ok(concept.url.includes('url=' + encodeURIComponent(buildKugouQrUrl(song))));
 
   // clientver 用概念版 5.3.21 的 versionCode
   assert.equal(cq.get('clientver'), '11621');
@@ -1878,7 +1924,7 @@ test('kugou-concept chain request swaps only the url template and clientver', ()
     md5: cq.get('md5'),
     bussiness: 'song',
     is_short: 1,
-    url: buildSongQrUrl(HASH, '12345678'),
+    url: buildKugouQrUrl(song),
     hash: HASH,
     pid: 'android',
     area_code: '1',
@@ -1957,7 +2003,7 @@ test('kugou-standard falls back to the template url when chain issuance fails', 
   assert.deepEqual(await copy({ style: 'kugou-standard' }), { ok: true });
   assert.equal(
     f.textWrites.at(-1),
-    `分享周杰伦的单曲《晴天》${buildKugouStandardUrl(CURRENT_SONG)} （@酷狗音乐）`,
+    `分享周杰伦的单曲《晴天》${buildKugouStandardShareFallbackUrl(CURRENT_SONG)} （@酷狗音乐）`,
   );
 });
 
@@ -2037,6 +2083,25 @@ test('kugou-concept issues a t1.kugou.com short link through sharesong.php', asy
     `分享周杰伦的单曲《晴天》https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}&album_audio_id=12345 （@酷狗概念版）`,
   );
   fallback.dispose();
+});
+
+test('short-link prefers caller-passed albumAudioId for concept signing', async (t) => {
+  let captured = '';
+  const f = activateHost(t, {
+    request: () =>
+      operation({
+        status: 200,
+        data: { err_code: 0, data: { id: 'x', short_path: 'https://t1.kugou.com/abc123' } },
+      }),
+  });
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  await f.commands.get('short-link')({ hash: HASH, albumAudioId: '999' });
+  const kugouReq = f.requests.filter((r) => String(r.url).includes('sharesong.php')).at(-1);
+  assert.ok(kugouReq);
+  const inner = new URL(kugouReq.url).searchParams.get('url') || '';
+  assert.ok(inner.includes('album_audio_id=999'), inner);
+  assert.ok(!inner.includes('album_audio_id=12345'), inner);
 });
 
 test('kugou-concept retries without album_audio_id when the server rejects it (31001)', async (t) => {
