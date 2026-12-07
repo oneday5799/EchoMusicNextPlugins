@@ -130,9 +130,12 @@ export function buildSongQrUrl(hash: unknown, albumAudioId: unknown): string {
 }
 
 /** 与宿主 ShareTarget::shareText 同一格式；歌名为空时不带「」。 */
-export function buildShareText(title: unknown, url: unknown): string {
+export function buildShareText(title: unknown, url: unknown, sharer?: unknown): string {
   // 与 formatShareText 同一模板；不需要 share target id（分享文案只用 title + url）
-  return formatShareText({ type: 'song', id: '', title: trim(title) }, trim(url));
+  const target: ShareTarget = { type: 'song', id: '', title: trim(title) };
+  const name = trim(sharer);
+  if (name) target.sharer = name;
+  return formatShareText(target, trim(url));
 }
 
 // ---------- EchoMusic 分享链接（参考 EchoMusic-main src/shared/share.ts） ----------
@@ -287,7 +290,7 @@ export const KUGOU_CONCEPT_STYLE = 'kugou-concept';
 /**
  * 酷狗标准版：官方 20.9.0 客户端的「复制链接」行为——官方原文案 `分享…（@酷狗音乐）`。
  * 插件自签 sharesong.php（`buildKugouChainRequest` + `buildKugouSignature` + md5；
- * 设备 mid/dfid 持久化，服务端不校验真实性）换 `www.kugou.com/share/<chain>.html` chain 短链
+ * 设备 mid/dfid 持久化，服务端不校验真实性）换 `m.kugou.com/share/song.html?chain=…` chain 短链
  * （`kugouChainCache`）；签发失败回退 `buildKugouStandardShareFallbackUrl`.
  */
 export const KUGOU_STANDARD_STYLE = 'kugou-standard';
@@ -326,6 +329,8 @@ export interface SongShareInput {
   sourceId?: unknown;
   /** kugou-concept `ai_song_id`. */
   aiSongId?: unknown;
+  /** 分享者；空时 `EchoMusic`. */
+  sharer?: unknown;
 }
 
 /** 歌曲 → ShareTarget：id 为小写 32 位 hash；albumAudioId 为正数时放入 query（与宿主 shareSong 同规则）。 */
@@ -385,7 +390,8 @@ export function buildKugouQrUrl(song: SongShareInput): string {
 //   m.kugou.com/share/song.html?hash=…&album_audio_id=…   触发「酷狗安全验证」，拿不到歌曲
 //   www.kugou.com/mixsong/<id>.html        302 到首页
 //   www.kugou.com/song/#hash=…             SPA 壳，无歌曲数据
-//   www.kugou.com/share/<chain>.html      ✅ 可用；`m.kugou.com/share/song.html?chain=…` 返回 Error
+//   m.kugou.com/share/song.html?chain=…    官方 `sharesong`.
+//   www.kugou.com/share/<chain>.html      ✅ 可用.
 //
 // chain 由 sharesong.php 签发，签名算法已从 APK 完整还原（见下），且实测**不需要真实设备指纹**：
 // mid/dfid 只要非空且参与签名即可，服务端不校验其真实性。因此插件可以自行签发 chain。
@@ -411,11 +417,11 @@ export function buildKugouQrUrl(song: SongShareInput): string {
 //   - 参数集一致（cmid/md5/bussiness/is_short/url/hash/pid/area_code/appid/clienttime/mid/uuid/dfid/clientver），
 //     另外把 chl 也放进签名参数；appid 默认 0xc2c=3116，area_code 默认 "1"，clientver=11621
 //   - `url` 换成概念版落地页（q.f），出网前再套一次 URLEncoder(+=%20)
-// 服务端**按 url 模板决定返回哪种短链**：标准版 `short_path`(m.kugou…chain…) → `www.kugou.com/share/<chain>.html`；
+// 服务端**按 url 模板决定返回哪种短链**：标准版 `short_path=m.kugou.com/share/song.html?chain=…`.
 // 概念版 → short_path=https://t1.kugou.com/<id>。所以插件只需换 url 就能拿到 t1 短链。
 
 /** 酷狗标准版分享页（chain 短链的落地页）。 */
-export const KUGOU_STANDARD_SHARE_URL = 'https://www.kugou.com/share';
+export const KUGOU_STANDARD_SHARE_URL = 'https://m.kugou.com/share/song.html';
 /** 酷狗概念版短链域名（sharesong.php 按 url 模板决定返回 t1 还是 chain）。 */
 export const KUGOU_CONCEPT_SHORT_HOST = 'https://t1.kugou.com/';
 /** 官方客户端复制链接时固定传的渠道标识。 */
@@ -497,8 +503,7 @@ export function normalizeKugouChainShareUrl(url: unknown): string {
 export function buildKugouChainUrl(chain: unknown): string {
   const code = trim(chain);
   if (!/^[0-9A-Za-z]{4,32}$/.test(code)) return '';
-  // `m.kugou.com/share/song.html?chain=…` 线上返回 Error；真实可用是 `www.kugou.com/share/<chain>.html`.
-  return KUGOU_STANDARD_SHARE_URL + '/' + code + '.html';
+  return KUGOU_STANDARD_SHARE_URL + '?chain=' + code;
 }
 
 /** 设备标识：签名要求非空，服务端不校验真实性；插件无宿主指纹，故用随机串。 */
@@ -554,7 +559,7 @@ const KUGOU_CONCEPT_CLIENTVER = '11621';
  * `url` 参数参与签名时用原文，出网时用 encodeURIComponent 编码（与 APK 顺序一致）。
  *
  * 两个版本只有 `url` 模板与 `clientver` 不同：
- *   - standard：`url` = m.kugou.com/weibo 中间长链 → 返回 `id`，落地页 `www.kugou.com/share/<chain>.html`.
+ *   - standard：`url` = m.kugou.com/weibo 中间长链 → 返回 `id`，落地页 `m.kugou.com/share/song.html?chain=`.
  *   - concept ：`url` = h5.kugou.com/v2/v-5a15aeb1 概念版落地页 → 返回 `id`，落地页 `t1.kugou.com/<id>`
  * 签名盐、排序串规则、其余参数完全一致。
  *
@@ -652,8 +657,9 @@ export function parseKugouChainResponse(data: unknown): string {
 }
 
 /**
- * 酷狗分享文案共用模板：`分享{singer}的单曲《{title}》{link} {suffix}`；歌手缺省/「未知歌手」→无歌手模板。
- * `fallbackLink` 在未传已签发短链时给出兜底链接。
+ * 酷狗分享文案共用模板：`{sharer}分享了{singer}的单曲《{title}》，快去听听吧
+{link} {suffix}`.
+ * `fallbackLink`.
  */
 function buildKugouShareText(
   song: SongShareInput,
@@ -664,15 +670,18 @@ function buildKugouShareText(
   const link = trim(url) || fallbackLink();
   const title = trim(song.title);
   const singer = trim(song.artist);
-  if (singer && singer !== KUGOU_UNKNOWN_SINGER)
-    return '分享' + singer + '的单曲《' + title + '》' + link + ' ' + suffix;
-  return '分享单曲《' + title + '》' + link + ' ' + suffix;
+  const sharer = trim(song.sharer) || 'EchoMusic';
+  const singerPart = singer && singer !== KUGOU_UNKNOWN_SINGER ? singer + '的单曲' : '单曲';
+  const headline = sharer + '分享了' + singerPart + '《' + title + '》，快去听听吧\n';
+  return headline + link + ' ' + suffix;
 }
 
 /**
  * 酷狗标准版分享文案：官方 `SongShareDelegate.shareLink()` 同一模板。
- *   `分享%s的单曲《%s》%s （@酷狗音乐）`
- *   `分享单曲《%s》%s （@酷狗音乐）`   ← 歌手为空或「未知歌手」时
+ *   `%sharer分享了%s的单曲《%s》，快去听听吧
+%s （@酷狗音乐）`
+ *   `%sharer分享了单曲《%s》，快去听听吧
+%s （@酷狗音乐）`   ← 歌手为空或「未知歌手」时
  * 注意全角《》（）与「》」后无空格、「（」前有半角空格。
  */
 export function buildKugouStandardText(song: SongShareInput, url?: string): string {
@@ -686,8 +695,10 @@ export function buildKugouStandardText(song: SongShareInput, url?: string): stri
 
 /**
  * 酷狗概念版分享文案：与标准版同一模板，只把品牌标识换成概念版。
- *   `分享%s的单曲《%s》%s （@酷狗概念版）`
- *   `分享单曲《%s》%s （@酷狗概念版）`   ← 歌手为空或「未知歌手」时
+ *   `%sharer分享了%s的单曲《%s》，快去听听吧
+%s （@酷狗概念版）`
+ *   `%sharer分享了单曲《%s》，快去听听吧
+%s （@酷狗概念版）`   ← 歌手为空或「未知歌手」时
  * 反查 5.3.21 `com.kugou.android.lite`：`jr.a.Y1()` 的歌词分享用
  * `（@酷狗概念版）`（全角括号，与标准版 `（@酷狗音乐）` 同构）。
  */
@@ -728,8 +739,10 @@ export function shareTextForStyle(
   if (style === KUGOU_STANDARD_STYLE) return buildKugouStandardText(song, kugouChain);
   if (style === KUGOU_CONCEPT_STYLE) return buildKugouConceptText(song, kugouChain);
   if (style === 'echomusicnext-web')
-    return buildShareText(trim(song.title), shareUrlForStyle(song, style, kugouChain));
-  return buildShareTextForTarget(buildSongShareTarget(song), ECHOMUSIC_SHARE_WEB_BASE_URL);
+    return buildShareText(trim(song.title), shareUrlForStyle(song, style, kugouChain), song.sharer);
+  const target = buildSongShareTarget(song);
+  target.sharer = trim(song.sharer) || undefined;
+  return buildShareTextForTarget(target, ECHOMUSIC_SHARE_WEB_BASE_URL);
 }
 
 // ---------- 歌曲数据 ----------

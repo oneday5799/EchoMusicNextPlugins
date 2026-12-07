@@ -71,6 +71,8 @@ interface ShareSession {
   aiSongId: string;
   /** 时长（秒）；kugou-standard `ifs`.`timelen`. */
   duration: number;
+  /** 分享者昵称. */
+  sharer: string;
   /** 卡片二维码内容（长链） */
   qrUrl: string;
   card: ReturnType<typeof buildCardData>;
@@ -88,6 +90,7 @@ function shareInputOf(session: ShareSession) {
     duration: session.duration,
     sourceId: session.sourceId,
     aiSongId: session.aiSongId,
+    sharer: session.sharer,
   };
 }
 
@@ -283,6 +286,20 @@ export function activate(ctx: EchoPluginContext) {
     return mergeSong(base, toCardSong(preferred));
   }
 
+  /** 当前 kugou/EchoMusic 登录用户名；取不到时 `formatShareText`. `EchoMusic`. */
+  async function sharerName(): Promise<string> {
+    try {
+      const profile = (await awaitOperation(ctx.kugou.request('userDetail', {}))) as {
+        nickname?: unknown;
+      } | null;
+      const name = profile?.nickname;
+      return typeof name === 'string' ? name.trim() : '';
+    } catch (error) {
+      console.warn('[music-share-plus] 读取分享者昵称失败：' + errorText(error));
+      return '';
+    }
+  }
+
   async function openSession(hash: string, preferred: unknown): Promise<void> {
     const song = await resolveSong(hash, preferred);
     if (disposed) return;
@@ -297,6 +314,7 @@ export function activate(ctx: EchoPluginContext) {
       duration: song.duration,
       sourceId: song.sourceId,
       aiSongId: song.aiSongId,
+      sharer: await sharerName(),
       qrUrl,
       card: buildCardData(song, '', qrUrl),
       share: { url: '', text: '', title: song.title, hash, albumAudioId },

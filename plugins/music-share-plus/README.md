@@ -8,12 +8,12 @@
 （`EchoMenu`，向上，可再次点击收起），选择后重新发布 `share.url` / `share.text`；
 选择写入宿主私有存储（`ctx.io` `share-link-style`），**首次安装默认 EchoMusicNext，之后跟随上次设置**。
 
-| id                  | 名称          | 输出                                                                                                                                                                                                                                                                                                               |
-| ------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `echomusicnext-web` | EchoMusicNext | `https://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=<hash>` + `EchoMusic 给你分享了歌曲…`                                                                                                                                                                                                               |
-| `echomusic-web`     | EchoMusic     | `https://hoowhoami.github.io/EchoMusic/share/?…`（带 `albumAudioId` 时 `?target=echomusic://…`）                                                                                                                                                                                                                   |
-| `kugou-standard`    | 酷狗标准版    | 官方 20.9.0 模板 `分享{歌手}的单曲《{歌名}》{链接} （@酷狗音乐）`（无歌手→`分享单曲《…》`）；链接 `www.kugou.com/share/<chain>.html`，**插件自签 `sharesong.php`**；失败回退 `buildKugouStandardShareFallbackUrl`（用户可点 `m.kugou.com/share/?action=single…`；`m.kugou.com/weibo` 只做 `sharesong.php` 中间链） |
-| `kugou-concept`     | 酷狗概念版    | 同上但品牌 `（@酷狗概念版）`；链接 `t1.kugou.com/<id>`；失败回退 `h5.kugou.com/...?hash=…&album_audio_id=…`；与二维码同一 `t1` 短链                                                                                                                                                                                |
+| id                  | 名称          | 输出                                                                                                                                                                                                                                  |
+| ------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `echomusicnext-web` | EchoMusicNext | `https://hoowhoami.github.io/EchoMusicNext/share/?type=song&id=<hash>` + `<username> 给你分享了歌曲…`                                                                                                                                 |
+| `echomusic-web`     | EchoMusic     | `https://hoowhoami.github.io/EchoMusic/share/?…`（带 `albumAudioId` 时 `?target=echomusic://…`）                                                                                                                                      |
+| `kugou-standard`    | 酷狗标准版    | `{username}分享了{歌手}的单曲《{歌名}》，快去听听吧\n{链接} （@酷狗音乐）`（无歌手→`{username}分享了单曲《…》`）；链接 `m.kugou.com/share/song.html?chain=…`；插件自签 `sharesong.php`；失败回退 `buildKugouStandardShareFallbackUrl` |
+| `kugou-concept`     | 酷狗概念版    | `{username}分享了{歌手}的单曲《{歌名}》，快去听听吧\n{链接} （@酷狗概念版）`（无歌手→`{username}分享了单曲《…》`）；链接 `t1.kugou.com/<id>`；失败回退 `h5.kugou.com/...?hash=…&album_audio_id=…`；与二维码同一 `t1` 短链             |
 
 命令：`share-current-card`、`select-template`、`select-share-link-style {id}`、
 `copy-link {style?}`、`short-link {hash, albumAudioId?}`、`export-image`、`export-failed`、`share-entry`。
@@ -29,7 +29,7 @@
 
 纯 TS md5（`md5.ts`）+ `buildKugouChainRequest` + `buildKugouSignature`（盐 `LnT6xp…WdRSA`，
 `md5(salt + sorted k=v + salt)`，mid/dfid 仅需非空，`ctx.io` 持久化 `kugou-share-identity`）。
-`GET gateway.kugou.com/t.service/app/sharesong.php` → `www.kugou.com/share/<chain>.html` / `t1.kugou.com/<id>`。
+`GET gateway.kugou.com/t.service/app/sharesong.php` → `m.kugou.com/share/song.html?chain=…` / `t1.kugou.com/<id>`。
 缓存 `kugouChainCache` / `kugouConceptCache`，**key `hash|albumAudioId|albumId`**。概念版 `album_audio_id`
 不匹配（err_code=31001）自动去掉它重签（`hashOnly`）。
 
