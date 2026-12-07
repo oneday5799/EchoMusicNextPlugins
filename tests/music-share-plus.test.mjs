@@ -1685,17 +1685,14 @@ test('kugou-standard builds the official 20.9.0 intermediate url and text templa
   assert.throws(() => buildKugouStandardUrl({ ...song, hash: 'bad' }));
 
   // chain 短链：只接受字母数字，非法码返回空串
-  assert.equal(
-    buildKugouChainUrl('1zcgf3eG8V2'),
-    'https://m.kugou.com/share/song.html?chain=1zcgf3eG8V2',
-  );
+  assert.equal(buildKugouChainUrl('1zcgf3eG8V2'), 'https://www.kugou.com/share/1zcgf3eG8V2.html');
   for (const bad of ['', '  ', 'ab', 'has space', 'a/b', null, undefined, 123])
     assert.equal(buildKugouChainUrl(bad), '', String(bad));
 
   // 文案：官方结构（全角书名号/括号，链接前有半角空格）
   assert.equal(
-    buildKugouStandardText(song, 'https://m.kugou.com/share/song.html?chain=1zcgf3eG8V2'),
-    '分享逃跑计划的单曲《只是感觉》https://m.kugou.com/share/song.html?chain=1zcgf3eG8V2 （@酷狗音乐）',
+    buildKugouStandardText(song, 'https://www.kugou.com/share/1zcgf3eG8V2.html'),
+    '分享逃跑计划的单曲《只是感觉》https://www.kugou.com/share/1zcgf3eG8V2.html （@酷狗音乐）',
   );
   // 未注入链接时回退**用户可点**分享长链（`m.kugou.com/share/?action=single…`, 不用 `m.kugou.com/weibo` `ifs`）
   assert.equal(
@@ -1705,16 +1702,13 @@ test('kugou-standard builds the official 20.9.0 intermediate url and text templa
   // 歌手缺失 / 官方「未知歌手」占位降级
   for (const artist of ['', '  ', '未知歌手', null, undefined])
     assert.equal(
-      buildKugouStandardText(
-        { ...song, artist },
-        'https://m.kugou.com/share/song.html?chain=abc123',
-      ),
-      '分享单曲《只是感觉》https://m.kugou.com/share/song.html?chain=abc123 （@酷狗音乐）',
+      buildKugouStandardText({ ...song, artist }, 'https://www.kugou.com/share/abc123.html'),
+      '分享单曲《只是感觉》https://www.kugou.com/share/abc123.html （@酷狗音乐）',
       String(artist),
     );
 
   // shareUrlForStyle / shareTextForStyle：注入 chain 时优先用短链
-  const chain = 'https://m.kugou.com/share/song.html?chain=1zcgf3eG8V2';
+  const chain = 'https://www.kugou.com/share/1zcgf3eG8V2.html';
   assert.equal(shareUrlForStyle(song, 'kugou-standard', chain), chain);
   assert.equal(
     shareTextForStyle(song, 'kugou-standard', chain),
@@ -1744,6 +1738,19 @@ test('kugou-standard builds the official 20.9.0 intermediate url and text templa
   assert.equal(shareUrlForStyle(song, 'kugou-concept'), buildKugouQrUrl(song));
   assert.equal(shareTextForStyle(song, 'kugou-concept'), buildKugouConceptText(song));
   assert.ok(shareTextForStyle(song, 'kugou-concept').includes('（@酷狗概念版）'));
+});
+
+test('kugou-standard normalizes invalid m.kugou chain links to www.kugou share pages', () => {
+  const song = { title: '迷迭香', artist: '周杰伦', hash: HASH, duration: 200 };
+  const mKugou = 'https://m.kugou.com/share/song.html?chain=1GC2Ff5G8V2';
+  const wwwKugou = 'https://www.kugou.com/share/1GC2Ff5G8V2.html';
+  assert.equal(shareUrlForStyle(song, 'kugou-standard', mKugou), wwwKugou);
+  assert.equal(
+    shareTextForStyle(song, 'kugou-standard', mKugou),
+    shareTextForStyle(song, 'kugou-standard', wwwKugou),
+  );
+  assert.equal(buildKugouStandardText(song, mKugou).includes(mKugou), false);
+  assert.ok(buildKugouStandardText(song, mKugou).includes(wwwKugou));
 });
 
 test('kugou-standard signature matches the APK algorithm (sorted k=v, no separator, salt-wrapped md5)', () => {
@@ -1848,15 +1855,15 @@ test('parseKugouChainResponse accepts the official envelope and rejects failures
       err_code: 0,
       data: {
         id: '1Acn38bG8V2',
-        short_path: 'https://m.kugou.com/share/song.html?chain=1Acn38bG8V2',
+        short_path: 'https://www.kugou.com/share/1Acn38bG8V2.html',
       },
     }),
-    'https://m.kugou.com/share/song.html?chain=1Acn38bG8V2',
+    'https://www.kugou.com/share/1Acn38bG8V2.html',
   );
   // 只有 id 时自己拼
   assert.equal(
     parseKugouChainResponse({ status: 1, err_code: 0, data: { id: 'abc123' } }),
-    'https://m.kugou.com/share/song.html?chain=abc123',
+    'https://www.kugou.com/share/abc123.html',
   );
   // 概念版响应：short_path 是 t1.kugou.com 短链，优先原样返回
   assert.equal(
@@ -1985,7 +1992,7 @@ test('kugou-standard issues a chain link and copies the official text', async (t
           err_code: 0,
           data: {
             id: '1Acn38bG8V2',
-            short_path: 'https://m.kugou.com/share/song.html?chain=1Acn38bG8V2',
+            short_path: 'https://www.kugou.com/share/1Acn38bG8V2.html',
           },
         },
       }),
@@ -2004,14 +2011,14 @@ test('kugou-standard issues a chain link and copies the official text', async (t
   assert.equal(f.requests.length, 1);
   assert.ok(f.requests[0].url.startsWith(KUGOU_SHARE_SONG_API));
   assert.equal(f.requests[0].method, 'GET');
-  assert.equal(f.states.at(-1).share.url, 'https://m.kugou.com/share/song.html?chain=1Acn38bG8V2');
+  assert.equal(f.states.at(-1).share.url, 'https://www.kugou.com/share/1Acn38bG8V2.html');
 
   // 复制：官方文案 + chain 短链
   assert.deepEqual(await copy(), { ok: true });
   const text = f.textWrites.at(-1);
   assert.equal(
     text,
-    '分享周杰伦的单曲《晴天》https://m.kugou.com/share/song.html?chain=1Acn38bG8V2 （@酷狗音乐）',
+    '分享周杰伦的单曲《晴天》https://www.kugou.com/share/1Acn38bG8V2.html （@酷狗音乐）',
   );
   assert.equal(f.states.at(-1).share.text, text);
   // 同曲复用缓存，不再请求

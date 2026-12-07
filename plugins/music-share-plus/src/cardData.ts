@@ -287,7 +287,7 @@ export const KUGOU_CONCEPT_STYLE = 'kugou-concept';
 /**
  * 酷狗标准版：官方 20.9.0 客户端的「复制链接」行为——官方原文案 `分享…（@酷狗音乐）`。
  * 插件自签 sharesong.php（`buildKugouChainRequest` + `buildKugouSignature` + md5；
- * 设备 mid/dfid 持久化，服务端不校验真实性）换 `m.kugou.com/share/song.html?chain=…` chain 短链
+ * 设备 mid/dfid 持久化，服务端不校验真实性）换 `www.kugou.com/share/<chain>.html` chain 短链
  * （`kugouChainCache`）；签发失败回退 `buildKugouStandardShareFallbackUrl`.
  */
 export const KUGOU_STANDARD_STYLE = 'kugou-standard';
@@ -385,8 +385,7 @@ export function buildKugouQrUrl(song: SongShareInput): string {
 //   m.kugou.com/share/song.html?hash=…&album_audio_id=…   触发「酷狗安全验证」，拿不到歌曲
 //   www.kugou.com/mixsong/<id>.html        302 到首页
 //   www.kugou.com/song/#hash=…             SPA 壳，无歌曲数据
-//   m.kugou.com/share/song.html?chain=…    ✅ 唯一跨端可用；桌面 302 到
-//                                          www.kugou.com/share/<chain>.html，标题含歌手/歌词/试听
+//   www.kugou.com/share/<chain>.html      ✅ 可用；`m.kugou.com/share/song.html?chain=…` 返回 Error
 //
 // chain 由 sharesong.php 签发，签名算法已从 APK 完整还原（见下），且实测**不需要真实设备指纹**：
 // mid/dfid 只要非空且参与签名即可，服务端不校验其真实性。因此插件可以自行签发 chain。
@@ -412,11 +411,11 @@ export function buildKugouQrUrl(song: SongShareInput): string {
 //   - 参数集一致（cmid/md5/bussiness/is_short/url/hash/pid/area_code/appid/clienttime/mid/uuid/dfid/clientver），
 //     另外把 chl 也放进签名参数；appid 默认 0xc2c=3116，area_code 默认 "1"，clientver=11621
 //   - `url` 换成概念版落地页（q.f），出网前再套一次 URLEncoder(+=%20)
-// 服务端**按 url 模板决定返回哪种短链**：标准版 → short_path=m.kugou.com/share/song.html?chain=…，
+// 服务端**按 url 模板决定返回哪种短链**：标准版 `short_path`(m.kugou…chain…) → `www.kugou.com/share/<chain>.html`；
 // 概念版 → short_path=https://t1.kugou.com/<id>。所以插件只需换 url 就能拿到 t1 短链。
 
 /** 酷狗标准版分享页（chain 短链的落地页）。 */
-export const KUGOU_STANDARD_SHARE_URL = 'https://m.kugou.com/share/song.html';
+export const KUGOU_STANDARD_SHARE_URL = 'https://www.kugou.com/share';
 /** 酷狗概念版短链域名（sharesong.php 按 url 模板决定返回 t1 还是 chain）。 */
 export const KUGOU_CONCEPT_SHORT_HOST = 'https://t1.kugou.com/';
 /** 官方客户端复制链接时固定传的渠道标识。 */
@@ -484,11 +483,22 @@ export function buildKugouStandardShareFallbackUrl(song: SongShareInput): string
   return 'https://m.kugou.com/share/?' + params.join('&');
 }
 
+/** kugou `m.kugou`. `www.kugou`. */
+export function normalizeKugouChainShareUrl(url: unknown): string {
+  const path = trim(url);
+  const match = /^https:\/\/m\.kugou\.com\/share\/song\.html\?chain=([0-9A-Za-z]{4,32})$/i.exec(
+    path,
+  );
+  if (match) return buildKugouChainUrl(match[1]);
+  return path;
+}
+
 /** 长链 → chain 短链；服务端失败时返回空串（调用方回退）。 */
 export function buildKugouChainUrl(chain: unknown): string {
   const code = trim(chain);
   if (!/^[0-9A-Za-z]{4,32}$/.test(code)) return '';
-  return KUGOU_STANDARD_SHARE_URL + '?chain=' + code;
+  // `m.kugou.com/share/song.html?chain=…` 线上返回 Error；真实可用是 `www.kugou.com/share/<chain>.html`.
+  return KUGOU_STANDARD_SHARE_URL + '/' + code + '.html';
 }
 
 /** 设备标识：签名要求非空，服务端不校验真实性；插件无宿主指纹，故用随机串。 */
@@ -544,7 +554,7 @@ const KUGOU_CONCEPT_CLIENTVER = '11621';
  * `url` 参数参与签名时用原文，出网时用 encodeURIComponent 编码（与 APK 顺序一致）。
  *
  * 两个版本只有 `url` 模板与 `clientver` 不同：
- *   - standard：`url` = m.kugou.com/weibo 中间长链 → 返回 `id`，落地页 `m.kugou.com/share/song.html?chain=`
+ *   - standard：`url` = m.kugou.com/weibo 中间长链 → 返回 `id`，落地页 `www.kugou.com/share/<chain>.html`.
  *   - concept ：`url` = h5.kugou.com/v2/v-5a15aeb1 概念版落地页 → 返回 `id`，落地页 `t1.kugou.com/<id>`
  * 签名盐、排序串规则、其余参数完全一致。
  *
@@ -632,7 +642,13 @@ export function parseKugouChainResponse(data: unknown): string {
   // 标准版：用 id 拼 chain 落地页
   const byId = buildKugouChainUrl(record.id);
   if (byId) return byId;
-  return /^https:\/\/m\.kugou\.com\/share\/song\.html\?chain=/i.test(path) ? path : '';
+  // kugou `sharesong`. `m.kugou`. `www.kugou`.
+  const mKugou = /^https:\/\/m\.kugou\.com\/share\/song\.html\?chain=([0-9A-Za-z]{4,32})$/i.exec(
+    path,
+  );
+  if (mKugou) return buildKugouChainUrl(mKugou[1]);
+  const webKugou = /^https:\/\/www\.kugou\.com\/share\/([0-9A-Za-z]{4,32})(?:\.html)?$/i.exec(path);
+  return webKugou ? buildKugouChainUrl(webKugou[1]) : '';
 }
 
 /**
@@ -660,8 +676,11 @@ function buildKugouShareText(
  * 注意全角《》（）与「》」后无空格、「（」前有半角空格。
  */
 export function buildKugouStandardText(song: SongShareInput, url?: string): string {
-  return buildKugouShareText(song, url, '（@酷狗音乐）', () =>
-    buildKugouStandardShareFallbackUrl(song),
+  return buildKugouShareText(
+    song,
+    url ? normalizeKugouChainShareUrl(url) : undefined,
+    '（@酷狗音乐）',
+    () => buildKugouStandardShareFallbackUrl(song),
   );
 }
 
@@ -690,7 +709,9 @@ export function shareUrlForStyle(
   const hash = normalizeHash(song.hash);
   if (!hash) throw new Error('Invalid song share target');
   if (style === KUGOU_STANDARD_STYLE)
-    return trim(kugouChain) || buildKugouStandardShareFallbackUrl(song);
+    return kugouChain
+      ? normalizeKugouChainShareUrl(kugouChain)
+      : buildKugouStandardShareFallbackUrl(song);
   // 概念版：短链签发成功后用它，否则退回 h5 落地页长链
   if (style === KUGOU_CONCEPT_STYLE) return trim(kugouChain) || buildKugouQrUrl(song);
   if (style === 'echomusicnext-web') return buildSongShareUrl(hash);
