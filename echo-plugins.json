@@ -48,16 +48,6 @@
       "path": "plugins/folia-lyrics-skin"
     },
     {
-      "id": "github-accelerate",
-      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
-      "path": "plugins/github-accelerate"
-    },
-    {
-      "id": "std-vip-gift",
-      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
-      "path": "plugins/std-vip-gift"
-    },
-    {
       "id": "tingfm-radio",
       "repo": "https://github.com/EchoMusic-org/next-tingfm-radio"
     },
@@ -73,6 +63,16 @@
     {
       "id": "ximalaya-fm",
       "repo": "https://github.com/EchoMusic-org/next-ximalaya-fm"
+    },
+    {
+      "id": "github-accelerate",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/github-accelerate"
+    },
+    {
+      "id": "std-vip-gift",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/std-vip-gift"
     },
     {
       "id": "music-share-plus",
