@@ -2,6 +2,7 @@
 // 不依赖 SDK，也不被 QML 直接导入（入口会转出其中几个给分享弹窗用）。
 
 import { md5Hex } from './md5.ts';
+import { isKugouDigit, isKugouLowerCase, isKugouUpperCase } from './kugouUnicodeRanges.ts';
 
 export interface CardTemplate {
   id: string;
@@ -437,6 +438,26 @@ export const KUGOU_SIGNATURE_SALT = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
 const KUGOU_STANDARD_APPID = '3116';
 const KUGOU_STANDARD_CLIENTVER = '11440';
 
+/** Kugou `q6.c()` 的字符串编码；之后 `WeiXinLinkFetcher` 会再做一层 URL 编码。 */
+function kugouPercentEncode(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value.charAt(i);
+    const code = value.charCodeAt(i);
+    if (isKugouDigit(code) || isKugouLowerCase(code) || isKugouUpperCase(code)) {
+      out += ch;
+      continue;
+    }
+    if (code < 256) {
+      const hex = code.toString(16);
+      out += '%' + (hex.length === 1 ? '0' : '') + hex;
+    } else {
+      out += '%u' + code.toString(16);
+    }
+  }
+  return out;
+}
+
 /**
  * 官方 `ifs` 模板长链（内部用：**只**作为 sharesong.php 的 `url` 参数）。
  * 参数顺序与官方一致；`album_id` 缺失时省略（官方模板该位为空串）。
@@ -450,7 +471,7 @@ export function buildKugouStandardUrl(song: SongShareInput): string {
   const durationMs = Math.max(0, Math.round((Number(trim(song.duration)) || 0) * 1000));
   const params: string[] = [
     'action=single',
-    'filename=' + encodeURIComponent(trim(song.title)),
+    'filename=' + kugouPercentEncode(trim(song.title)),
     'hash=' + hash,
     'issoft=1',
     'timelen=' + durationMs,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import test from 'node:test';
 import { activate } from '../plugins/music-share-plus/src/entry.ts';
 import {
@@ -1697,16 +1697,16 @@ test('kugou-standard builds the official 20.9.0 intermediate url and text templa
     duration: 269,
   };
 
-  // 中间长链严格按官方模板参数顺序；filename 走 URL 编码
+  // 中间长链严格按官方模板参数顺序；filename 走 Kugou `q6.c()` 编码
   assert.equal(
     buildKugouStandardUrl(song),
-    `http://m.kugou.com/weibo/?action=single&filename=${encodeURIComponent('只是感觉')}` +
+    `http://m.kugou.com/weibo/?action=single&filename=%u53ea%u662f%u611f%u89c9` +
       `&hash=${HASH}&issoft=1&timelen=269000&chl=link&MicroBlog=2&album_id=978806`,
   );
   // 无专辑 id 时省略 album_id
   assert.equal(
     buildKugouStandardUrl({ ...song, albumId: '' }),
-    `http://m.kugou.com/weibo/?action=single&filename=${encodeURIComponent('只是感觉')}` +
+    `http://m.kugou.com/weibo/?action=single&filename=%u53ea%u662f%u611f%u89c9` +
       `&hash=${HASH}&issoft=1&timelen=269000&chl=link&MicroBlog=2`,
   );
   // 非法专辑 id / "0" 同样省略；时长缺失或非法按 0
@@ -1780,6 +1780,34 @@ test('kugou-standard builds the official 20.9.0 intermediate url and text templa
   assert.equal(shareUrlForStyle(song, 'kugou-concept'), buildKugouQrUrl(song));
   assert.equal(shareTextForStyle(song, 'kugou-concept'), buildKugouConceptText(song));
   assert.ok(shareTextForStyle(song, 'kugou-concept').includes('（@酷狗概念版）'));
+});
+
+test('kugou-standard filename uses Qt-compatible Kugou q6.c Unicode encoding', () => {
+  const filename = (title) =>
+    /[?&]filename=([^&]*)/.exec(buildKugouStandardUrl({ title, hash: HASH, duration: 0 }))?.[1] ||
+    '';
+  const cases = [
+    ['未填词', '%u672a%u586b%u8bcd'],
+    ['邓福如 AFÜ', '%u9093%u798f%u5982%20AFÜ'],
+    ['AFÜ', 'AFÜ'],
+    ['abcABC123', 'abcABC123'],
+    ['a b', 'a%20b'],
+    ['! %-_+', '%21%20%25%2d%5f%2b'],
+    ['。，！？', '%u3002%uff0c%uff01%uff1f'],
+    ['ǅǄǆ', '%u1c5Ǆǆ'],
+    ['ßİ', 'ßİ'],
+    ['١٢٣', '١٢٣'],
+    ['１２３', '１２３'],
+    ['🙂', '%ud83d%ude42'],
+    ['éÜ中', 'éÜ%u4e2d'],
+  ];
+  for (const [title, expected] of cases) assert.equal(filename(title), expected, title);
+
+  const source = readFileSync(
+    new URL('../plugins/music-share-plus/src/cardData.ts', import.meta.url),
+    'utf8',
+  );
+  assert.ok(!source.includes('\\p{'), 'Qt QML JS does not support Unicode regex property escapes');
 });
 
 test('kugou-standard preserves official m.kugou chain links', () => {
