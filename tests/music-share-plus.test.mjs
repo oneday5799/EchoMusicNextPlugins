@@ -55,6 +55,8 @@ import {
   normalizeCover,
   normalizeHash,
   pickAlbumAudioId,
+  pickAiSongId,
+  pickSourceId,
   shareTextForStyle,
   shareUrlForStyle,
   stripTitlePrefix,
@@ -71,6 +73,8 @@ const EMPTY_SONG = {
   duration: 0,
   albumAudioId: '',
   albumId: '',
+  sourceId: '',
+  aiSongId: '',
 };
 
 // ---------- 模板与文本 ----------
@@ -444,6 +448,8 @@ test('toCardSong handles host rows and empty sources without mutating input', ()
     duration: 269,
     albumAudioId: '123',
     albumId: '978806',
+    sourceId: '',
+    aiSongId: '',
   });
 });
 
@@ -469,6 +475,8 @@ test('toCardSong joins metadata artists and prioritizes explicit seconds over mi
       duration: 125.5,
       albumAudioId: '88',
       albumId: '520',
+      sourceId: '',
+      aiSongId: '',
     },
   );
 });
@@ -491,6 +499,8 @@ test('toCardSong extracts a singer prefix and floors raw millisecond durations',
       duration: 180,
       albumAudioId: '99',
       albumId: '',
+      sourceId: '',
+      aiSongId: '',
     },
   );
   assert.equal(toCardSong({ title: '前缀 - 歌曲', artist: '显式歌手' }).artist, '显式歌手');
@@ -1868,6 +1878,29 @@ test('parseKugouChainResponse accepts the official envelope and rejects failures
     'x',
   ])
     assert.equal(parseKugouChainResponse(bad), '', JSON.stringify(bad));
+});
+
+test('kugou-concept includes source_id + ai_song_id when provided + caches/picks them', () => {
+  const song = {
+    title: '世界未末日',
+    artist: '周杰伦',
+    hash: HASH,
+    albumAudioId: '32241293',
+    albumId: '982406',
+    sourceId: '589524259',
+    aiSongId: '123',
+    duration: 263,
+  };
+  const url = buildKugouQrUrl(song);
+  assert.ok(url.includes('source_id=589524259'));
+  assert.ok(url.includes('ai_song_id=123'));
+  // pick + merge
+  assert.equal(pickSourceId({ source_id: '589524259' }), '589524259');
+  assert.equal(pickSourceId({ data: { sourceId: 589524259 } }), '589524259');
+  assert.equal(pickAiSongId({ ai_song_id: '123' }), '123');
+  // pickSourceId etc. invalid
+  assert.equal(pickSourceId({ source_id: 'x' }), '');
+  assert.equal(pickAiSongId({ ai_song_id: '-1' }), '');
 });
 
 test('kugou-concept chain request swaps only the url template and clientver', () => {

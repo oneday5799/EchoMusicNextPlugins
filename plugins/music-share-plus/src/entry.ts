@@ -48,7 +48,7 @@ const PLUGIN_VERSION = '1.0.0';
 const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
 /** 播放队列可能很长，按页查找 */
 const QUEUE_PAGE_SIZE = 500;
-/** 酷狗短链签发的等待上限（毫秒）；超时回退官方模板长链 */
+/** sharesong.php 单次签发请求超时（毫秒）；失败后 `shareUrlForStyle` / `buildKugou*Text` 回退长链 */
 const KUGOU_CHAIN_TIMEOUT_MS = 5000;
 
 interface ShareEntry {
@@ -65,7 +65,11 @@ interface ShareSession {
   artist: string;
   /** 专辑 id（酷狗标准版长链的 album_id） */
   albumId: string;
-  /** 时长（秒，酷狗标准版长链的 timelen） */
+  /** kugou-concept `source_id`. */
+  sourceId: string;
+  /** kugou-concept `ai_song_id`. */
+  aiSongId: string;
+  /** 时长（秒）；kugou-standard `ifs`.`timelen`. */
   duration: number;
   /** 卡片二维码内容（长链） */
   qrUrl: string;
@@ -82,6 +86,8 @@ function shareInputOf(session: ShareSession) {
     albumAudioId: session.albumAudioId,
     albumId: session.albumId,
     duration: session.duration,
+    sourceId: session.sourceId,
+    aiSongId: session.aiSongId,
   };
 }
 
@@ -127,9 +133,19 @@ function errorText(error: unknown): string {
   return String((error as { message?: unknown } | null)?.message || error);
 }
 
-/** kugou 短链缓存 key：hash + album_audio_id；album_audio_id 影响 concept 签发，standard 无害。 */
+/** kugou 短链缓存 key：hash + album_audio_id + album_id；kugou-standard/concept `url`. */
 function kugouCacheKey(session: ShareSession): string {
-  return session.hash + '|' + String(session.albumAudioId || '');
+  return (
+    session.hash +
+    '|' +
+    String(session.albumAudioId || '') +
+    '|' +
+    String(session.albumId || '') +
+    '|' +
+    String(session.sourceId || '') +
+    '|' +
+    String(session.aiSongId || '')
+  );
 }
 
 export function activate(ctx: EchoPluginContext) {
@@ -143,9 +159,11 @@ export function activate(ctx: EchoPluginContext) {
   let selectedShareLinkStyle: ShareLinkStyle = DEFAULT_SHARE_LINK_STYLE;
   // 恢复存储是异步的；用户已手动改过就不再被回填覆盖
   let shareLinkStyleTouched = false;
-  // 酷狗标准版 / 概念版：hash → 已签发的短链（仅缓存成功结果；两版落地页不同，故分开存）
+  // 酷狗标准版 / 概念版：kugouCacheKey → 已签发的短链（仅缓存成功结果；两版落地页不同，故分开存）
   const kugouChainCache = new Map<string, string>();
   const kugouConceptCache = new Map<string, string>();
+  // 同 key + edition 的并发签发共用一个 sharesong 请求；结果（含失败）不污染成功缓存
+  const kugouInFlight = new Map<string, Promise<string>>();
   // 酷狗短链的设备标识：持久化复用，避免每次启动都换一套
   let kugouIdentity: KugouDeviceIdentity | null = null;
   let kugouIdentityLoading: Promise<KugouDeviceIdentity> | null = null;
@@ -277,6 +295,8 @@ export function activate(ctx: EchoPluginContext) {
       artist: song.artist,
       albumId: song.albumId,
       duration: song.duration,
+      sourceId: song.sourceId,
+      aiSongId: song.aiSongId,
       qrUrl,
       card: buildCardData(song, '', qrUrl),
       share: { url: '', text: '', title: song.title, hash, albumAudioId },
@@ -487,6 +507,26 @@ export function activate(ctx: EchoPluginContext) {
     const cached = cache.get(cacheKey);
     if (cached) return cached;
 
+    const inFlightKey = edition + '|' + cacheKey;
+    const pending = kugouInFlight.get(inFlightKey);
+    if (pending) return pending;
+
+    const promise = issueKugouChain(session, edition, cache, cacheKey);
+    kugouInFlight.set(inFlightKey, promise);
+    try {
+      return await promise;
+    } finally {
+      kugouInFlight.delete(inFlightKey);
+    }
+  }
+
+  /** 实际向 sharesong.php 签发；成功写缓存，失败返回空串（调用方回退长链）。 */
+  async function issueKugouChain(
+    session: ShareSession,
+    edition: KugouEdition,
+    cache: Map<string, string>,
+    cacheKey: string,
+  ): Promise<string> {
     const attempt = async (hashOnly: boolean): Promise<string> => {
       const identity = await loadKugouIdentity();
       const request = buildKugouChainRequest(
@@ -721,6 +761,7 @@ export function activate(ctx: EchoPluginContext) {
     session = null;
     kugouChainCache.clear();
     kugouConceptCache.clear();
+    kugouInFlight.clear();
   });
 }
 

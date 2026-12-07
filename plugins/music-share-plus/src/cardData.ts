@@ -320,8 +320,12 @@ export interface SongShareInput {
   hash: unknown;
   albumAudioId?: unknown;
   albumId?: unknown;
-  /** 时长（秒）；kugou `ifs`.`timelen`. */
+  /** 时长（秒）；kugou-standard `ifs`.`timelen`. */
   duration?: unknown;
+  /** kugou-concept `source_id`. */
+  sourceId?: unknown;
+  /** kugou-concept `ai_song_id`. */
+  aiSongId?: unknown;
 }
 
 /** 歌曲 → ShareTarget：id 为小写 32 位 hash；albumAudioId 为正数时放入 query（与宿主 shareSong 同规则）。 */
@@ -356,6 +360,10 @@ export function buildKugouQrUrl(song: SongShareInput): string {
   const num = Number(audioId);
   if (audioId && Number.isFinite(num) && num > 0)
     params.push('album_audio_id=' + String(Math.trunc(num)));
+  const sourceId = trim(song.sourceId);
+  if (/^\d+$/.test(sourceId) && sourceId !== '0') params.push('source_id=' + sourceId);
+  const aiSongId = trim(song.aiSongId);
+  if (/^\d+$/.test(aiSongId) && aiSongId !== '0') params.push('ai_song_id=' + aiSongId);
   return KUGOU_SONG_PAGE_URL + '?' + params.join('&');
 }
 
@@ -514,7 +522,7 @@ export function buildKugouSignString(params: Record<string, string | number>): s
   return out;
 }
 
-/** 计算 sharong.php 的 signature。 */
+/** 计算 sharesong.php 的 signature. */
 export function buildKugouSignature(params: Record<string, string | number>): string {
   return md5Hex(KUGOU_SIGNATURE_SALT + buildKugouSignString(params) + KUGOU_SIGNATURE_SALT);
 }
@@ -541,8 +549,8 @@ const KUGOU_CONCEPT_CLIENTVER = '11621';
  * 签名盐、排序串规则、其余参数完全一致。
  *
  * `hashOnly` 只对概念版有效：落地页省略 `album_audio_id`。
- * 服务端会校验 url 里的 `album_audio_id` 与 hash 是否匹配（不匹配 err_code=31001），
- * 而 `album_id` 与纯 hash 均不校验；宿主给的 id 过期时用 hashOnly 重试可签发成功。
+ * `album_audio_id` 与 hash 不匹配时服务端会报 err_code=31001；`hashOnly` 重试去掉 `album_audio_id`。
+ * kugou concept `q.f`. `album_id`.
  */
 export function buildKugouChainRequest(
   song: SongShareInput,
@@ -716,6 +724,10 @@ export interface CardSong {
   albumAudioId: string;
   /** 专辑 id（酷狗分享长链的 album_id 参数；缺失时标准版长链省略） */
   albumId: string;
+  /** kugou-concept `source_id`. */
+  sourceId: string;
+  /** kugou-concept `ai_song_id`. */
+  aiSongId: string;
 }
 
 function pickText(record: unknown, keys: readonly string[]): string {
@@ -787,6 +799,38 @@ export function pickAlbumAudioId(source: unknown): string {
   return /^\d+$/.test(text) && positive(text) ? text : '';
 }
 
+function pickPositiveNumberText(source: unknown, keys: readonly string[]): string {
+  if (!source || typeof source !== 'object') return '';
+  const record = source as Record<string, unknown>;
+  const data = record.data;
+  const candidates: unknown[] = [];
+  for (const key of keys) candidates.push(record[key]);
+  if (data && typeof data === 'object')
+    for (const key of keys) candidates.push((data as Record<string, unknown>)[key]);
+  for (const value of candidates) {
+    if (value == null || value === '') continue;
+    const num = Number(value);
+    if (Number.isFinite(num) && num > 0) return String(Math.trunc(num));
+  }
+  return '';
+}
+
+/** kugou-concept `source_id`. */
+export function pickSourceId(source: unknown): string {
+  return pickPositiveNumberText(source, ['sourceId', 'source_id', 'sourceID', 'sourceid']);
+}
+
+/** kugou-concept `ai_song_id`. */
+export function pickAiSongId(source: unknown): string {
+  return pickPositiveNumberText(source, [
+    'aiSongId',
+    'ai_song_id',
+    'aiSongID',
+    'aiSongId',
+    'mixsongid_ai',
+  ]);
+}
+
 /**
  * 从歌曲数据中提取专辑 id（酷狗分享长链的 album_id 参数）：
  * 宿主曲目对象用 camelCase（albumId），酷狗接口原始记录用 snake_case（album_id）。
@@ -822,6 +866,8 @@ export function toCardSong(source: unknown): CardSong {
     duration: 0,
     albumAudioId: '',
     albumId: '',
+    sourceId: '',
+    aiSongId: '',
   };
   if (!source || typeof source !== 'object') return empty;
   const record = source as Record<string, unknown>;
@@ -876,6 +922,8 @@ export function toCardSong(source: unknown): CardSong {
     duration,
     albumAudioId: pickAlbumAudioId(record),
     albumId: pickAlbumId(record),
+    sourceId: pickSourceId(record),
+    aiSongId: pickAiSongId(record),
   };
 }
 
@@ -891,6 +939,8 @@ export function mergeSong(base: CardSong | null, overlay: Partial<CardSong> | nu
         duration: 0,
         albumAudioId: '',
         albumId: '',
+        sourceId: '',
+        aiSongId: '',
       };
   if (!overlay) return merged;
   // duration 为 0 表示缺失；其余字段空串表示缺失
@@ -901,6 +951,8 @@ export function mergeSong(base: CardSong | null, overlay: Partial<CardSong> | nu
   if ((overlay.duration || 0) > 0) merged.duration = overlay.duration as number;
   if (trim(overlay.albumAudioId)) merged.albumAudioId = trim(overlay.albumAudioId);
   if (trim(overlay.albumId)) merged.albumId = trim(overlay.albumId);
+  if (trim(overlay.sourceId)) merged.sourceId = trim(overlay.sourceId);
+  if (trim(overlay.aiSongId)) merged.aiSongId = trim(overlay.aiSongId);
   return merged;
 }
 

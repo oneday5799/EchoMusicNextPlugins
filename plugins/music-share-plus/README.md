@@ -1,6 +1,6 @@
 # 音乐分享+ (music-share-plus)
 
-把歌曲生成精致的分享卡片：12 种样式，一键复制高清图片与分享链接。
+把歌曲生成精致分享卡片：12 种样式，一键复制高清图片；分享链接支持 EchoMusicNext / EchoMusic / 酷狗标准版 / 酷狗概念版，并记住上次选择。
 
 ## 分享链接格式
 
@@ -30,7 +30,7 @@
 纯 TS md5（`md5.ts`）+ `buildKugouChainRequest` + `buildKugouSignature`（盐 `LnT6xp…WdRSA`，
 `md5(salt + sorted k=v + salt)`，mid/dfid 仅需非空，`ctx.io` 持久化 `kugou-share-identity`）。
 `GET gateway.kugou.com/t.service/app/sharesong.php` → `m.kugou.com/share/song.html?chain=…` / `t1.kugou.com/<id>`。
-缓存 `kugouChainCache` / `kugouConceptCache`，**key `hash|albumAudioId`**。概念版 `album_audio_id`
+缓存 `kugouChainCache` / `kugouConceptCache`，**key `hash|albumAudioId|albumId`**。概念版 `album_audio_id`
 不匹配（err_code=31001）自动去掉它重签（`hashOnly`）。
 
 ## 歌曲数据
