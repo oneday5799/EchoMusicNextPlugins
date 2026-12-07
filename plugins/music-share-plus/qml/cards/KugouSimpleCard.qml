@@ -33,7 +33,7 @@ CardBase {
     }
     // 卡壳前景在封面之下
     KugouBackdrop {
-        source: '../assets/kugou/simple.png'
+        source: '../assets/kugou/simple.webp'
     }
     // .album：470×470 圆角封面
     Item {

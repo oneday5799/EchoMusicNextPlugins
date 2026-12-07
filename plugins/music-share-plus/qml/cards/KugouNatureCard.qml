@@ -15,7 +15,7 @@ CardBase {
         color: '#dce8f2'
     }
     KugouBackdrop {
-        source: '../assets/kugou/nature.jpg'
+        source: '../assets/kugou/nature.webp'
     }
     // .album：白窗里的 338×338 封面（直角）
     CardCover {

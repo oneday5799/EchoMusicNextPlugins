@@ -16,7 +16,7 @@ CardBase {
     }
     // 素材 783×1261，等比裁切铺满画布
     KugouBackdrop {
-        source: '../assets/kugou/liquid.jpg'
+        source: '../assets/kugou/liquid.webp'
     }
     // .album：470×470 圆角封面
     Item {

@@ -25,7 +25,7 @@ CardBase {
     }
     // .fg：CD 盒壳在上
     KugouBackdrop {
-        source: '../assets/kugou/album.png'
+        source: '../assets/kugou/album.webp'
     }
 
     KugouText {

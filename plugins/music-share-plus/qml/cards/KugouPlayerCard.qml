@@ -25,7 +25,7 @@ CardBase {
         source: card.coverUrl
     }
     KugouBackdrop {
-        source: '../assets/kugou/player.png'
+        source: '../assets/kugou/player.webp'
     }
 
     // 三行文字都是整宽居中
