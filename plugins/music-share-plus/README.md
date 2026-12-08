@@ -44,7 +44,7 @@
 ```bash
 node --import ./tests/helpers/register-echo-sdk.mjs --test tests/music-share-plus.test.mjs
 npx echo-plugin build plugins/music-share-plus --out dist
-npx echo-plugin validate dist/music-share-plus-1.0.1.echomod
+npx echo-plugin validate dist/music-share-plus-1.0.2.echomod
 ```
 
 Shader：5 个 `.frag` → `.qsb`；QML `SplitButton`；`Theme.floating`。见 `AGENTS.md`（根）。

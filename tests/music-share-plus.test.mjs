@@ -213,6 +213,50 @@ test('sharer name is used for kugou concept/standard + EchoMusic share text', ()
   assert.ok(shareTextForStyle(song, 'echomusic-web').startsWith('xxx 给你分享了歌曲「迷迭香」'));
 });
 
+test('registers Kugou share resolver + sharing permission + request context', async (t) => {
+  const f = activateHost(t);
+  await flushShareCommands();
+
+  const request = f.permissionRequests.find((item) => item.capability === 'sharing');
+  assert.ok(request);
+  assert.ok(String(request.purpose || '').includes('Kugou'));
+
+  const registration = f.sharingResolvers.get('kugou-share');
+  assert.ok(registration);
+  assert.equal(registration.definition.priority, 50);
+
+  const requests = [];
+  const result = await registration.definition.resolve({
+    text: 'https://t1.kugou.com/1WQVr76G8V2',
+    source: 'external',
+    request: {
+      context: {
+        net: {
+          request(options) {
+            requests.push(options);
+            return operation({
+              status: 200,
+              statusText: 'OK',
+              headers: {},
+              data: '',
+              url:
+                'https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=' +
+                HASH +
+                '&album_id=37861060&album_audio_id=259479795',
+            });
+          },
+        },
+      },
+    },
+  });
+  assert.equal(requests.length, 1);
+  assert.deepEqual(result, {
+    type: 'song',
+    id: HASH,
+    query: { albumAudioId: '259479795', albumId: '37861060' },
+  });
+});
+
 test('分享用户名 setting defaults on and applies to every share style', async (t) => {
   const f = activateHost(t, {
     metadata(name) {
@@ -980,6 +1024,8 @@ function activateHost(
   const disposers = [];
   const models = [];
   const batches = [];
+  const sharingResolvers = new Map();
+  const permissionRequests = [];
   const settingsComponents = [];
   const observers = [];
   const playerObservers = [];
@@ -1026,6 +1072,22 @@ function activateHost(
       const handle = registration();
       playerObservers.push({ callback, handle });
       return handle;
+    },
+    permissions: {
+      granted() {
+        return false;
+      },
+      request(capability, purpose) {
+        permissionRequests.push({ capability, purpose });
+        return operation(true);
+      },
+    },
+    sharing: {
+      registerResolver(id, definition) {
+        const handle = registration();
+        sharingResolvers.set(id, { definition, handle });
+        return handle;
+      },
     },
     ui: {
       state: uiState,
@@ -1137,6 +1199,8 @@ function activateHost(
     ioWrites,
     models,
     batches,
+    sharingResolvers,
+    permissionRequests,
     settingsComponents,
     observers,
     emitPart(part, type = 'added') {

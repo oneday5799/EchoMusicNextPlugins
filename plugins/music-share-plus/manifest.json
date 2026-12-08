@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "id": "music-share-plus",
   "name": "音乐分享+",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "音乐分享功能增强：提供多种分享样式；生成 EchoMusicNext/EchoMusic/酷狗标准版/酷狗概念版 分享链接；自动识别 原版/Next版分享链接。",
   "author": "Oneday5799",
   "license": "SEE LICENSE IN LICENSE",
@@ -20,6 +20,7 @@
       "playback.queue",
       "kugou.api",
       "net.request",
+      "sharing.resolvers",
       "ui.songMenu",
       "ui.parts",
       "ui.composition",
@@ -33,7 +34,7 @@
       "clipboard.write"
     ]
   },
-  "capabilities": ["kugouApi", "unrestrictedNetwork", "navigation"],
+  "capabilities": ["kugouApi", "unrestrictedNetwork", "navigation", "sharing"],
   "contexts": ["main"],
   "tags": ["分享", "卡片", "share"]
 }

@@ -37,13 +37,14 @@ import {
   type KugouEdition,
   type ShareLinkStyle,
 } from './cardData.ts';
+import { resolveKugouShare } from './kugouShareResolver.ts';
 
 // 分享弹窗（QML）直接导入本模块：异步命令的 Promise 适配与导出尺寸换算都在这里
 export { awaitOperation } from 'echo:plugin-sdk';
 export { captureLayout, captureLayoutAt, exportRatio } from './cardData.ts';
 
 // 与 manifest.version 同步（宿主上下文不暴露 manifest）
-const PLUGIN_VERSION = '1.0.1';
+const PLUGIN_VERSION = '1.0.2';
 /** 宿主剪贴板图片上限 */
 const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
 /** 播放队列可能很长，按页查找 */
@@ -695,6 +696,33 @@ export function activate(ctx: EchoPluginContext) {
     return { ...query, hash: query.hash, albumAudioId: query.mixSongId };
   }
 
+  /** Kugou concept + standard incoming share links; native EchoMusic links run first. */
+  async function registerKugouShareResolver(): Promise<void> {
+    try {
+      if (!ctx.sharing || !ctx.permissions || disposed) return;
+      const granted =
+        ctx.permissions.granted('sharing') ||
+        (await awaitOperation(
+          ctx.permissions.request('sharing', '识别 Kugou 标准版与概念版分享链接并打开对应歌曲'),
+        ));
+      if (!granted || disposed || !ctx.sharing) return;
+
+      const registration = ctx.sharing.registerResolver('kugou-share', {
+        priority: 50,
+        async resolve({ text, request }) {
+          return resolveKugouShare(text, request.context);
+        },
+      });
+      if (!registration) return;
+      if (disposed) registration.dispose();
+      else entryLeases.push(registration);
+    } catch (error) {
+      console.warn(
+        '[music-share-plus] Kugou share resolver registration failed：' + errorText(error),
+      );
+    }
+  }
+
   function refreshEntry(entry: ShareEntry) {
     const song = entry.detail ? detailSong() : ctx.player.snapshot?.track;
     if (!entry.part.valid || !normalizeHash(song?.hash)) {
@@ -819,6 +847,7 @@ export function activate(ctx: EchoPluginContext) {
       if (!disposed) console.warn('[music-share-plus] 详情分享保留宿主入口：' + errorText(error));
     }
   }
+  void registerKugouShareResolver();
   void watchRoute();
   void restoreShareUsername();
   void restoreShareLinkStyle();
