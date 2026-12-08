@@ -103,7 +103,7 @@ export function md5Hex(input: string): string {
       const tmp = d;
       d = c;
       c = b;
-      const sum = add32(add32(add32(a, f), add32(MD5_K[i], m[g])), 0);
+      const sum = add32(add32(a, f), add32(MD5_K[i], m[g]));
       b = add32(b, rol(sum, MD5_SHIFTS[i]));
       a = tmp;
     }

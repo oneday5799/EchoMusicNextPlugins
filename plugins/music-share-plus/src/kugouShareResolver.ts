@@ -1,5 +1,5 @@
 import { awaitOperation, type EchoPluginContext, type ShareTarget } from 'echo:plugin-sdk';
-import { normalizeHash } from './cardData.ts';
+import { normalizeHash, positiveIntegerString } from './cardData.ts';
 
 interface KugouUrlQuery {
   getAll(key: string): string[];
@@ -49,8 +49,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function cleanQuery(query: KugouQuery): KugouQuery {
   const out: KugouQuery = {};
-  const albumAudioId = trim(query.albumAudioId);
-  const albumId = trim(query.albumId);
+  const albumAudioId = positiveIntegerString(query.albumAudioId);
+  const albumId = positiveIntegerString(query.albumId);
   if (albumAudioId) out.albumAudioId = albumAudioId;
   if (albumId) out.albumId = albumId;
   return out;
@@ -116,27 +116,37 @@ function extractUrls(text: string): string[] {
   return matches.map(stripUrlPunctuation).filter(Boolean);
 }
 
+const KUGOU_MAX_URL_CANDIDATES = 4;
+const KUGOU_TOTAL_TIMEOUT_MS = 12000;
+
+function kugouCandidateRank(url: KugouUrl): number {
+  if (parseKugouConceptH5(url)) return 0;
+  if (parseKugouConceptT1Url(url)) return 1;
+  if (parseMKugouChain(url)) return 2;
+  if (parseMKugouActionSingle(url)) return 3;
+  if (parseWwwKugouShare(url)) return 4;
+  return 99;
+}
+
 function kugouUrlsIn(text: string): KugouUrl[] {
-  const out: KugouUrl[] = [];
+  const ranked: Array<{ url: KugouUrl; rank: number; order: number }> = [];
   const seen = new Set<string>();
   const kugouConceptShortLinks = text.match(KUGOU_T1_URL_RE) ?? [];
+  let order = 0;
   for (const candidate of [...kugouConceptShortLinks, ...extractUrls(text)]) {
     const url = safeUrl(candidate);
     if (!url) continue;
-    const host = url.hostname.toLowerCase();
-    if (
-      host !== 'm.kugou.com' &&
-      host !== 'www.kugou.com' &&
-      host !== 't1.kugou.com' &&
-      host !== 'h5.kugou.com'
-    )
-      continue;
+    const rank = kugouCandidateRank(url);
+    if (rank === 99) continue;
     const key = url.toString();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(url);
+    ranked.push({ url, rank, order: order++ });
   }
-  return out;
+  return ranked
+    .sort((a, b) => a.rank - b.rank || a.order - b.order)
+    .slice(0, KUGOU_MAX_URL_CANDIDATES)
+    .map((item) => item.url);
 }
 
 function extractBalancedJson(html: string, markerRe: RegExp, open: '{' | '['): unknown | null {
@@ -191,8 +201,12 @@ function targetFromMKugouSharePage(html: string, urlQuery: KugouQuery = {}): Sha
   return songTarget(
     data.hash,
     cleanQuery({
-      albumAudioId: trim(data.album_audio_id) || trim(urlQuery.albumAudioId),
-      albumId: trim(data.albumid) || trim(data.req_albumid) || trim(urlQuery.albumId),
+      albumAudioId:
+        positiveIntegerString(data.album_audio_id) || positiveIntegerString(urlQuery.albumAudioId),
+      albumId:
+        positiveIntegerString(data.albumid) ||
+        positiveIntegerString(data.req_albumid) ||
+        positiveIntegerString(urlQuery.albumId),
     }),
   );
 }
@@ -205,17 +219,13 @@ function targetFromWwwKugouSharePage(html: string, urlQuery: KugouQuery = {}): S
     const target = songTarget(
       value.hash,
       cleanQuery({
-        albumAudioId: trim(urlQuery.albumAudioId),
-        albumId: trim(value.album_id) || trim(urlQuery.albumId),
+        albumAudioId: positiveIntegerString(urlQuery.albumAudioId),
+        albumId: positiveIntegerString(value.album_id) || positiveIntegerString(urlQuery.albumId),
       }),
     );
     if (target) return target;
   }
   return null;
-}
-
-function conceptQuery(url: KugouUrl): KugouQuery {
-  return queryForUrl(url);
 }
 
 export function parseKugouConceptFinalUrl(value: string): ShareTarget | null {
@@ -228,7 +238,7 @@ export function parseKugouConceptFinalUrl(value: string): ShareTarget | null {
   )
     return null;
   if (url.searchParams.getAll('hash').length !== 1) return null;
-  return songTarget(uniqueQueryValue(url, 'hash'), conceptQuery(url));
+  return songTarget(uniqueQueryValue(url, 'hash'), queryForUrl(url));
 }
 
 function parseKugouConceptH5(url: KugouUrl): ShareTarget | null {
@@ -277,15 +287,16 @@ function parseWwwKugouShare(url: KugouUrl): KugouUrl | null {
 async function fetchKugouText(
   io: KugouShareIo | null,
   url: KugouUrl,
+  timeoutMs: number = KUGOU_REQUEST_TIMEOUT_MS,
 ): Promise<KugouFetchResult | null> {
-  if (!io) return null;
+  if (!io || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return null;
   try {
     const response = await awaitOperation(
       io.net.request({
         url: url.toString(),
         method: 'GET',
         responseType: 'text',
-        timeoutMs: KUGOU_REQUEST_TIMEOUT_MS,
+        timeoutMs,
         maxResponseBytes: KUGOU_MAX_RESPONSE_BYTES,
         headers: { 'User-Agent': KUGOU_MOBILE_UA },
       }),
@@ -300,17 +311,24 @@ async function fetchKugouText(
   }
 }
 
+function kugouTimeoutFor(deadline: number): number {
+  const remaining = deadline - Date.now();
+  return remaining <= 0 ? 0 : Math.min(KUGOU_REQUEST_TIMEOUT_MS, remaining);
+}
+
 async function resolveMKugouChain(
   url: KugouUrl,
   io: KugouShareIo | null,
+  deadline: number,
 ): Promise<ShareTarget | null> {
-  const response = await fetchKugouText(io, url);
+  const response = await fetchKugouText(io, url, kugouTimeoutFor(deadline));
   return response ? targetFromMKugouSharePage(response.body, queryForUrl(url)) : null;
 }
 
 async function resolveMKugouActionSingle(
   url: KugouUrl,
   io: KugouShareIo | null,
+  deadline: number,
 ): Promise<ShareTarget | null> {
   const query = queryForUrl(url);
   const hash = uniqueQueryValue(url, 'hash');
@@ -318,44 +336,47 @@ async function resolveMKugouActionSingle(
     const direct = songTarget(hash, query);
     if (direct) return direct;
   }
-  const response = await fetchKugouText(io, url);
+  const response = await fetchKugouText(io, url, kugouTimeoutFor(deadline));
   return response ? targetFromMKugouSharePage(response.body, query) : null;
 }
 
 async function resolveWwwKugouShare(
   url: KugouUrl,
   io: KugouShareIo | null,
+  deadline: number,
 ): Promise<ShareTarget | null> {
-  const response = await fetchKugouText(io, url);
+  const response = await fetchKugouText(io, url, kugouTimeoutFor(deadline));
   return response ? targetFromWwwKugouSharePage(response.body, queryForUrl(url)) : null;
 }
 
 async function resolveKugouConceptT1(
   url: KugouUrl,
   io: KugouShareIo | null,
+  deadline: number,
 ): Promise<ShareTarget | null> {
-  const response = await fetchKugouText(io, url);
+  const response = await fetchKugouText(io, url, kugouTimeoutFor(deadline));
   return response ? parseKugouConceptFinalUrl(response.url) : null;
 }
 
 async function resolveKugouUrl(
   url: KugouUrl,
   io: KugouShareIo | null,
+  deadline: number,
 ): Promise<ShareTarget | null> {
   const conceptH5 = parseKugouConceptH5(url);
   if (conceptH5) return conceptH5;
 
   const conceptT1 = parseKugouConceptT1Url(url);
-  if (conceptT1) return resolveKugouConceptT1(conceptT1, io);
+  if (conceptT1) return resolveKugouConceptT1(conceptT1, io, deadline);
 
   const mChain = parseMKugouChain(url);
-  if (mChain) return resolveMKugouChain(mChain, io);
+  if (mChain) return resolveMKugouChain(mChain, io, deadline);
 
   const mAction = parseMKugouActionSingle(url);
-  if (mAction) return resolveMKugouActionSingle(mAction, io);
+  if (mAction) return resolveMKugouActionSingle(mAction, io, deadline);
 
   const www = parseWwwKugouShare(url);
-  if (www) return resolveWwwKugouShare(www, io);
+  if (www) return resolveWwwKugouShare(www, io, deadline);
 
   return null;
 }
@@ -369,10 +390,13 @@ export async function resolveKugouShare(
   const urls = kugouUrlsIn(text);
   if (!urls.length) return null;
 
-  // Prefer an already complete concept `h5` URL if share wording contains multiple links.
+  const deadline = Date.now() + KUGOU_TOTAL_TIMEOUT_MS;
+  // Complete concept `h5` URLs win when share wording contains multiple links.
   for (const url of urls) {
-    const target = await resolveKugouUrl(url, io);
+    if (Date.now() >= deadline && !parseKugouConceptH5(url)) break;
+    const target = await resolveKugouUrl(url, io, deadline);
     if (target) return target;
+    if (Date.now() >= deadline) break;
   }
   return null;
 }

@@ -39,7 +39,7 @@ CardBase {
             cornerRadius: 54
             offset: Qt.vector2d(0, 2)
             blur: 8
-                        color: '#80000000'
+            color: '#80000000'
         }
         Repeater {
             // [半径, 颜色]
@@ -72,12 +72,13 @@ CardBase {
             cornerRadius: 30
             offset: Qt.vector2d(0, 26)
             blur: 70
-                        color: '#66463c23'
+            color: '#66463c23'
         }
         Rectangle {
             anchors.fill: parent
             radius: 30
-            gradient: Gradient {                GradientStop {
+            gradient: Gradient {
+                GradientStop {
                     position: 0
                     color: '#33363f'
                 }
@@ -127,7 +128,7 @@ CardBase {
                     cornerRadius: 10
                     offset: Qt.vector2d(0, 4)
                     blur: 12
-                                        color: '#2e000000'
+                    color: '#2e000000'
                 }
                 CardCover {
                     anchors.fill: parent

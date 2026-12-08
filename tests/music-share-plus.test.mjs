@@ -2621,3 +2621,305 @@ test('dispose during showDialog closes the late handle and never reopens it', as
   assert.equal(f.states.length, 1);
   assert.deepEqual(f.notices, []);
 });
+
+// ---------- review regressions: session atomicity / async cleanup / cache ----------
+
+const shareMenuOf = (f) => [...f.menus.values()][0];
+const kugouChainOk = (id = '1AbC1234') =>
+  operation({
+    status: 200,
+    statusText: 'OK',
+    headers: {},
+    data: { err_code: 0, data: { id } },
+    url: '',
+  });
+
+test('copy-link session switch copies original session and never publishes it over replacement', async (t) => {
+  const pending = pendingOperation();
+  const f = activateHost(t, { request: () => pending.op });
+  selectSong(f, { ...CURRENT_SONG, title: '晴天', artist: '周杰伦', hash: HASH });
+  await flushShareCommands();
+
+  const copyPromise = f.commands.get('copy-link')({ style: 'kugou-standard' });
+  await flushShareCommands();
+  shareMenuOf(f).onSelect({
+    track: { ...OTHER_SONG, title: '另一首', artist: '其他歌手', hash: OTHER_HASH },
+  });
+  await flushShareCommands();
+
+  pending.resolve({ status: 200, data: { err_code: 0, data: { id: '1AbC1234' } } });
+  assert.deepEqual(await copyPromise, { ok: true });
+
+  const copied = String(f.textWrites.at(-1));
+  assert.ok(copied.includes('晴天'), copied);
+  assert.ok(copied.includes('周杰伦'), copied);
+  assert.ok(copied.includes('https://m.kugou.com/share/song.html?chain=1AbC1234'), copied);
+  assert.ok(!copied.includes('另一首'), copied);
+  assert.ok(!copied.includes('其他歌手'), copied);
+  assert.ok(!copied.includes(OTHER_HASH), copied);
+  assert.equal(f.states.at(-1).card.name, '另一首', 'must not publish original over replacement');
+});
+
+test('copy-link dispose while Kugou pending returns without error, clipboard, or late output', async (t) => {
+  const pending = pendingOperation();
+  const f = activateHost(t, { request: () => pending.op });
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+
+  const copyPromise = f.commands.get('copy-link')({ style: 'kugou-concept' });
+  await flushShareCommands();
+  f.dispose();
+  pending.resolve({ status: 200, data: { err_code: 0, data: { id: '1AbC1234' } } });
+
+  assert.deepEqual(await copyPromise, { ok: false });
+  assert.deepEqual(f.textWrites, []);
+  assert.deepEqual(f.notices, []);
+});
+
+test('openShare dialogActive unified error handling reports rejection', async (t) => {
+  const f = activateHost(t);
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+
+  f.ctx.playlist.snapshot = [{ key: 'broken', active: true, count: 1 }];
+  f.ctx.playlist.tracks = () => {
+    throw new Error('review queue failure');
+  };
+  shareMenuOf(f).onSelect({ track: { hash: OTHER_HASH, title: 'x' } });
+  await flushShareCommands();
+  await flushShareCommands();
+
+  assert.ok(
+    f.notices.some((n) => n.level === 'warning' && n.message === '分享卡片打开失败'),
+    JSON.stringify(f.notices),
+  );
+});
+
+test('openSession rechecks disposed after sharerName and does not issue Kugou chain', async (t) => {
+  const pendingUser = pendingOperation();
+  const f = activateHost(t);
+  let userDetailCalled = false;
+  f.ctx.kugou.request = (name) => {
+    if (name === 'userDetail') {
+      userDetailCalled = true;
+      return pendingUser.op;
+    }
+    return operation([]);
+  };
+  f.commands.get('select-share-link-style')({ id: 'kugou-standard' });
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  assert.equal(userDetailCalled, true);
+
+  f.dispose();
+  pendingUser.resolve({ nickname: 'review user' });
+  await flushShareCommands();
+  await flushShareCommands();
+
+  assert.ok(!f.requests.some((request) => String(request.url).includes('sharesong.php')));
+});
+
+test('set-share-username async revision prevents stale sharer + persistence', async (t) => {
+  const first = pendingOperation();
+  const second = pendingOperation();
+  let userDetailCalls = 0;
+  const f = activateHost(t);
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  f.ctx.kugou.request = (name) => {
+    if (name !== 'userDetail') return operation([]);
+    userDetailCalls += 1;
+    return userDetailCalls === 1 ? first.op : second.op;
+  };
+
+  const older = f.commands.get('set-share-username')({ enabled: true });
+  const newer = f.commands.get('set-share-username')({ enabled: false });
+  assert.equal(await newer, false);
+  first.resolve({ nickname: 'stale nickname' });
+  assert.equal(await older, false);
+  await flushShareCommands();
+
+  const writes = f.ioWrites.filter((write) => write.key === 'share-username');
+  assert.deepEqual(writes.at(-1), { key: 'share-username', value: false });
+  assert.equal(f.states.at(-1).shareUsername, false);
+  assert.ok(!f.states.at(-1).share.text.startsWith('stale nickname'));
+});
+
+test('set-share-username rechecks disposed after sharerName before session + persistence', async (t) => {
+  const pendingUser = pendingOperation();
+  const f = activateHost(t);
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  f.ctx.kugou.request = (name) => (name === 'userDetail' ? pendingUser.op : operation([]));
+
+  const promise = f.commands.get('set-share-username')({ enabled: true });
+  await flushShareCommands();
+  f.dispose();
+  pendingUser.resolve({ nickname: 'review user' });
+  assert.equal(await promise, true);
+  assert.ok(!f.ioWrites.some((write) => write.key === 'share-username'));
+});
+
+test('kugou-standard cache key tracks title + duration + albumId', async (t) => {
+  const f = activateHost(t, { request: () => kugouChainOk() });
+  const base = { ...CURRENT_SONG, title: 'A', duration: 100, albumId: '1' };
+  selectSong(f, base);
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-standard' });
+  const firstRequests = f.requests.length;
+
+  shareMenuOf(f).onSelect({ track: { ...base, title: 'B', duration: 200 } });
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-standard' });
+  assert.equal(f.requests.length, firstRequests + 1, 'title/duration changes require new chain');
+});
+
+test('kugou-standard cache key excludes concept-only ids', async (t) => {
+  const f = activateHost(t, { request: () => kugouChainOk() });
+  const base = {
+    ...CURRENT_SONG,
+    title: 'A',
+    duration: 100,
+    albumId: '1',
+    albumAudioId: '9',
+    sourceId: '2',
+    aiSongId: '3',
+  };
+  selectSong(f, base);
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-standard' });
+  const firstRequests = f.requests.length;
+
+  shareMenuOf(f).onSelect({
+    track: { ...base, albumAudioId: '99', sourceId: '99', aiSongId: '99' },
+  });
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-standard' });
+  assert.equal(
+    f.requests.length,
+    firstRequests,
+    'concept-only ids do not affect Kugou standard key',
+  );
+});
+
+test('kugou-concept cache key includes hash + album ids + source_id + ai_song_id', async (t) => {
+  const f = activateHost(t, {
+    request: () =>
+      operation({
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        data: { err_code: 0, data: { short_path: 'https://t1.kugou.com/1AbC1234' } },
+        url: '',
+      }),
+  });
+  const base = {
+    ...CURRENT_SONG,
+    albumAudioId: '1',
+    albumId: '2',
+    sourceId: '3',
+    aiSongId: '4',
+  };
+  selectSong(f, base);
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-concept' });
+  const firstRequests = f.requests.length;
+
+  shareMenuOf(f).onSelect({ track: { ...base, sourceId: '99' } });
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-concept' });
+  assert.equal(f.requests.length, firstRequests + 1);
+});
+
+test('kugouChain cache is LRU bounded at 128 entries', async (t) => {
+  const f = activateHost(t, { request: () => kugouChainOk() });
+  for (let i = 0; i < 129; i += 1) {
+    shareMenuOf(f).onSelect({
+      track: {
+        ...CURRENT_SONG,
+        hash: String(i).padStart(32, '0'),
+        title: 'song ' + i,
+        coverUrl: 'https://example.com/' + i + '.jpg',
+        duration: 1,
+      },
+    });
+    await flushShareCommands();
+    await f.commands.get('copy-link')({ style: 'kugou-standard' });
+  }
+  // The first key has been evicted; replaying it must sign again.
+  const requestCount = f.requests.length;
+  shareMenuOf(f).onSelect({
+    track: { ...CURRENT_SONG, hash: '0'.repeat(32), title: 'song 0', duration: 1 },
+  });
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-standard' });
+  assert.ok(f.requests.length > requestCount);
+});
+
+test('kugou in-flight dispose cancels operation; late completion cannot repopulate cache', async (t) => {
+  const pending = pendingOperation();
+  let cancelled = 0;
+  pending.op.cancel = () => {
+    cancelled += 1;
+  };
+  const f = activateHost(t, { request: () => pending.op });
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  const copyPromise = f.commands
+    .get('copy-link')({ style: 'kugou-standard' })
+    .catch(() => null);
+  await flushShareCommands();
+
+  const originalSet = Map.prototype.set;
+  const cacheWrites = [];
+  Map.prototype.set = function (key, value) {
+    cacheWrites.push({ key, value });
+    return originalSet.call(this, key, value);
+  };
+  try {
+    f.dispose();
+    assert.ok(cancelled > 0);
+    cacheWrites.length = 0;
+    pending.resolve({ status: 200, data: { err_code: 0, data: { id: '1AbC1234' } } });
+    await copyPromise;
+    await flushShareCommands();
+    assert.ok(
+      !cacheWrites.some((x) => typeof x.value === 'string' && x.value.includes('m.kugou.com')),
+      JSON.stringify(cacheWrites),
+    );
+  } finally {
+    Map.prototype.set = originalSet;
+  }
+});
+
+test('non-finite durations + invalid numeric ids are sanitized', () => {
+  assert.equal(formatDuration(Infinity), '00:00');
+  assert.equal(formatDuration(-Infinity), '00:00');
+  assert.equal(formatDuration(NaN), '00:00');
+  assert.equal(formatDuration(1e300), formatDuration(Number.MAX_SAFE_INTEGER));
+
+  const hash = HASH;
+  for (const invalid of ['abc', '-1', '0', '1.5', Infinity, NaN]) {
+    const url = buildKugouQrUrl({
+      hash,
+      albumAudioId: invalid,
+      albumId: invalid,
+      sourceId: invalid,
+      aiSongId: invalid,
+    });
+    assert.ok(!url.includes('album_audio_id='), url);
+    assert.ok(!url.includes('album_id='), url);
+    assert.ok(!url.includes('source_id='), url);
+    assert.ok(!url.includes('ai_song_id='), url);
+  }
+  assert.ok(buildKugouStandardUrl({ hash, duration: Infinity }).includes('timelen=0'));
+  assert.ok(
+    buildKugouStandardUrl({ hash, duration: 1e300 }).includes('timelen=' + Number.MAX_SAFE_INTEGER),
+  );
+  assert.ok(buildKugouStandardShareFallbackUrl({ hash, duration: Infinity }).includes('timelen=0'));
+  assert.ok(
+    buildKugouStandardShareFallbackUrl({ hash, duration: 1e300 }).includes(
+      'timelen=' + Number.MAX_SAFE_INTEGER,
+    ),
+  );
+});

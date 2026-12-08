@@ -297,6 +297,52 @@ test('network errors + invalid responses return null, not throw', async () => {
   );
 });
 
+test('invalid optional album ids are omitted without rejecting valid song hash', async () => {
+  for (const extra of [
+    'album_id=abc',
+    'album_id=-1',
+    'album_id=0',
+    'album_id=1.5',
+    'album_audio_id=abc',
+    'album_audio_id=-1',
+    'album_audio_id=0',
+    'album_audio_id=1.5',
+  ]) {
+    const target = await resolveKugouShare(conceptH5(extra), null);
+    assert.deepEqual(target, song(HASH), extra);
+  }
+  assert.deepEqual(
+    await resolveKugouShare(conceptH5('album_id=1&album_audio_id=2'), null),
+    song(HASH, { albumAudioId: '2', albumId: '1' }),
+  );
+});
+
+test('complete concept h5 wins over concept t1 regardless of share wording order', async () => {
+  const complete = conceptH5('album_id=1&album_audio_id=2');
+  const short = `https://t1.kugou.com/${T1}`;
+  let requested = '';
+  const io = ioWith((options) => {
+    requested = options.url;
+    return response(conceptH5());
+  });
+  const target = await resolveKugouShare(`${short}\n${complete}`, io);
+  assert.deepEqual(target, song(HASH, { albumAudioId: '2', albumId: '1' }));
+  assert.equal(requested, '', 'already complete concept h5 needs no short-link request');
+});
+
+test('Kugou candidate scan is stable and bounded', async () => {
+  let requestCount = 0;
+  const io = ioWith(() => {
+    requestCount += 1;
+    return response('');
+  });
+  const links = ['AAAA', 'AAAB', 'AAAC', 'AAAD', 'AAAE', 'AAAF', 'AAAG', 'AAAH'].map(
+    (chain) => `https://m.kugou.com/share/song.html?chain=${chain}`,
+  );
+  await resolveKugouShare(links.join('\n'), io);
+  assert.equal(requestCount, 4);
+});
+
 test('manifest declares sharing resolver + sharing capability; source contains no eval', () => {
   const root = new URL('../plugins/music-share-plus/', import.meta.url);
   const manifest = JSON.parse(readFileSync(new URL('manifest.json', root), 'utf8'));

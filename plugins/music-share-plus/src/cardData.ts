@@ -72,12 +72,31 @@ export function normalizeHash(value: unknown): string {
 
 // ---------- 文本 ----------
 
-/** 秒数 → mm:ss；负数、NaN 一律按 0 处理。 */
+/** 秒数 → mm:ss；负数、NaN、Infinity 一律按 0 处理。 */
 export function formatDuration(seconds: unknown): string {
-  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const numeric = Number(seconds);
+  const finite = Number.isFinite(numeric) ? numeric : 0;
+  const total = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(finite)));
   const minutes = Math.floor(total / 60);
   const rest = total % 60;
   return twoDigits(minutes) + ':' + twoDigits(rest);
+}
+
+/** 正整数 ID；空值、非法数字、小数、非正数、超出 JS safe integer 都返回空串。 */
+export function positiveIntegerString(value: unknown): string {
+  if (value == null || value === '') return '';
+  const numeric = Number(trim(value));
+  if (!Number.isSafeInteger(numeric) || numeric <= 0) return '';
+  return String(numeric);
+}
+
+/** 秒数 duration → 非负安全整数毫秒；非法 / 非有限数按 0，溢出钳制到 MAX_SAFE_INTEGER。 */
+export function safeDurationSecondsToMs(value: unknown): number {
+  const numeric = Number(trim(value));
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  const rawMilliseconds = numeric * 1000;
+  if (!Number.isFinite(rawMilliseconds)) return Number.MAX_SAFE_INTEGER;
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.round(rawMilliseconds));
 }
 
 function twoDigits(value: number): string {
@@ -123,10 +142,8 @@ export function buildSongShareUrl(hash: unknown): string {
 /** album_audio_id 缺失或非法时仅带 hash。 */
 export function buildSongQrUrl(hash: unknown, albumAudioId: unknown): string {
   const params = ['hash=' + encodeURIComponent(trim(hash))];
-  const audioId = trim(albumAudioId);
-  const num = Number(audioId);
-  if (audioId && Number.isFinite(num) && num > 0)
-    params.push('album_audio_id=' + String(Math.trunc(num)));
+  const audioId = positiveIntegerString(albumAudioId);
+  if (audioId) params.push('album_audio_id=' + audioId);
   return KUGOU_SONG_PAGE_URL + '?' + params.join('&');
 }
 
@@ -339,9 +356,8 @@ export function buildSongShareTarget(song: SongShareInput): ShareTarget {
   const hash = normalizeHash(song.hash);
   if (!hash) throw new Error('Invalid song share target');
   const query: ShareTargetQuery = {};
-  const albumAudioId = trim(song.albumAudioId);
-  const num = Number(albumAudioId);
-  if (albumAudioId && Number.isFinite(num) && num > 0) query.albumAudioId = String(Math.trunc(num));
+  const albumAudioId = positiveIntegerString(song.albumAudioId);
+  if (albumAudioId) query.albumAudioId = albumAudioId;
   const target: ShareTarget = { type: 'song', id: hash };
   const title = trim(song.title);
   if (title) target.title = title;
@@ -360,16 +376,14 @@ export function buildKugouQrUrl(song: SongShareInput): string {
   const hash = normalizeHash(song.hash);
   if (!hash) throw new Error('Invalid song share target');
   const params: string[] = ['hash=' + encodeURIComponent(hash)];
-  const albumId = trim(song.albumId);
-  if (/^\d+$/.test(albumId) && albumId !== '0') params.push('album_id=' + albumId);
-  const audioId = trim(song.albumAudioId);
-  const num = Number(audioId);
-  if (audioId && Number.isFinite(num) && num > 0)
-    params.push('album_audio_id=' + String(Math.trunc(num)));
-  const sourceId = trim(song.sourceId);
-  if (/^\d+$/.test(sourceId) && sourceId !== '0') params.push('source_id=' + sourceId);
-  const aiSongId = trim(song.aiSongId);
-  if (/^\d+$/.test(aiSongId) && aiSongId !== '0') params.push('ai_song_id=' + aiSongId);
+  const albumId = positiveIntegerString(song.albumId);
+  if (albumId) params.push('album_id=' + albumId);
+  const audioId = positiveIntegerString(song.albumAudioId);
+  if (audioId) params.push('album_audio_id=' + audioId);
+  const sourceId = positiveIntegerString(song.sourceId);
+  if (sourceId) params.push('source_id=' + sourceId);
+  const aiSongId = positiveIntegerString(song.aiSongId);
+  if (aiSongId) params.push('ai_song_id=' + aiSongId);
   return KUGOU_SONG_PAGE_URL + '?' + params.join('&');
 }
 
@@ -468,7 +482,7 @@ export function buildKugouStandardUrl(song: SongShareInput): string {
   const hash = normalizeHash(song.hash);
   if (!hash) throw new Error('Invalid song share target');
   // `timelen` 单位=毫秒（真实 kugou 分享 `timelen=263444` 对应 4m23s）；`SongShareInput.duration` 为秒
-  const durationMs = Math.max(0, Math.round((Number(trim(song.duration)) || 0) * 1000));
+  const durationMs = safeDurationSecondsToMs(song.duration);
   const params: string[] = [
     'action=single',
     'filename=' + kugouPercentEncode(trim(song.title)),
@@ -478,8 +492,8 @@ export function buildKugouStandardUrl(song: SongShareInput): string {
     'chl=' + KUGOU_STANDARD_CHANNEL,
     'MicroBlog=2',
   ];
-  const albumId = trim(song.albumId);
-  if (/^\d+$/.test(albumId) && albumId !== '0') params.push('album_id=' + albumId);
+  const albumId = positiveIntegerString(song.albumId);
+  if (albumId) params.push('album_id=' + albumId);
   return 'http://m.kugou.com/weibo/?' + params.join('&');
 }
 
@@ -495,7 +509,7 @@ export function buildKugouStandardShareFallbackUrl(song: SongShareInput): string
   const singer = trim(song.artist);
   const knownSinger = singer && singer !== KUGOU_UNKNOWN_SINGER;
   const filename = (knownSinger ? singer + '-' : '') + title;
-  const durationMs = Math.max(0, Math.round((Number(trim(song.duration)) || 0) * 1000));
+  const durationMs = safeDurationSecondsToMs(song.duration);
   const params: string[] = [
     'action=single',
     'filename=' + encodeURIComponent(filename),
@@ -505,8 +519,8 @@ export function buildKugouStandardShareFallbackUrl(song: SongShareInput): string
     'chl=' + KUGOU_STANDARD_CHANNEL,
     'MicroBlog=2',
   ];
-  const albumId = trim(song.albumId);
-  if (/^\d+$/.test(albumId) && albumId !== '0') params.push('album_id=' + albumId);
+  const albumId = positiveIntegerString(song.albumId);
+  if (albumId) params.push('album_id=' + albumId);
   return 'https://m.kugou.com/share/?' + params.join('&');
 }
 
@@ -839,19 +853,13 @@ export function pickAlbumAudioId(source: unknown): string {
       (data as Record<string, unknown>).mixsongid,
       (data as Record<string, unknown>).audio_id,
     );
-  const positive = (value: unknown): string => {
-    if (value == null || value === '') return '';
-    const num = Number(value);
-    return Number.isFinite(num) && num > 0 ? String(num) : '';
-  };
   for (const value of candidates) {
-    const id = positive(value);
+    const id = positiveIntegerString(value);
     if (id) return id;
   }
   // 曲库行的 id 就是 MixSongID（云盘行也一样），而插件/本地行的 id 带 scheme 前缀，
   // 只接受纯数字，避免把 UUID 或 plugin_source 当成目录 id。
-  const text = trim(record.id);
-  return /^\d+$/.test(text) && positive(text) ? text : '';
+  return positiveIntegerString(trim(record.id));
 }
 
 function pickPositiveNumberText(source: unknown, keys: readonly string[]): string {
@@ -863,9 +871,8 @@ function pickPositiveNumberText(source: unknown, keys: readonly string[]): strin
   if (data && typeof data === 'object')
     for (const key of keys) candidates.push((data as Record<string, unknown>)[key]);
   for (const value of candidates) {
-    if (value == null || value === '') continue;
-    const num = Number(value);
-    if (Number.isFinite(num) && num > 0) return String(Math.trunc(num));
+    const id = positiveIntegerString(value);
+    if (id) return id;
   }
   return '';
 }
@@ -901,9 +908,9 @@ export function pickAlbumId(source: unknown): string {
       (data as Record<string, unknown>).album_id,
     );
   for (const value of candidates) {
-    const text = trim(value);
+    const id = positiveIntegerString(value);
     // 专辑 id 是正整数；酷狗原始记录里偶见 "0" 表示无专辑
-    if (/^\d+$/.test(text) && text !== '0') return text;
+    if (id) return id;
   }
   return '';
 }
@@ -1044,7 +1051,8 @@ export function buildCardData(
   // 歌手缺失且原始歌名带「歌手 - 」前缀时，将被剥掉的前缀补作歌手
   if (!artist && name !== rawTitle) artist = rawTitle.split(' - ')[0].trim();
   artist = artist || '未知歌手';
-  const duration = Math.max(0, Number(source.duration) || 0);
+  const numericDuration = Number(source.duration);
+  const duration = Number.isFinite(numericDuration) ? Math.max(0, numericDuration) : 0;
   return {
     name,
     artist,

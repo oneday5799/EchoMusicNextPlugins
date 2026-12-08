@@ -1,6 +1,6 @@
 # 音乐分享+ (music-share-plus)
 
-音乐分享功能增强：提供多种分享样式；生成 EchoMusicNext/EchoMusic/酷狗标准版/酷狗概念版 分享链接；自动识别 原版/Next版分享链接。
+音乐分享功能增强：提供多种分享样式；识别、分享 EchoMusicNext/EchoMusic/酷狗标准版/酷狗概念版 音乐链接。
 
 ## 分享链接格式
 
@@ -19,6 +19,27 @@
 `copy-link {style?}`、`short-link {hash, albumAudioId?}`、`export-image`、`export-failed`、`share-entry`。
 `copy-link` 的 `style` 可一次性覆盖格式，不改当前选中。
 
+## 分享链接识别
+
+宿主原生 / EchoMusicNext / EchoMusic 链接优先。插件注册 `kugou-share` sharing resolver
+（priority `50`），识别完整分享文案与无空格附着文案；需要 `sharing` 权限与
+`sharing.resolvers` feature。
+
+Kugou 标准版支持：
+
+- `m.kugou.com/share/song.html?chain=…`
+- `m.kugou.com/share/?action=single…&hash=…`（32 位 hash；可选 `album_id` / `album_audio_id`）
+- `www.kugou.com/share/<chain>.html`
+- `www.kugou.com/share/<chain>`
+
+Kugou 概念版支持：
+
+- `h5.kugou.com/v2/v-5a15aeb1/index.html?hash=…`（可选 `album_id` / `album_audio_id`）
+- `t1.kugou.com/<id>`（读取最终 concept `h5` URL）
+
+输出 `song` + 小写 32-hex `hash`；仅在源链接提供合法正整数 id 时保留
+`query.albumAudioId` / `query.albumId`。解析本身不复制、不导航、不发送分享。
+
 ## 二维码与卡片
 
 12 张卡片（`CARD_TEMPLATES`）。卡片二维码 `h5.kugou.com` 官方页 `?hash=…&album_audio_id=…`；
@@ -30,7 +51,9 @@
 纯 TS md5（`md5.ts`）+ `buildKugouChainRequest` + `buildKugouSignature`（盐 `LnT6xp…WdRSA`，
 `md5(salt + sorted k=v + salt)`，mid/dfid 仅需非空，`ctx.io` 持久化 `kugou-share-identity`）。
 `GET gateway.kugou.com/t.service/app/sharesong.php` → `m.kugou.com/share/song.html?chain=…` / `t1.kugou.com/<id>`。
-缓存 `kugouChainCache` / `kugouConceptCache`，**key `hash|albumAudioId|albumId`**。概念版 `album_audio_id`
+缓存 `kugouChainCache` / `kugouConceptCache`；成功短链与 in-flight 请求按 edition 分离，每版最多保留
+**128 条 LRU**。Kugou standard key `hash|title|durationMs|albumId`；concept key
+`hash|albumAudioId|albumId|sourceId|aiSongId`。概念版 `album_audio_id`
 不匹配（err_code=31001）自动去掉它重签（`hashOnly`）。
 
 ## 歌曲数据
@@ -42,7 +65,8 @@
 ## 开发
 
 ```bash
-node --import ./tests/helpers/register-echo-sdk.mjs --test tests/music-share-plus.test.mjs
+node --import ./tests/helpers/register-echo-sdk.mjs --test \
+  tests/music-share-plus.test.mjs tests/music-share-plus-kugou-share.test.mjs
 npx echo-plugin build plugins/music-share-plus --out dist
 npx echo-plugin validate dist/music-share-plus-1.0.2.echomod
 ```
