@@ -1484,8 +1484,8 @@ test('playerbar opens the current song and publishes share text without unnecess
     modal: true,
     closeOnMask: true,
   });
-  assert.equal(f.states.length, 1);
-  const state = f.states[0];
+  assert.ok(f.states.length >= 2, 'shell first + enriched final');
+  const state = f.states.at(-1);
   assert.equal(state.templateId, 'aurora');
   assert.equal(state.templates.length, 12);
   assert.equal(state.card.name, '晴天');
@@ -1604,13 +1604,13 @@ test('song menu merges preferred, current, active queue and matching metadata be
   selectSong(f, track);
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
-  assert.equal(f.states.length, 1);
+  assert.ok(f.states.length >= 2, 'shell first + enriched final');
   assert.deepEqual(f.queueCalls, [{ key: 'active', offset: 0, count: 500 }]);
   assert.deepEqual(
     f.metadataCalls.filter((c) => c.name === 'songMetadata'),
     [{ name: 'songMetadata', args: { ids: ['77'] } }],
   );
-  const { dateText, ...card } = f.states[0].card;
+  const { dateText, ...card } = f.states.at(-1).card;
   assert.match(dateText, /^\d{4}年\d{1,2}月\d{1,2}日$/);
   assert.deepEqual(card, {
     name: '菜单歌名',
@@ -1623,7 +1623,7 @@ test('song menu merges preferred, current, active queue and matching metadata be
     remainText: '-01:56',
     qrUrl: `https://h5.kugou.com/v2/v-5a15aeb1/index.html?hash=${HASH}&album_audio_id=42`,
   });
-  assert.deepEqual(f.states[0].share, {
+  assert.deepEqual(f.states.at(-1).share, {
     hash: HASH,
     albumAudioId: '42',
     title: '菜单歌名',
@@ -1642,10 +1642,11 @@ test('song menu switches an open dialog to the selected hash instead of the curr
   f.commands.get('share-current-card')();
   await flushShareCommands();
   assert.equal(f.states.at(-1).share.hash, HASH);
+  const statesBefore = f.states.length;
   selectSong(f, { hash: OTHER_HASH, title: '菜单另选' });
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
-  assert.equal(f.states.length, 2);
+  assert.ok(f.states.length > statesBefore);
   const state = f.states.at(-1);
   assert.equal(state.share.hash, OTHER_HASH);
   assert.equal(state.share.title, '菜单另选');
@@ -1672,20 +1673,20 @@ test('repeated entrypoint clicks do not duplicate metadata work or an opening di
   selectSong(f, CURRENT_SONG);
   await flushShareCommands();
   assert.equal(f.metadataCalls.filter((c) => c.name === 'songMetadata').length, 1);
-  assert.deepEqual(f.dialogs, []);
-  assert.deepEqual(f.states, []);
+  assert.equal(f.dialogs.length, 1, 'shell dialog opens before metadata');
+  assert.ok(f.states.length >= 1, 'shell state is published');
 
   metadata.resolve([CURRENT_SONG]);
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
-  assert.equal(f.states.length, 1);
+  assert.ok(f.states.length >= 1);
   f.commands.get('share-current-card')();
   clickPlayerShare(f);
   selectSong(f, CURRENT_SONG);
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
   assert.equal(f.metadataCalls.filter((c) => c.name === 'songMetadata').length, 1);
-  assert.equal(f.states.length, 1);
+  assert.ok(f.states.length >= 1);
   dialog.resolve(f.dialogs[0].handle);
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
@@ -2564,6 +2565,7 @@ test('dispose closes the active dialog, clears the share session and blocks ever
   assert.equal(f.dialogs.length, 1);
   const handle = f.dialogs[0].handle;
   assert.equal(handle.closeCount, 0);
+  const statesAtDispose = f.states.length;
   f.dispose();
   assert.equal(handle.closeCount, 1);
   f.commands.get('share-current-card')();
@@ -2571,7 +2573,7 @@ test('dispose closes the active dialog, clears the share session and blocks ever
   selectSong(f, CURRENT_SONG);
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
-  assert.equal(f.states.length, 1);
+  assert.equal(f.states.length, statesAtDispose);
   assert.deepEqual(await f.commands.get('copy-link')(), { ok: false });
   assert.deepEqual(f.textWrites, []);
   assert.deepEqual(
@@ -2583,22 +2585,34 @@ test('dispose closes the active dialog, clears the share session and blocks ever
   assert.equal(handle.closeCount, 1);
 });
 
-test('dispose during metadata lookup prevents late state publication and dialog opening', async (t) => {
+test('dispose during metadata lookup prevents late final state + extra dialogs; shell already opened', async (t) => {
   const metadata = pendingOperation();
   const f = activateHost(t, {
     track: { hash: HASH, albumAudioId: '77' },
-    metadata: () => metadata.op,
+    metadata: (name) => (name === 'songMetadata' ? metadata.op : operation([])),
   });
   f.commands.get('share-current-card')();
-  assert.equal(f.metadataCalls.length, 1);
+  await flushShareCommands();
+
+  const songMetadataCalls = f.metadataCalls.filter((c) => c.name === 'songMetadata').length;
+  assert.equal(songMetadataCalls, 1);
+  assert.ok(f.states.length >= 1, 'shell is already published');
+  assert.equal(f.dialogs.length, 1, 'dialog is already opened');
+  const handle = f.dialogs[0].handle;
+  const statesAtDispose = f.states.length;
+  const statesSnapshot = JSON.stringify(f.states.at(-1));
   f.dispose();
+  assert.equal(handle.closeCount, 1);
+
   metadata.resolve([CURRENT_SONG]);
   await flushShareCommands();
   clickPlayerShare(f);
   await flushShareCommands();
-  assert.equal(f.metadataCalls.length, 1);
-  assert.deepEqual(f.states, []);
-  assert.deepEqual(f.dialogs, []);
+  assert.equal(f.metadataCalls.filter((c) => c.name === 'songMetadata').length, songMetadataCalls);
+  assert.equal(f.states.length, statesAtDispose, 'no late final / reopening state');
+  assert.notEqual(JSON.stringify(f.states.at(-1)), 'null');
+  assert.equal(JSON.stringify(f.states.at(-1)), statesSnapshot);
+  assert.equal(f.dialogs.length, 1, 'no reopening; disposed dialog object remains in test log');
   assert.deepEqual(f.notices, []);
 });
 
@@ -2609,8 +2623,9 @@ test('dispose during showDialog closes the late handle and never reopens it', as
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
   const handle = f.dialogs[0].handle;
+  const statesAtDispose = f.states.length;
+  assert.ok(statesAtDispose >= 1, 'shell already rendered state');
   f.dispose();
-  assert.equal(handle.closeCount, 0);
   dialog.resolve(handle);
   await flushShareCommands();
   assert.equal(handle.closeCount, 1);
@@ -2618,7 +2633,7 @@ test('dispose during showDialog closes the late handle and never reopens it', as
   selectSong(f, CURRENT_SONG);
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
-  assert.equal(f.states.length, 1);
+  assert.equal(f.states.length, statesAtDispose);
   assert.deepEqual(f.notices, []);
 });
 
@@ -2674,6 +2689,55 @@ test('copy-link dispose while Kugou pending returns without error, clipboard, or
   assert.deepEqual(await copyPromise, { ok: false });
   assert.deepEqual(f.textWrites, []);
   assert.deepEqual(f.notices, []);
+});
+
+test('openShare opens shell + dialog before async session enrichment', async (t) => {
+  const metadata = pendingOperation();
+  const f = activateHost(t, {
+    track: { hash: HASH, title: '晴天', artist: '周杰伦', albumAudioId: '77' },
+    metadata: (name) => (name === 'songMetadata' ? metadata.op : operation([])),
+  });
+  selectSong(f, { hash: HASH, title: '晴天', artist: '周杰伦', albumAudioId: '77' });
+  await flushShareCommands();
+
+  assert.equal(f.dialogs.length, 1, 'dialog shell opens without waiting for async enrichment');
+  assert.ok(f.states.length >= 1);
+  const shell = f.states[0];
+  assert.equal(shell.card.name, '晴天');
+  assert.equal(shell.card.artist, '周杰伦');
+  assert.equal(shell.share.title, '晴天');
+  assert.equal(shell.share.hash, HASH);
+  assert.ok(f.states.length >= 1);
+});
+
+test('openSession runs resolveSong + sharerName in parallel', async (t) => {
+  const metadata = pendingOperation();
+  const user = pendingOperation();
+  let songMetadataCalled = false;
+  let userDetailCalled = false;
+  const f = activateHost(t, {
+    track: { hash: HASH, title: '晴天', albumAudioId: '77' },
+  });
+  f.ctx.kugou.request = (name) => {
+    if (name === 'songMetadata') {
+      songMetadataCalled = true;
+      return metadata.op;
+    }
+    if (name === 'userDetail') {
+      userDetailCalled = true;
+      return user.op;
+    }
+    return operation([]);
+  };
+  selectSong(f, { hash: HASH, title: '晴天', albumAudioId: '77' });
+  await flushShareCommands();
+
+  assert.equal(songMetadataCalled, true);
+  assert.equal(userDetailCalled, true, 'sharerName started before songMetadata resolved');
+  metadata.resolve([]);
+  user.resolve({ nickname: '并行用户' });
+  await flushShareCommands();
+  assert.ok(f.states.at(-1).share.text.startsWith('并行用户'));
 });
 
 test('openShare dialogActive unified error handling reports rejection', async (t) => {

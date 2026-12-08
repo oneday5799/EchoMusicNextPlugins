@@ -391,25 +391,22 @@ export function activate(ctx: EchoPluginContext) {
 
   async function openSession(hash: string, preferred: unknown): Promise<void> {
     const revision = ++sessionRevision;
-    const song = await resolveSong(hash, preferred);
-    if (disposed || revision !== sessionRevision) return;
-    const albumAudioId = pickAlbumAudioId(song);
-    const qrUrl = buildSongQrUrl(hash, albumAudioId);
-    const sharer = await sharerName();
-    if (disposed || revision !== sessionRevision) return;
+    const shellSong = toCardSong(preferred);
+    const shellAlbumAudioId = pickAlbumAudioId(shellSong);
+    const shellQrUrl = buildSongQrUrl(hash, shellAlbumAudioId);
     const created: ShareSession = {
       hash,
-      albumAudioId,
-      title: song.title,
-      artist: song.artist,
-      albumId: song.albumId,
-      duration: song.duration,
-      sourceId: song.sourceId,
-      aiSongId: song.aiSongId,
-      sharer,
-      qrUrl,
-      card: buildCardData(song, '', qrUrl),
-      share: { url: '', text: '', title: song.title, hash, albumAudioId },
+      albumAudioId: shellAlbumAudioId,
+      title: shellSong.title,
+      artist: shellSong.artist,
+      albumId: shellSong.albumId,
+      duration: shellSong.duration,
+      sourceId: shellSong.sourceId,
+      aiSongId: shellSong.aiSongId,
+      sharer: '',
+      qrUrl: shellQrUrl,
+      card: buildCardData(shellSong, '', shellQrUrl),
+      share: { url: '', text: '', title: shellSong.title, hash, albumAudioId: shellAlbumAudioId },
     };
     created.share = shareFor(
       created,
@@ -417,6 +414,32 @@ export function activate(ctx: EchoPluginContext) {
       kugouCacheFor(selectedShareLinkStyle),
     );
     session = created;
+    publish();
+
+    // shell 已发布；metadata + sharer 并行，之后才填充 / 更新当前 session。
+    const songPromise = resolveSong(hash, preferred);
+    const sharerPromise = sharerName();
+    const [song, sharer] = await Promise.all([songPromise, sharerPromise]);
+    if (disposed || revision !== sessionRevision || session !== created) return;
+
+    const albumAudioId = pickAlbumAudioId(song);
+    const qrUrl = buildSongQrUrl(hash, albumAudioId);
+    created.albumAudioId = albumAudioId;
+    created.title = song.title;
+    created.artist = song.artist;
+    created.albumId = song.albumId;
+    created.duration = song.duration;
+    created.sourceId = song.sourceId;
+    created.aiSongId = song.aiSongId;
+    created.sharer = sharer;
+    created.qrUrl = qrUrl;
+    created.card = buildCardData(song, '', qrUrl);
+    created.share = { url: '', text: '', title: song.title, hash, albumAudioId };
+    created.share = shareFor(
+      created,
+      selectedShareLinkStyle,
+      kugouCacheFor(selectedShareLinkStyle),
+    );
     publish();
     // 选中酷狗标准版/概念版时后台预签发短链，拿到后重新发布；失败静默回退长链
     const edition = editionForStyle(selectedShareLinkStyle);
@@ -460,8 +483,12 @@ export function activate(ctx: EchoPluginContext) {
     if (dialogOpening) return;
     dialogOpening = true;
     try {
-      await openSession(hash, source);
-      if (disposed) return;
+      // shell 已同步发布；不等 async session enrichment，先让弹窗和骨架出现。
+      const sessionPromise = openSession(hash, source);
+      const sessionDone = sessionPromise.catch((error) => {
+        reportOpenShareError(error);
+      });
+      void sessionDone;
       const handle = await awaitOperation(
         ctx.ui.showDialog({
           component: 'qml/ShareDialog.qml',

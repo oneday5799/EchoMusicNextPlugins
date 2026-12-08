@@ -35,6 +35,8 @@ Item {
 
     /** 当前模板 id */
     property string currentId: ''
+    /** 主卡先 ready；缩略图下一拍再启动，不与主内容争首帧。 */
+    property bool thumbsReady: false
     readonly property var template: templateOf(currentId)
     readonly property real cardAspect: template ? template.width / Math.max(1, template.height) : 0.75
 
@@ -90,7 +92,10 @@ Item {
 
     implicitHeight: wide ? wideHeight : narrowContent.height + padTop + padBottom
 
-    Component.onCompleted: applyStateTemplate()
+    Component.onCompleted: {
+        applyStateTemplate()
+        Qt.callLater(root.enableThumbs)
+    }
     // 入口为另一首歌重新发布会话时，模板选择跟着入口记下的值走
     onStateTemplateIdChanged: if (!busy && stateTemplateId && stateTemplateId !== currentId) applyStateTemplate()
     Component.onDestruction: {
@@ -355,6 +360,10 @@ Item {
     function applyStateTemplate(): void {
         var item = templateOf(stateTemplateId)
         currentId = item ? item.id : ''
+    }
+
+    function enableThumbs(): void {
+        thumbsReady = true
     }
 
     /** 模板清单里的路径相对于本文件所在的 qml/ 目录；卡片内部的相对导入要按模板文件所在目录解析，所以给绝对 URL */
@@ -717,7 +726,7 @@ Item {
 
             CardSlot {
                 anchors.fill: parent
-                source: tile.live && root.card ? root.templateUrl(tile.modelData) : ''
+                source: tile.live && root.thumbsReady && root.card ? root.templateUrl(tile.modelData) : ''
                 card: root.card
                 thumbnail: true
             }

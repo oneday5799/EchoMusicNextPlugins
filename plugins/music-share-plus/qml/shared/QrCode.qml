@@ -19,7 +19,7 @@ Item {
 
     /** { count, runs }；生成失败时 count 为 0，不绘制任何内容 */
     readonly property var matrix: {
-        if (!root.text)
+        if (!root.text || root.compact)
             return { count: 0, runs: [] };
         try {
             const qr = Qr.qrcode(0, 'L');
