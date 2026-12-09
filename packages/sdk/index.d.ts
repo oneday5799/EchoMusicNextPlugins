@@ -2944,25 +2944,34 @@ declare module 'echo:plugin-sdk' {
     title?: string;
     modal?: boolean;
     closeOnMask?: boolean;
-    /** Business loading shown inside body. Requires ui.dialogs.loading. */
+    /** Initial business loading state. The host also shows loading while
+     * constructing the body. Requires ui.dialogs.loading. */
     loading?: boolean;
-    /** Loading label, max 256 chars. Requires ui.dialogs.loading. */
+    /** Default loading animation caption (at most 256 characters).
+     * Also available to custom loading components as dialog.loadingText. */
     loadingText?: string;
-    /** Package-relative QML loading component. Requires ui.dialogs.loading. */
+    /** Optional package-relative QML Item replacing the default loading UI.
+     * Declare required plugin and dialog properties, as for component.
+     * While it loads, or if it fails, the host default remains available. */
     loadingComponent?: string;
   }
   export interface EchoPluginDialog {
     readonly active: boolean;
+    /** Read combines body construction and business loading. Write controls
+     * business loading only. Hidden body retains its instance and draft. */
+    loading: boolean;
+    /** Caption for the default loader; custom components may reuse it.
+     * Assignments are limited to 256 characters. */
+    loadingText: string;
+    /** Non-empty text replaces body/loading UI with host error feedback.
+     * Clear to restore the current loading/body state. Limited to 2048 characters.
+     * A structural QML failure remains terminal until close. */
+    errorMessage: string;
+    /** Body instantiated, loading false, and no error. Does not imply that
+     * images, network data or a rendered frame are ready. */
+    readonly contentReady: boolean;
     readonly changed: QtSignal;
     readonly closed: QtSignal;
-    /** Business loading; reading also includes body construction. Requires ui.dialogs.loading. */
-    loading: boolean;
-    /** Loading label, max 256 chars. Requires ui.dialogs.loading. */
-    loadingText: string;
-    /** Error shown instead of body, max 2048 chars. Requires ui.dialogs.loading. */
-    errorMessage: string;
-    /** Instance ready + !loading + no error; not data/image/frame readiness. */
-    readonly contentReady: boolean;
     close(): void;
   }
   export interface EchoPluginClipboard {
@@ -2982,8 +2991,9 @@ declare module 'echo:plugin-sdk' {
      * the GUI thread with a 4096-per-edge and 16M-pixel budget. */
     writeImage(bytes: ArrayBuffer): EchoPluginOperation<void>;
     /** Copy a ready immutable capture directly, without Canvas/PNG/dataURL/ArrayBuffer.
-     * Requires clipboard.write + clipboard.writeImageCapture. Shares the two image slots.
-     * Accepted work retains its file; caller may dispose after operation accepted. */
+     * Requires clipboard.write + clipboard.writeImageCapture. Shares the two host-wide
+     * image slots. Accepted work retains its file; caller may dispose after acceptance.
+     * Excess requests fail with LimitExceeded. */
     writeImageCapture(capture: ImageCaptureLease): EchoPluginOperation<void>;
   }
   export type ShareResourceType =
