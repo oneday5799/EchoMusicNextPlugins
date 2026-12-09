@@ -1483,6 +1483,9 @@ test('playerbar opens the current song and publishes share text without unnecess
     title: '分享歌曲卡片',
     modal: true,
     closeOnMask: true,
+    loading: true,
+    loadingText: '正在加载分享卡片…',
+    loadingComponent: 'qml/ShareLoading.qml',
   });
   assert.ok(f.states.length >= 2, 'shell first + enriched final');
   const state = f.states.at(-1);

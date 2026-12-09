@@ -27,11 +27,13 @@
       "ui.transactions",
       "ui.navigation",
       "ui.dialogs",
+      "ui.dialogs.loading",
       "storage",
       "ui.state",
       "ui.toast",
       "graphics.imageCapture",
-      "clipboard.write"
+      "clipboard.write",
+      "clipboard.writeImageCapture"
     ]
   },
   "capabilities": ["kugouApi", "unrestrictedNetwork", "navigation", "sharing"],

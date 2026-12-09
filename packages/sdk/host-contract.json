@@ -263,7 +263,10 @@
     "sharing.resolvers",
     "sharing.handlers",
     "sharing.operations",
-    "text.segmentation"
+    "text.segmentation",
+    "playback.favorites",
+    "ui.dialogs.loading",
+    "clipboard.writeImageCapture"
   ],
   "hostVersion": "0.1.13",
   "module": "echo:plugin-sdk",
@@ -1319,6 +1322,12 @@
           "parameters": ["QString", "QJSValue"],
           "returnType": "EchoMusic::EchoPluginRegistration*",
           "signal": false
+        },
+        {
+          "name": "writeImageCapture",
+          "parameters": ["EchoMusic::ImageCaptureLease*"],
+          "returnType": "EchoMusic::EchoPluginOperation*",
+          "signal": false
         }
       ],
       "properties": []
@@ -1825,6 +1834,30 @@
         {
           "constant": false,
           "name": "active",
+          "type": "bool",
+          "writable": false
+        },
+        {
+          "constant": false,
+          "name": "loading",
+          "type": "bool",
+          "writable": true
+        },
+        {
+          "constant": false,
+          "name": "loadingText",
+          "type": "QString",
+          "writable": true
+        },
+        {
+          "constant": false,
+          "name": "errorMessage",
+          "type": "QString",
+          "writable": true
+        },
+        {
+          "constant": false,
+          "name": "contentReady",
           "type": "bool",
           "writable": false
         }
@@ -3114,6 +3147,12 @@
           "constant": true,
           "name": "climax",
           "type": "EchoMusic::EchoPluginReadModel*",
+          "writable": false
+        },
+        {
+          "constant": true,
+          "name": "favorites",
+          "type": "EchoMusic::EchoPluginFavorites*",
           "writable": false
         }
       ]
@@ -6311,6 +6350,67 @@
           "writable": false
         }
       ]
+    },
+    "EchoPluginFavoriteProvider": {
+      "enums": [],
+      "methods": [
+        {
+          "name": "activeChanged",
+          "parameters": [],
+          "returnType": "void",
+          "signal": true
+        },
+        {
+          "name": "invalidate",
+          "parameters": ["QString"],
+          "returnType": "bool",
+          "signal": false
+        },
+        {
+          "name": "invalidate",
+          "parameters": [],
+          "returnType": "bool",
+          "signal": false
+        },
+        {
+          "name": "dispose",
+          "parameters": [],
+          "returnType": "void",
+          "signal": false
+        }
+      ],
+      "properties": [
+        {
+          "constant": false,
+          "name": "active",
+          "type": "bool",
+          "writable": false
+        },
+        {
+          "constant": true,
+          "name": "key",
+          "type": "QString",
+          "writable": false
+        },
+        {
+          "constant": true,
+          "name": "revision",
+          "type": "QString",
+          "writable": false
+        }
+      ]
+    },
+    "EchoPluginFavorites": {
+      "enums": [],
+      "methods": [
+        {
+          "name": "registerProvider",
+          "parameters": ["QString", "QJSValue"],
+          "returnType": "EchoMusic::EchoPluginFavoriteProvider*",
+          "signal": false
+        }
+      ],
+      "properties": []
     }
   }
 }

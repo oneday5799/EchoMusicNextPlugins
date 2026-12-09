@@ -60,6 +60,7 @@ const nativeScriptDefinitions = new Set([
   'ThemeDefinition',
   'SkinDefinition',
   'AudioSourceDefinition',
+  'FavoriteProviderDefinition',
   'BackupProviderDefinition',
   'LyricResolverDefinition',
   'TaskDefinition',

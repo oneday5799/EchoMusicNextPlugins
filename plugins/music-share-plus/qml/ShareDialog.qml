@@ -13,8 +13,8 @@ import "shared"
  * 入口把会话数据发布到 ui.state，正文只读不写，交互全部走 executeCommand。
  *
  * 「复制图片」的导出管线也在本文件：把模板实例化到可视区外的舞台 → 等图片就绪 →
- * 宿主 ImageCapture 抓成 PNG 临时文件 → Canvas 加载后 toDataURL 取到字节 →
- * 交给 export-image 命令写剪贴板。QML 侧读不到文件内容，所以必须经画布回传。
+ * 宿主 ImageCapture 抓成 PNG 临时文件 → `clipboard.writeImageCapture` 直接交付剪贴板。
+ * 不经过 Canvas、PNG 重编码、data URL 或 ArrayBuffer。
  */
 Item {
     id: root
@@ -53,9 +53,6 @@ Item {
     property string shortUrl: ''
     property var lease: null
     property var grabJob: null
-    property var readbackJob: null
-    /** 画布正在回传的抓图临时文件 */
-    property string imageUrl: ''
     /** 弹窗销毁标记。Promise 链在销毁后仍可能继续，每一步先看它 */
     readonly property var life: ({ dead: false })
 
@@ -95,6 +92,7 @@ Item {
     Component.onCompleted: {
         applyStateTemplate()
         Qt.callLater(root.enableThumbs)
+        root.dialog.loading = false
     }
     // 入口为另一首歌重新发布会话时，模板选择跟着入口记下的值走
     onStateTemplateIdChanged: if (!busy && stateTemplateId && stateTemplateId !== currentId) applyStateTemplate()
@@ -247,8 +245,8 @@ Item {
     }
 
     // ================= 导出用的可视区外对象 =================
-    // 舞台与画布必须在场景树里且保持可见：宿主抓图要求源项有窗口、尺寸非空，
-    // 画布也只在被渲染时才会触发 paint。x 取 -20000 把它们挪到裁剪区之外
+    // 舞台必须在场景树里且保持可见：宿主抓图要求源项有窗口、尺寸非空。
+    // x 取 -20000 把它挪到裁剪区之外
     readonly property real offscreenX: -20000
 
     CardSlot {
@@ -263,17 +261,6 @@ Item {
         id: encoder
 
         active: true
-    }
-
-    Canvas {
-        id: readback
-
-        x: root.offscreenX
-
-        onImageLoaded: root.onImageLoaded()
-        onPaint: root.paintReadback()
-        // 画过图才算回传完成：画布改尺寸、重建时同样会触发 painted，那时图还没画上去
-        onPainted: if (readback.isImageLoaded(root.imageUrl)) Qt.callLater(root.consumeReadback)
     }
 
     Connections {
@@ -340,13 +327,6 @@ Item {
 
         interval: 12000
         onTriggered: root.settleGrab(true)
-    }
-
-    Timer {
-        id: readbackWatchdog
-
-        interval: 5000
-        onTriggered: root.settleReadback(false, new Error('导出图读取超时，请重试'))
     }
 
     // ================= 模板与版面 =================
@@ -419,8 +399,7 @@ Item {
             }
         }
         fetchShortLink()
-            .then(alive(function (shortUrl) { root.shortUrl = shortUrl; return captureAndRead() }))
-            .then(alive(function (dataUrl) { return sendImage(dataUrl) }))
+            .then(alive(function (shortUrl) { root.shortUrl = shortUrl; return captureAndSendImage() }))
             .then(function () { if (!life.dead) root.finishExport() },
                   function (error) { if (!life.dead) root.failExport(error) })
     }
@@ -444,13 +423,12 @@ Item {
         })
     }
 
-    /** 实例化舞台 → 等图片 → 抓图 → 回传，返回图片的 data URL */
-    function captureAndRead(): var {
+    /** `ImageCaptureLease` → `clipboard.writeImageCapture`；不经 Canvas / PNG data URL / base64。 */
+    function captureAndSendImage(): var {
         return prepareStage()
             .then(function () { return settleStage() })
             .then(function () { return grabStage() })
-            .then(function (captured) { return readBack(captured) })
-            .then(function (dataUrl) { return acceptImage(dataUrl) })
+            .then(function (captured) { return acceptImageCapture(captured) })
     }
 
     function prepareStage(): var {
@@ -462,11 +440,9 @@ Item {
             }
             if (attempt === 0)
                 phase = '正在生成图片…'
-            // 先定整数的舞台逻辑尺寸，导出像素、宿主抓图、画布三处尺寸才完全一致
+            // 先定整数的舞台逻辑尺寸，导出像素与宿主抓图尺寸保持一致
             var plan = Backend.captureLayoutAt(item.width, item.height, ratio, pixelRatio())
             root.plan = plan
-            readback.width = plan.logicalWidth
-            readback.height = plan.logicalHeight
             stage.qrUrl = shortUrl
             stage.textureScale = ratio
             stage.width = plan.logicalWidth
@@ -530,86 +506,18 @@ Item {
         job.reject(new Error(message))
     }
 
-    /** 画布按像素原样加载抓图文件；加载完成由 imageLoaded 接手 */
-    function readBack(captured: var): var {
-        return new Promise(function (resolve, reject) {
-            var url = String(captured.url || '')
-            if (!url) {
-                releaseLease()
-                reject(new Error('抓图结果无效'))
-                return
-            }
-            readbackJob = { resolve: resolve, reject: reject, done: false }
-            imageUrl = url
-            readbackWatchdog.restart()
-            readback.loadImage(url)
-        })
-    }
-
-    function onImageLoaded(): void {
-        if (!readbackJob || readbackJob.done)
-            return
-        if (readback.isImageLoaded(imageUrl))
-            readback.requestPaint()
-        else
-            settleReadback(false, new Error('导出图读取失败'))
-    }
-
-    function paintReadback(): void {
-        if (!plan || !readback.isImageLoaded(imageUrl))
-            return
-        var ctx = readback.getContext('2d')
-        ctx.setTransform(1, 0, 0, 1, 0, 0)
-        ctx.clearRect(0, 0, readback.width, readback.height)
-        // 画布按「逻辑尺寸 × 设备像素比」出图。换成 1/dpr 的变换后坐标就是像素，
-        // 按原始尺寸贴图正好 1:1，不重采样
-        var dpr = pixelRatio()
-        ctx.setTransform(1 / dpr, 0, 0, 1 / dpr, 0, 0)
-        ctx.drawImage(imageUrl, 0, 0)
-    }
-
-    function consumeReadback(): void {
-        var job = readbackJob
-        if (!job || job.done || job.reading)
-            return
-        // toDataURL 会同步触发 painted，必须在读取前阻止重入。
-        job.reading = true
-        var dataUrl
-        try {
-            dataUrl = String(readback.toDataURL('image/png'))
-        } catch (error) {
-            settleReadback(false, new Error('导出图转码失败'))
-            return
-        }
-        settleReadback(true, dataUrl)
-    }
-
-    function settleReadback(ok: bool, value): void {
-        var job = readbackJob
-        if (!job || job.done)
-            return
-        job.done = true
-        readbackJob = null
-        readbackWatchdog.stop()
-        readback.unloadImage(imageUrl)
-        imageUrl = ''
-        releaseLease()
-        if (ok)
-            job.resolve(value)
-        else
-            job.reject(value)
-    }
-
     /**
-     * 宿主剪贴板单张图片上限 8 MiB。照片类封面在 2 倍导出下可能超出，这时按比例降低
-     * 导出分辨率重来（PNG 字节数大致与像素数成正比），比原版回退成截预览区清晰得多。
-     * 仍超出时带 toast 标记抛出，入口把这个原因直接提示给用户。
+     * `ImageCapture` PNG 输出 > 8 MiB 时降低导出分辨率重抓；最多 `maxExportAttempts`.
+     * `writeImageCapture` 也会检查源字节；这里提前检查可避免无效 capture。
      */
-    function acceptImage(dataUrl: string): var {
-        var comma = dataUrl.indexOf(',')
-        var bytes = Math.floor((comma >= 0 ? dataUrl.length - comma - 1 : dataUrl.length) * 3 / 4)
+    function acceptImageCapture(captured: var): var {
+        if (life.dead) {
+            releaseLease()
+            throw new Error('弹窗已关闭')
+        }
+        var bytes = Number(captured.encodedBytes || 0)
         if (bytes <= maxImageBytes)
-            return dataUrl
+            return sendImageCapture(captured)
         if (attempt >= maxExportAttempts) {
             var error = new Error('导出图片超过 8 MiB，换个模板试试')
             error.toast = true
@@ -618,16 +526,20 @@ Item {
         attempt += 1
         ratio *= Math.max(0.5, Math.sqrt(maxImageBytes * 0.92 / bytes))
         phase = '图片过大，正在降低分辨率…'
-        return captureAndRead()
+        releaseLease()
+        return captureAndSendImage()
     }
 
-    function sendImage(dataUrl: string): var {
-        var plan = root.plan
-        return Backend.awaitOperation(root.plugin.executeCommand('export-image', {
-            dataUrl: dataUrl,
-            width: plan.pixelWidth,
-            height: plan.pixelHeight,
-        }))
+    function sendImageCapture(captured: var): var {
+        if (life.dead) {
+            releaseLease()
+            throw new Error('弹窗已关闭')
+        }
+        return Backend.awaitOperation(root.plugin.clipboard.writeImageCapture(captured)).then(function () {
+            if (!life.dead)
+                root.plugin.toast.success('分享图片已复制，去粘贴吧')
+            return { ok: true }
+        })
     }
 
     function releaseLease(): void {
@@ -639,24 +551,17 @@ Item {
 
     function finishExport(): void {
         releaseLease()
-        readback.unloadImage(imageUrl)
-        imageUrl = ''
-        readbackJob = null
         grabJob = null
         poll.job = null
         poll.check = null
         poll.stop()
         grabWatchdog.stop()
-        readbackWatchdog.stop()
         stage.source = ''
         stage.qrUrl = ''
         exportCard = null
         plan = null
         phase = ''
         busy = false
-        // 画布一直持有整图大小的纹理，缩回 1×1 把显存还回去
-        readback.width = 1
-        readback.height = 1
     }
 
     function failExport(error): void {

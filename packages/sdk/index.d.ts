@@ -1209,6 +1209,38 @@ declare module 'echo:plugin-sdk' {
     readonly revision: string;
     readonly track: PluginTrack;
   }
+  export interface FavoriteProviderResult {
+    favorite: boolean;
+  }
+  export interface FavoriteProviderDefinition {
+    /** Non-empty namespace inside this plugin; no wildcard/regexp. */
+    sourcePrefix: string;
+    getState(context: {
+      track: PluginTrack;
+      request: EchoPluginSourceRequest;
+    }): FavoriteProviderResult | Promise<FavoriteProviderResult>;
+    setState(context: {
+      track: PluginTrack;
+      favorite: boolean;
+      request: EchoPluginSourceRequest;
+    }): FavoriteProviderResult | Promise<FavoriteProviderResult>;
+  }
+  export interface EchoPluginFavoriteProvider {
+    readonly active: boolean;
+    readonly key: string;
+    readonly revision: string;
+    /** Refresh cached favorites for sourceId, or all sources when omitted. */
+    invalidate(sourceId?: string): boolean;
+    dispose(): void;
+    readonly activeChanged: QtSignal;
+  }
+  export interface EchoPluginFavorites {
+    /** Requires playback.favorites + audioSource; main activation only. */
+    registerProvider(
+      id: string,
+      definition: FavoriteProviderDefinition,
+    ): EchoPluginFavoriteProvider | null;
+  }
   export interface EchoPluginPlayer {
     readonly clock: PlaybackClockSnapshot;
     readonly clockChanged: QtSignal;
@@ -1248,6 +1280,7 @@ declare module 'echo:plugin-sdk' {
     readonly speed: number;
     readonly queue: EchoPluginReadModel;
     readonly lyrics: EchoPluginReadModel;
+    readonly favorites: EchoPluginFavorites;
     /** Host progress markers. row(i) has start/end fractions in [0, 1];
      * start === end represents a point. No kugouApi capability is needed.
      * Observe climax.changed or player.on(..., 'climaxchange', ...). */
@@ -2911,11 +2944,25 @@ declare module 'echo:plugin-sdk' {
     title?: string;
     modal?: boolean;
     closeOnMask?: boolean;
+    /** Business loading shown inside body. Requires ui.dialogs.loading. */
+    loading?: boolean;
+    /** Loading label, max 256 chars. Requires ui.dialogs.loading. */
+    loadingText?: string;
+    /** Package-relative QML loading component. Requires ui.dialogs.loading. */
+    loadingComponent?: string;
   }
   export interface EchoPluginDialog {
     readonly active: boolean;
     readonly changed: QtSignal;
     readonly closed: QtSignal;
+    /** Business loading; reading also includes body construction. Requires ui.dialogs.loading. */
+    loading: boolean;
+    /** Loading label, max 256 chars. Requires ui.dialogs.loading. */
+    loadingText: string;
+    /** Error shown instead of body, max 2048 chars. Requires ui.dialogs.loading. */
+    errorMessage: string;
+    /** Instance ready + !loading + no error; not data/image/frame readiness. */
+    readonly contentReady: boolean;
     close(): void;
   }
   export interface EchoPluginClipboard {
@@ -2934,6 +2981,10 @@ declare module 'echo:plugin-sdk' {
     /** Encoded image (PNG/JPEG/BMP/WebP, at most 8 MiB). The host decodes it off
      * the GUI thread with a 4096-per-edge and 16M-pixel budget. */
     writeImage(bytes: ArrayBuffer): EchoPluginOperation<void>;
+    /** Copy a ready immutable capture directly, without Canvas/PNG/dataURL/ArrayBuffer.
+     * Requires clipboard.write + clipboard.writeImageCapture. Shares the two image slots.
+     * Accepted work retains its file; caller may dispose after operation accepted. */
+    writeImageCapture(capture: ImageCaptureLease): EchoPluginOperation<void>;
   }
   export type ShareResourceType =
     'song' | 'playlist' | 'artist' | 'album' | 'plugin' | 'listen-together';

@@ -496,6 +496,9 @@ export function activate(ctx: EchoPluginContext) {
           title: '分享歌曲卡片',
           modal: true,
           closeOnMask: true,
+          loading: true,
+          loadingText: '正在加载分享卡片…',
+          loadingComponent: 'qml/ShareLoading.qml',
         }),
       );
       if (disposed) {
@@ -794,7 +797,8 @@ export function activate(ctx: EchoPluginContext) {
     return { url: await resolveKugouChain(scope, 'concept') };
   });
 
-  // 弹窗回传的是画布 toDataURL 的结果（data:image/png;base64,…）
+  // Compatibility command for existing callers; ShareDialog uses clipboard.writeImageCapture.
+  // Accept a PNG data URL (data:image/png;base64,…) and write it to the host clipboard.
   ctx.registerCommand('export-image', async (args) => {
     const dataUrl = typeof args?.dataUrl === 'string' ? args.dataUrl : '';
     const width = Math.round(Number(args?.width) || 0);

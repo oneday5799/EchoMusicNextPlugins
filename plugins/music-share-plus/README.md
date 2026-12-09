@@ -44,7 +44,7 @@ Kugou 概念版支持：
 
 12 张卡片（`CARD_TEMPLATES`）。卡片二维码 `h5.kugou.com` 官方页 `?hash=…&album_audio_id=…`；
 导出图片时 `short-link` 取 kugou 概念版 `t1.kugou.com` 短链，失败回退长链。
-导出 PNG 2048px、8 MiB、离屏 `ImageCapture` + Canvas。
+导出 PNG 2048px、8 MiB、离屏 `ImageCapture` → `clipboard.writeImageCapture`。
 
 ## 酷狗短链（kugou-standard / kugou-concept）
 
