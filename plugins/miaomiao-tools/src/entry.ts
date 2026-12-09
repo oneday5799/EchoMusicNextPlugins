@@ -5,6 +5,7 @@ import {
   type EchoPluginContext,
   type EchoPluginOperation,
   type EchoPluginRegistration,
+  type EchoUiContribution,
   type JsonValue,
   type PlaybackSnapshot,
 } from 'echo:plugin-sdk';
@@ -53,6 +54,8 @@ let writes: Promise<unknown> = Promise.resolve();
 let disposed = false;
 /** 每次 activate 递增；异步回调用它判断自己是否属于当前这一轮启用。 */
 let generation = 0;
+/** 每轮激活 / 停用递增；拦截 disable → re-enable 之间排队的旧命令和 promise。 */
+let sessionEpoch = 0;
 let vipCache: VipCache = normalizeVipCache(null);
 let vipRequest: Promise<void> | null = null;
 let effectiveSpeed: SpeedResolution = UNKNOWN_SPEED;
@@ -93,6 +96,53 @@ interface MvBinding {
 }
 
 let mvBinding: MvBinding | null = null;
+
+interface RegistrationSlot<T extends { dispose(): void }> {
+  current: T | null;
+  epoch: number;
+}
+
+const registrationSlot = <T extends { dispose(): void }>(): RegistrationSlot<T> => ({
+  current: null,
+  epoch: 0,
+});
+
+const singleClickSlot = registrationSlot<EchoPluginRegistration>();
+const quickToBottomSlot = registrationSlot<EchoUiContribution>();
+const speedrunSlot = registrationSlot<EchoUiContribution>();
+const mvPageSlot = registrationSlot<EchoUiContribution>();
+const mvWindowSlot = registrationSlot<EchoUiContribution>();
+const mvAudioSourceSlot = registrationSlot<EchoPluginRegistration>();
+const previewSlot = registrationSlot<EchoPluginRegistration>();
+const trackSlot = registrationSlot<EchoPluginRegistration>();
+const climaxSlot = registrationSlot<EchoPluginRegistration>();
+const endedSlot = registrationSlot<EchoPluginRegistration>();
+
+let accountChangedHandler: (() => void) | null = null;
+let sessionInvalidatedHandler: (() => void) | null = null;
+let vipListenersEpoch = 0;
+let vipContext: EchoPluginContext | null = null;
+
+function disposeSlot<T extends { dispose(): void }>(slot: RegistrationSlot<T>): void {
+  if (!slot.current) return;
+  slot.epoch += 1;
+  slot.current.dispose();
+  slot.current = null;
+}
+
+function syncSlot<T extends { dispose(): void }>(
+  slot: RegistrationSlot<T>,
+  wanted: boolean,
+  create: (token: number) => T | null,
+): void {
+  if (!wanted) {
+    disposeSlot(slot);
+    return;
+  }
+  if (slot.current) return;
+  const token = ++slot.epoch;
+  slot.current = create(token);
+}
 
 const clone = (value: Settings): Record<string, JsonValue> => ({ ...value });
 
@@ -199,6 +249,7 @@ const loadVipDetail = (ctx: EchoPluginContext): void => {
   if (!account || !account.loggedIn) return;
   const userId = account.userId;
   const round = generation;
+  const session = sessionEpoch;
   const now = Date.now();
   const current = vipCache.userId === userId ? vipCache : null;
   if (
@@ -216,7 +267,13 @@ const loadVipDetail = (ctx: EchoPluginContext): void => {
   ])
     .then(([detailResult, gradeResult]) => {
       // 请求在途时可能停用/重新启用或切换账号；旧一轮的结果不能写进当前缓存。
-      if (round !== generation || disposed || ctx.kugou.account.userId !== userId) return;
+      if (
+        round !== generation ||
+        session !== sessionEpoch ||
+        disposed ||
+        ctx.kugou.account.userId !== userId
+      )
+        return;
       if (!detailResult.ok && !gradeResult.ok) return;
       const detail =
         detailResult.ok &&
@@ -250,6 +307,7 @@ const loadVipDetail = (ctx: EchoPluginContext): void => {
     // 请求期间切换了账号：旧结果已作废，为新账号补发一次。
     if (
       !disposed &&
+      session === sessionEpoch &&
       ctx.active &&
       ctx.kugou.account.loggedIn &&
       ctx.kugou.account.userId !== userId
@@ -289,15 +347,17 @@ const showCompletionExperience = (ctx: EchoPluginContext): void => {
 
 // ── 速刷模式：每首歌从高潮段起播，高潮结束后自动切下一首 ──
 
-const statePayload = (ctx: EchoPluginContext): Record<string, JsonValue> => ({
-  ...clone(desired),
-  speedrunActive,
-  mvActive: mvBindingActive(ctx),
-  vipSpeed: effectiveSpeed.multiplier,
-  vipSpeedKnown: effectiveSpeed.known,
-  vipTierResolved: effectiveSpeed.tier,
-  vipSpeedSource: effectiveSpeed.source,
-});
+function statePayload(ctx: EchoPluginContext): Record<string, JsonValue> {
+  return {
+    ...clone(desired),
+    speedrunActive,
+    mvActive: mvBindingActive(ctx),
+    vipSpeed: effectiveSpeed.multiplier,
+    vipSpeedKnown: effectiveSpeed.known,
+    vipTierResolved: effectiveSpeed.tier,
+    vipSpeedSource: effectiveSpeed.source,
+  };
+}
 
 const currentTrackIdentity = (ctx: EchoPluginContext, snapshot?: PlaybackSnapshot | null): string =>
   trackIdentity(snapshot ?? ctx.player.snapshot);
@@ -312,7 +372,7 @@ const pickedSegment = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot 
 
 const jumpToClimaxStart = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot): void => {
   const track = speedTrack;
-  if (!track || !speedrunActive || disposed) return;
+  if (!track || !speedrunActive || !desired.speedrun || disposed) return;
   const snapshot = eventSnapshot ?? ctx.player.snapshot;
   if (!snapshot || !snapshot.hasTrack) return;
   if (currentTrackIdentity(ctx, snapshot) !== track.identity) return;
@@ -333,7 +393,7 @@ const jumpToClimaxStart = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnaps
 
 const beginSpeedTrack = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot): void => {
   speedTrack = null;
-  if (!speedrunActive || disposed || !ctx.active) return;
+  if (!speedrunActive || !desired.speedrun || disposed || !ctx.active) return;
   const snapshot = eventSnapshot ?? ctx.player.snapshot;
   if (!snapshot || !snapshot.hasTrack) return;
   speedTrack = {
@@ -346,7 +406,7 @@ const beginSpeedTrack = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapsho
 };
 
 const runSpeedTick = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot): void => {
-  if (!speedrunActive || disposed) return;
+  if (!speedrunActive || !desired.speedrun || disposed) return;
   // MV 音频与录音室音轨时长/时间轴不同：MV 绑定期间暂停速刷的跳转与切歌判定。
   if (mvBindingActive(ctx)) return;
   const snapshot = eventSnapshot ?? ctx.player.snapshot;
@@ -392,6 +452,8 @@ const runSpeedTick = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot):
 };
 
 const setSpeedrunActive = (ctx: EchoPluginContext, active: boolean): void => {
+  if (disposed || !ctx.active) return;
+  if (active && !desired.speedrun) return;
   if (speedrunActive === active) return;
   speedrunActive = active;
   speedTrack = null;
@@ -410,9 +472,9 @@ const setSpeedrunActive = (ctx: EchoPluginContext, active: boolean): void => {
 const MV_DIAG_KEY = 'mv-diag';
 const mvDiag: JsonValue[] = [];
 const pushMvDiag = (ctx: EchoPluginContext, payload: Record<string, unknown>): void => {
+  if (!ctx.active || disposed || !desired.mvAudio) return;
   if (mvDiag.length >= 60) mvDiag.splice(0, mvDiag.length - 40);
   mvDiag.push({ at: Date.now(), ...payload } as unknown as JsonValue);
-  if (!ctx.active) return;
   void awaitOperation(ctx.io.writeValue(MV_DIAG_KEY, mvDiag as unknown as JsonValue)).then(
     () => undefined,
     () => undefined,
@@ -423,14 +485,14 @@ const pushMvDiag = (ctx: EchoPluginContext, payload: Record<string, unknown>): v
 const mvTrackHash = (snapshot: PlaybackSnapshot | null | undefined): string =>
   snapshot && snapshot.hasTrack ? String(snapshot.track?.hash ?? '').toLowerCase() : '';
 
-const mvBindingActive = (ctx: EchoPluginContext): boolean => {
+function mvBindingActive(ctx: EchoPluginContext): boolean {
   if (!mvBinding) return false;
   const snapshot = ctx.player.snapshot;
   if (!snapshot || !snapshot.hasTrack) return false;
   return (
     mvTrackHash(snapshot) === mvBinding.hash && String(snapshot.quality ?? '') === mvBinding.quality
   );
-};
+}
 
 const clearMvBinding = (ctx: EchoPluginContext): void => {
   if (!mvBinding) return;
@@ -461,7 +523,7 @@ const reloadCurrentSource = (ctx: EchoPluginContext): void => {
  * 与宿主音质选项一致——已选中时再点击无效果（退出 MV 请改选任一普通音质）。
  */
 const setMvAudioActive = (ctx: EchoPluginContext): void => {
-  if (!desired.mvAudio) return;
+  if (disposed || !ctx.active || !desired.mvAudio) return;
   if (mvBindingActive(ctx)) return;
   const snapshot = ctx.player.snapshot;
   if (!snapshot || !snapshot.hasTrack) return;
@@ -490,9 +552,17 @@ const syncMvBinding = (ctx: EchoPluginContext): void => {
  * 解析 MV 音频源（与宿主 MV 兜底同链路）：songMv → 候选哈希 → videoUrl。
  * 失败时解除绑定并提示，宿主会回退到普通目录音源。
  */
+const mvAudioRequestStillActive = (ctx: EchoPluginContext, token: number): boolean =>
+  token === mvAudioSourceSlot.epoch &&
+  !disposed &&
+  ctx.active &&
+  desired.mvAudio &&
+  mvBinding !== null;
+
 const resolveMvAudio = async (
   ctx: EchoPluginContext,
   context: AudioSourceContext,
+  registrationToken: number,
 ): Promise<AudioSourceValue | null> => {
   const ask = async <T>(operation: EchoPluginOperation<T>): Promise<T | null> => {
     if (!context.request.track(operation)) return null;
@@ -502,6 +572,7 @@ const resolveMvAudio = async (
       return null;
     }
   };
+  if (!mvAudioRequestStillActive(ctx, registrationToken)) return null;
   const songId = Number(context.track?.songId ?? 0);
   if (!Number.isFinite(songId) || songId <= 0) {
     clearMvBinding(ctx);
@@ -509,6 +580,7 @@ const resolveMvAudio = async (
     return null;
   }
   const videos = await ask(ctx.kugou.request('songMv', { mixSongId: String(songId) }));
+  if (!mvAudioRequestStillActive(ctx, registrationToken)) return null;
   const video = pickMvVideo(toArray<MvVideo>(videos));
   if (!video) {
     clearMvBinding(ctx);
@@ -519,6 +591,7 @@ const resolveMvAudio = async (
   const responses = await Promise.all(
     hashes.map((hash) => ask(ctx.kugou.request('videoUrl', { hash }))),
   );
+  if (!mvAudioRequestStillActive(ctx, registrationToken)) return null;
   const urls: string[] = [];
   for (const response of responses)
     for (const url of usableMvUrls(response)) if (!urls.includes(url)) urls.push(url);
@@ -535,95 +608,95 @@ const resolveMvAudio = async (
   };
 };
 
-const registerSingleClick = (ctx: EchoPluginContext): EchoPluginRegistration | null => {
-  return ctx.ui.parts.observe(
-    'single-click',
-    { role: 'song.row' },
-    (event) => {
-      if (!desired.singleClick || event.type !== 'event' || event.event !== 'activated') return;
-      const part = event.part;
-      if (!part || !part.valid || !part.visible) return;
-      const key = `${part.id}:${part.key}`;
-      const now = Date.now();
-      if (key === lastActivated.key && now - lastActivated.at < CLICK_GUARD_MS) return;
-      lastActivated = { key, at: now };
-      void part.invoke('play');
-    },
-    false,
+function syncSingleClick(ctx: EchoPluginContext): void {
+  syncSlot(singleClickSlot, desired.singleClick, (token) =>
+    ctx.ui.parts.observe(
+      'single-click',
+      { role: 'song.row' },
+      (event) => {
+        if (disposed || token !== singleClickSlot.epoch || !desired.singleClick) return;
+        if (event.type !== 'event' || event.event !== 'activated') return;
+        const part = event.part;
+        if (!part || !part.valid || !part.visible) return;
+        const key = `${part.id}:${part.key}`;
+        const now = Date.now();
+        if (key === lastActivated.key && now - lastActivated.at < CLICK_GUARD_MS) return;
+        lastActivated = { key, at: now };
+        void part.invoke('play');
+      },
+      false,
+    ),
   );
-};
+  if (!desired.singleClick) lastActivated = { key: '', at: 0 };
+}
 
-export function activate(ctx: EchoPluginContext) {
-  disposed = false;
-  generation += 1;
-  // 插件可能在同一次会话里被停用再启用；上一轮的曲目/节流状态必须丢弃，
-  // 否则新会话的第一首歌会被旧 seq 或旧时间戳误判。
-  activeTrack = null;
-  lastActivated = { key: '', at: 0 };
-  previewTickAt = 0;
-  // 速刷是会话内开关：重新启用后回到未激活态；宿主高潮模型始终是唯一数据源。
-  speedrunActive = false;
-  speedTrack = null;
-  return Promise.all([
-    awaitOperation(ctx.io.readValue(STORAGE_KEY)),
-    awaitOperation(ctx.io.readValue(VIP_STORAGE_KEY)),
-  ]).then(([stored, storedVip]) => {
-    desired = normalizeSettings(stored);
-    vipCache = normalizeVipCache(storedVip);
-    if (!ctx.active) return;
-    refreshSpeed(ctx);
-    ctx.ui.setState(statePayload(ctx));
+const previewNeeded = (): boolean => desired.nextPreview || desired.speedrun || desired.mvAudio;
 
-    const save = (value: Record<string, JsonValue>) => {
-      desired = normalizeSettings(value);
+const trackNeeded = (): boolean =>
+  desired.nextPreview || desired.completionExp || desired.speedrun || desired.mvAudio;
+
+const endedNeeded = (): boolean => desired.nextPreview || desired.completionExp;
+
+function syncVipListeners(ctx: EchoPluginContext): void {
+  const wanted = desired.completionExp;
+  if (wanted && !accountChangedHandler) {
+    const token = ++vipListenersEpoch;
+    vipContext = ctx;
+    accountChangedHandler = (): void => {
+      if (disposed || token !== vipListenersEpoch || !desired.completionExp) return;
+      vipCache = normalizeVipCache(null);
       refreshSpeed(ctx);
-      // 切回自动识别时补一次刷新；缓存新鲜时 loadVipDetail 会直接复用。
-      if (desired.vipTier === 'auto') loadVipDetail(ctx);
-      // 开关被关掉时连会话内的速刷激活态一起退出，避免按钮隐藏了模式还在跑。
-      if (!desired.speedrun) {
-        speedrunActive = false;
-        speedTrack = null;
-      }
-      // MV音频开关关闭时解除绑定并退出 MV 播放（注入行随特性开关撤下）。
-      if (!desired.mvAudio && mvBinding) {
-        const wasPlaying = mvBindingActive(ctx);
-        mvBinding = null;
-        if (wasPlaying) reloadCurrentSource(ctx);
-      }
-      const persisted = clone(desired);
-      const next = writes
-        .then(() =>
-          awaitOperation(ctx.io.writeValue(STORAGE_KEY, persisted as unknown as JsonValue)),
-        )
-        .then(() => {
-          if (ctx.active) ctx.ui.setState(statePayload(ctx));
-          return persisted;
-        });
-      writes = next.catch(() => undefined);
-      return next;
+      if (ctx.active) ctx.ui.setState(statePayload(ctx));
+      loadVipDetail(ctx);
     };
+    sessionInvalidatedHandler = (): void => {
+      if (disposed || token !== vipListenersEpoch || !desired.completionExp) return;
+      vipCache = normalizeVipCache(null);
+      refreshSpeed(ctx);
+      if (ctx.active) ctx.ui.setState(statePayload(ctx));
+    };
+    ctx.kugou.accountChanged.connect(accountChangedHandler);
+    ctx.sessionInvalidated.connect(sessionInvalidatedHandler);
+  } else if (!wanted && accountChangedHandler) {
+    ++vipListenersEpoch;
+    const owner = vipContext ?? ctx;
+    owner.kugou.accountChanged.disconnect(accountChangedHandler);
+    accountChangedHandler = null;
+    if (sessionInvalidatedHandler) owner.sessionInvalidated.disconnect(sessionInvalidatedHandler);
+    sessionInvalidatedHandler = null;
+    vipContext = null;
+  }
+}
 
-    ctx.registerCommand('miaomiao.get', () => clone(desired));
-    ctx.registerCommand('miaomiao.patch', (args) => save({ ...desired, ...args }));
-    ctx.registerCommand('miaomiao.reset', () => save(clone(normalizeSettings(DEFAULT_SETTINGS))));
-    ctx.registerCommand('miaomiao.speedrun', (args) => {
-      setSpeedrunActive(ctx, !!(args as Record<string, unknown> | undefined)?.active);
-      return undefined;
-    });
-    ctx.registerCommand('miaomiao.mvAudio', () => {
-      // 与宿主一致：已选中项再点击无效果，因此只处理「进入 MV」。
-      setMvAudioActive(ctx);
-      return undefined;
-    });
-    // MV 注入排查用：注入器在状态变化时上报一条，落在插件存储里便于诊断。
-    ctx.registerCommand('miaomiao.diag', (args) => {
-      pushMvDiag(ctx, (args && typeof args === 'object' ? args : {}) as Record<string, unknown>);
-      return undefined;
-    });
+function releaseRegistrationSlots(ctx?: EchoPluginContext): void {
+  disposeSlot(singleClickSlot);
+  disposeSlot(quickToBottomSlot);
+  disposeSlot(speedrunSlot);
+  disposeSlot(mvPageSlot);
+  disposeSlot(mvWindowSlot);
+  disposeSlot(mvAudioSourceSlot);
+  disposeSlot(previewSlot);
+  disposeSlot(trackSlot);
+  disposeSlot(climaxSlot);
+  disposeSlot(endedSlot);
 
-    if (!ctx.ui.registerSettings('qml/Settings.qml')) throw new Error('无法注册设置面板');
+  ++vipListenersEpoch;
+  const vipOwner = ctx ?? vipContext;
+  if (vipOwner && accountChangedHandler)
+    vipOwner.kugou.accountChanged.disconnect(accountChangedHandler);
+  accountChangedHandler = null;
+  if (vipOwner && sessionInvalidatedHandler)
+    vipOwner.sessionInvalidated.disconnect(sessionInvalidatedHandler);
+  sessionInvalidatedHandler = null;
+  vipContext = null;
+}
 
-    const contribution = ctx.ui.parts.contribute(
+function syncRegistrations(ctx: EchoPluginContext): void {
+  if (disposed || !ctx.active) return;
+  syncSingleClick(ctx);
+
+  syncSlot(quickToBottomSlot, desired.quickToBottom, () =>
+    ctx.ui.parts.contribute(
       'quick-to-bottom',
       { role: 'scroll.container' },
       {
@@ -631,10 +704,11 @@ export function activate(ctx: EchoPluginContext) {
         position: 'foreground',
         component: 'qml/QuickToBottom.qml',
       },
-    );
-    if (!contribution) throw new Error(ctx.ui.parts.errorMessage);
+    ),
+  );
 
-    const speedrunContribution = ctx.ui.parts.contribute(
+  syncSlot(speedrunSlot, desired.speedrun, () =>
+    ctx.ui.parts.contribute(
       'speed-run',
       { key: 'lyricOffsetAction-0', surface: 'playback' },
       {
@@ -643,13 +717,14 @@ export function activate(ctx: EchoPluginContext) {
         component: 'qml/SpeedRun.qml',
         layout: { preferredWidth: 36, preferredHeight: 36 },
       },
-    );
-    if (!speedrunContribution) throw new Error(ctx.ui.parts.errorMessage);
+    ),
+  );
 
-    // 音质弹层没有插件 UI 扩展点：挂不可见的注入器，在弹层出现时把「MV音频」行
-    // 插到宿主音质列表末尾（见 MvQualityInjector.qml）。音质弹层可从主窗口底栏
-    // 与播放页底栏两处打开，而 part 不可见时宿主会销毁贡献项，因此两个入口各挂一份。
-    const mvPageContribution = ctx.ui.parts.contribute(
+  // 音质弹层没有插件 UI 扩展点：挂不可见的注入器，在弹层出现时把「MV音频」行
+  // 插到宿主音质列表末尾（见 MvQualityInjector.qml）。音质弹层可从主窗口底栏
+  // 与播放页底栏两处打开，而 part 不可见时宿主会销毁贡献项，因此两个入口各挂一份。
+  syncSlot(mvPageSlot, desired.mvAudio, () =>
+    ctx.ui.parts.contribute(
       'mv-quality-page',
       { role: 'playback.page' },
       {
@@ -657,9 +732,10 @@ export function activate(ctx: EchoPluginContext) {
         position: 'foreground',
         component: 'qml/MvQualityInjector.qml',
       },
-    );
-    if (!mvPageContribution) throw new Error(ctx.ui.parts.errorMessage);
-    const mvWindowContribution = ctx.ui.parts.contribute(
+    ),
+  );
+  syncSlot(mvWindowSlot, desired.mvAudio, () =>
+    ctx.ui.parts.contribute(
       'mv-quality-window',
       { role: 'background.window' },
       {
@@ -667,10 +743,11 @@ export function activate(ctx: EchoPluginContext) {
         position: 'foreground',
         component: 'qml/MvQualityInjector.qml',
       },
-    );
-    if (!mvWindowContribution) throw new Error(ctx.ui.parts.errorMessage);
+    ),
+  );
 
-    // 「MV音频」经 before-catalog 解析器接管当前曲目；未绑定/改选音质时让位给宿主目录音源。
+  // 「MV音频」经 before-catalog 解析器接管当前曲目；未绑定/改选音质时让位给宿主目录音源。
+  syncSlot(mvAudioSourceSlot, desired.mvAudio, (token) =>
     ctx.player.audioSource.registerResolver('miaomiao-mv', {
       order: 100,
       position: 'before-catalog',
@@ -687,85 +764,179 @@ export function activate(ctx: EchoPluginContext) {
         if (String(context.quality ?? '') !== mvBinding.quality) return false;
         return String(context.effect ?? 'none') === 'none';
       },
-      resolve: (context) => resolveMvAudio(ctx, context),
-    });
+      resolve: (context) => resolveMvAudio(ctx, context, token),
+    }),
+  );
 
-    // 观察不到歌曲行（旧宿主）时该开关静默不生效，其余功能继续可用。
-    registerSingleClick(ctx);
-
+  syncSlot(previewSlot, previewNeeded(), (token) =>
     ctx.player.on(
       'miaomiao-preview',
       'timeupdate',
       (snapshot) => {
+        if (disposed || token !== previewSlot.epoch || !previewNeeded()) return;
         syncMvBinding(ctx);
         runSpeedTick(ctx, snapshot);
         if (!desired.nextPreview || !activeTrack) return;
         showPreview(ctx);
       },
       false,
-    );
+    ),
+  );
 
+  syncSlot(trackSlot, trackNeeded(), (token) =>
     ctx.player.on(
       'miaomiao-track',
       'trackchange',
       (snapshot) => {
-        rememberTrack(ctx);
+        if (disposed || token !== trackSlot.epoch || !trackNeeded()) return;
+        if (desired.nextPreview || desired.completionExp) rememberTrack(ctx);
         syncMvBinding(ctx);
         beginSpeedTrack(ctx, snapshot);
         // 每首歌检查一次会员缓存是否过期；10 分钟 TTL 内直接复用。
-        loadVipDetail(ctx);
+        if (desired.completionExp) loadVipDetail(ctx);
       },
       true,
-    );
+    ),
+  );
 
-    // 高潮标记异步到达、时长重新归一化、换歌/会话/MV 变化都以此通知为准；
-    // 即使 count 不变，宿主也会在内容变化时发出 climaxchange。
+  // 高潮标记异步到达、时长重新归一化、换歌/会话/MV 变化都以此通知为准；
+  // 即使 count 不变，宿主也会在内容变化时发出 climaxchange。
+  syncSlot(climaxSlot, desired.speedrun, (token) =>
     ctx.player.on(
       'miaomiao-climax',
       'climaxchange',
       (snapshot) => {
+        if (disposed || token !== climaxSlot.epoch || !desired.speedrun) return;
         runSpeedTick(ctx, snapshot);
       },
       false,
-    );
+    ),
+  );
 
+  syncSlot(endedSlot, endedNeeded(), (token) =>
     ctx.player.on(
       'miaomiao-ended',
       'ended',
       () => {
-        showCompletionExperience(ctx);
+        if (disposed || token !== endedSlot.epoch || !endedNeeded()) return;
+        if (desired.completionExp) showCompletionExperience(ctx);
         activeTrack = null;
       },
       false,
+    ),
+  );
+
+  if (!previewNeeded()) previewTickAt = 0;
+  if (desired.nextPreview || desired.completionExp) rememberTrack(ctx);
+  else activeTrack = null;
+  syncVipListeners(ctx);
+}
+
+export function activate(ctx: EchoPluginContext) {
+  const session = ++sessionEpoch;
+  disposed = false;
+  generation += 1;
+  // 插件可能在同一次会话里被停用再启用；上一轮的曲目/节流状态必须丢弃，
+  // 否则新会话的第一首歌会被旧 seq 或旧时间戳误判。
+  activeTrack = null;
+  lastActivated = { key: '', at: 0 };
+  previewTickAt = 0;
+  // 速刷是会话内开关：重新启用后回到未激活态；宿主高潮模型始终是唯一数据源。
+  speedrunActive = false;
+  speedTrack = null;
+  mvBinding = null;
+
+  const sessionActive = (): boolean => session === sessionEpoch && !disposed && ctx.active;
+
+  return Promise.all([
+    awaitOperation(ctx.io.readValue(STORAGE_KEY)),
+    awaitOperation(ctx.io.readValue(VIP_STORAGE_KEY)),
+  ]).then(([stored, storedVip]) => {
+    if (!sessionActive()) return;
+    desired = normalizeSettings(stored);
+    vipCache = normalizeVipCache(storedVip);
+    refreshSpeed(ctx);
+    ctx.ui.setState(statePayload(ctx));
+
+    const save = (value: Record<string, JsonValue>) => {
+      if (!sessionActive()) return clone(desired);
+      desired = normalizeSettings(value);
+      refreshSpeed(ctx);
+      // 开关被关掉时连会话内的速刷激活态一起退出，避免按钮隐藏了模式还在跑。
+      if (!desired.speedrun) {
+        speedrunActive = false;
+        speedTrack = null;
+      }
+      // MV音频开关关闭时解除绑定并退出 MV 播放（注入行与音源解析器随特性开关撤下）。
+      let restoreMusicSource = false;
+      if (!desired.mvAudio && mvBinding) {
+        const wasPlaying = mvBindingActive(ctx);
+        mvBinding = null;
+        restoreMusicSource = wasPlaying;
+      }
+      syncRegistrations(ctx);
+      if (restoreMusicSource) reloadCurrentSource(ctx);
+      // 切回自动识别时补一次刷新；缓存新鲜时 loadVipDetail 会直接复用。
+      if (desired.completionExp && desired.vipTier === 'auto') loadVipDetail(ctx);
+      const persisted = clone(desired);
+      const next = writes
+        .then(() => {
+          if (!sessionActive()) return;
+          return awaitOperation(ctx.io.writeValue(STORAGE_KEY, persisted as unknown as JsonValue));
+        })
+        .then(() => {
+          if (sessionActive()) ctx.ui.setState(statePayload(ctx));
+          return persisted;
+        });
+      writes = next.catch(() => undefined);
+      return next;
+    };
+
+    ctx.registerCommand('miaomiao.get', () => (sessionActive() ? clone(desired) : null));
+    ctx.registerCommand('miaomiao.patch', (args) =>
+      sessionActive() ? save({ ...desired, ...args }) : undefined,
     );
+    ctx.registerCommand('miaomiao.reset', () =>
+      sessionActive() ? save(clone(normalizeSettings(DEFAULT_SETTINGS))) : undefined,
+    );
+    ctx.registerCommand('miaomiao.speedrun', (args) => {
+      if (!sessionActive()) return undefined;
+      setSpeedrunActive(ctx, !!(args as Record<string, unknown> | undefined)?.active);
+      return undefined;
+    });
+    ctx.registerCommand('miaomiao.mvAudio', () => {
+      if (!sessionActive()) return undefined;
+      // 与宿主一致：已选中项再点击无效果，因此只处理「进入 MV」。
+      setMvAudioActive(ctx);
+      return undefined;
+    });
+    // MV 注入排查用：注入器在状态变化时上报一条，落在插件存储里便于诊断。
+    ctx.registerCommand('miaomiao.diag', (args) => {
+      if (!sessionActive()) return undefined;
+      pushMvDiag(ctx, (args && typeof args === 'object' ? args : {}) as Record<string, unknown>);
+      return undefined;
+    });
 
-    rememberTrack(ctx);
-    loadVipDetail(ctx);
+    if (!ctx.ui.registerSettings('qml/Settings.qml')) throw new Error('无法注册设置面板');
 
-    const onAccountChanged = (): void => {
-      vipCache = normalizeVipCache(null);
-      refreshSpeed(ctx);
-      if (ctx.active) ctx.ui.setState(statePayload(ctx));
-      loadVipDetail(ctx);
-    };
-    ctx.kugou.accountChanged.connect(onAccountChanged);
-    const onSessionInvalidated = (): void => {
-      vipCache = normalizeVipCache(null);
-      refreshSpeed(ctx);
-      if (ctx.active) ctx.ui.setState(statePayload(ctx));
-    };
-    ctx.sessionInvalidated.connect(onSessionInvalidated);
+    syncRegistrations(ctx);
 
     ctx.onDispose(() => {
       disposed = true;
-      ctx.kugou.accountChanged.disconnect(onAccountChanged);
-      ctx.sessionInvalidated.disconnect(onSessionInvalidated);
+      sessionEpoch += 1;
+      releaseRegistrationSlots(ctx);
+      lastActivated = { key: '', at: 0 };
+      activeTrack = null;
+      previewTickAt = 0;
     });
   });
 }
 
 export function deactivate() {
   disposed = true;
+  sessionEpoch += 1;
+  releaseRegistrationSlots();
+  lastActivated = { key: '', at: 0 };
   // 保留 writes 链：停用前在途的写入必须先于下次启用的写入落盘，否则旧值会覆盖新值。
   // 允许下次启用重新发起会员查询；旧请求的回调会因 disposed/userId 校验自行作废。
   vipRequest = null;

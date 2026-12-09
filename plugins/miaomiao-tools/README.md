@@ -66,8 +66,9 @@
 
 `ui.parts.contribute` 在 `scroll.container` 上挂一层前景装饰，按钮与宿主「回到顶部」同款
 （36×36、`EchoIconButton` + `EchoDashedFrame`、hover 位移反馈），位置 `right 12 / bottom 60`——
-在「回到顶部」（bottom 16）正上方，不重叠。与宿主一样用 `Loader` 按需创建：滚动超过 300 且未
-到底时淡入，退出后销毁；点击调用 `part.invoke('bottom')`。
+在「回到顶部」（bottom 16）正上方，不重叠。contribution 只在 `quickToBottom` 开启时创建，
+关闭时 `dispose()`。按钮与宿主一样用 `Loader` 按需创建：滚动超过 300 且未到底时淡入，
+退出后销毁；点击调用 `part.invoke('bottom')`。
 
 ## 速刷模式
 
@@ -75,7 +76,8 @@
 样式与宿主播放页右侧「译」「音」按钮同款（36×36 `EchoSoftButton`、「刷」字文本按钮）。
 通过 `lyricOffsetAction-0` + `position: after` 直接插入宿主 `PlaybackLyricTools`（参照 apple-music-style），
 与宿主按钮共享列布局、`EchoUiPartPalette`、`opacity` / `enabled` 显隐及 200ms 自动隐藏；
-组件自身的 `visible` 只表示设置开关，激活态用强调色区分，不阻止工具栏自动隐藏。
+contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身的 `visible` 只作防御性重复检查，
+激活态用强调色区分，不阻止工具栏自动隐藏。
 
 点击进入速刷后：
 
@@ -111,9 +113,9 @@
 宿主音质面板没有插件 UI 扩展点（`PlaybackService::qualities()` 硬编码、弹层未声明 UI part
 角色），因此分两步实现：
 
-- **注入**：`MvQualityInjector.qml` 是挂在播放页（`playback.page`）与主窗口背景
+- **注入**：`MvQualityInjector.qml` 仅在 `mvAudio` 开启时，挂在播放页（`playback.page`）与主窗口背景
   （`background.window`）上的不可见贡献——音质弹层可从两处底栏打开，而 part 不可见时宿主会
-  销毁贡献项，所以两处各挂一份。宿主弹层在 Overlay 下是内部 `QQuickPopupItem`（Popup 的
+  销毁贡献项，所以两处各挂一份；开关关闭时两份都 `dispose()`。宿主弹层在 Overlay 下是内部 `QQuickPopupItem`（Popup 的
   `objectName` 不透传），因此按弹层内部锚点定位：找到任意音质行（`playbackOptionRow-<音质键>`）
   后，把 `MvQualityRow.qml` 追加到其父布局末尾；弹层关闭或开关关闭时移除；
 - **播放**：`ctx.player.audioSource` 注册 `before-catalog` 解析器，仅在「当前曲目 hash +
