@@ -1024,6 +1024,7 @@ function activateHost(
   const disposers = [];
   const models = [];
   const batches = [];
+  const contributions = [];
   const sharingResolvers = new Map();
   const permissionRequests = [];
   const settingsComponents = [];
@@ -1034,6 +1035,8 @@ function activateHost(
   const ioStore = new Map(Object.entries(ioValues));
   const ioWrites = [];
   const matches = (selector, part) =>
+    (!selector.owner || selector.owner === part.owner) &&
+    (!selector.id || selector.id === part.id) &&
     (!selector.key || selector.key === part.key) &&
     (!selector.role || selector.role === part.role) &&
     (!selector.ancestor || selector.ancestor.key === part.ancestorKey);
@@ -1104,6 +1107,33 @@ function activateHost(
         },
       },
       parts: {
+        errorMessage: '',
+        contribute(id, selector, definition) {
+          const handle = {
+            ...registration(),
+            active: true,
+            pending: false,
+            revision: '',
+            errorMessage: '',
+            definition,
+            matches: [],
+            changed: hostSignal(),
+            committed: hostSignal(),
+            rejected: hostSignal(),
+            update() {
+              return true;
+            },
+            cancel() {},
+          };
+          contributions.push({ id, selector, definition, handle });
+          return handle;
+        },
+        query(selector = {}) {
+          return parts.find((part) => matches(selector, part)) ?? null;
+        },
+        queryAll(selector = {}) {
+          return parts.filter((part) => matches(selector, part));
+        },
         contributeModel(id, selector, definition, provider) {
           const handle = registration();
           models.push({ id, selector, definition, provider, handle });
@@ -1199,6 +1229,7 @@ function activateHost(
     ioWrites,
     models,
     batches,
+    contributions,
     sharingResolvers,
     permissionRequests,
     settingsComponents,
@@ -1247,6 +1278,9 @@ function selectSong(f, track) {
 
 function clickPlayerShare(f, part = sharePart('playerbar-action-share')) {
   f.emitPart(part);
+  const contribution = f.contributions.find((entry) => entry.id === 'player-share');
+  contribution.handle.active = true;
+  contribution.handle.matches = [{ id: part.id, state: 'active', error: '' }];
   f.commands.get('share-entry')({ partId: part.id });
 }
 
@@ -1277,38 +1311,30 @@ test('song-menu entry is offered only for hashable songs and shares that song', 
   assert.equal(f.dialogs.length, 1);
 });
 
-test('toolbar replaces each source once with an atomic insert-and-hide batch', (t) => {
-  const f = activateHost(t);
-  for (const key of ['playerbar-action-share']) {
-    const part = sharePart(key);
-    f.emitPart(part);
-    f.emitPart(part, 'changed');
-    const batch = f.batches.at(-1);
-    assert.ok(batch, 'each native share control needs a replacement batch');
-    assert.equal(batch.entries.length, 2);
-    assert.ok(batch.entries.every((entry) => entry.selector.id === part.id));
-    const definitions = batch.entries.map((entry) => entry.definition);
-    assert.ok(definitions.some((d) => d.operation === 'hide'));
-    assert.ok(
-      definitions.some(
-        (d) =>
-          d.operation === 'insert' &&
-          d.position === 'before' &&
-          d.component === 'qml/ShareAction.qml',
-      ),
-    );
-  }
-  assert.equal(f.batches.length, 1);
-  f.emitPart(sharePart('playerbar-action-copyInfo'));
-  assert.equal(f.batches.length, 1);
-});
-
-test('entries attach to share controls that already exist when the plugin activates', (t) => {
+test('playerbar uses declarative replace on stable share key; host owns mounting', (t) => {
   const f = activateHost(t, { existingParts: [sharePart('playerbar-action-share')] });
-  assert.equal(f.batches.length, 1, 'an already mounted playerbar share needs a replacement');
+  const contribution = f.contributions.find((entry) => entry.id === 'player-share');
+  assert.ok(contribution);
+  assert.deepEqual(contribution.selector, { owner: '@host', key: 'playerbar-action-share' });
+  assert.deepEqual(contribution.definition, {
+    operation: 'replace',
+    component: 'qml/ShareAction.qml',
+  });
+  assert.equal(
+    f.observers.some((observer) => observer.id === 'player-share'),
+    false,
+  );
+  assert.equal(f.batches.length, 0);
+
+  const qml = readFileSync(
+    new URL('../plugins/music-share-plus/qml/ShareAction.qml', import.meta.url),
+    'utf8',
+  );
+  assert.match(qml, /plugin\.executeCommand\("share-entry", \{partId: part\.id\}\)/);
+  assert.doesNotMatch(qml, /part\.invoke\("activate"/);
 });
 
-test('overflow sharing stays native without a safe keyboard and popup replacement contract', async (t) => {
+test('overflow sharing stays native without safe keyboard and popup replacement', async (t) => {
   const f = activateHost(t);
   const part = sharePart('playerbarMenuAction-host/share');
   f.emitPart(part);
@@ -1319,22 +1345,65 @@ test('overflow sharing stays native without a safe keyboard and popup replacemen
   assert.equal(f.states.length, 0);
 });
 
-test('replacement uses playback at click time and restores native controls without a hash', async (t) => {
-  const f = activateHost(t);
-  const part = sharePart('playerbar-action-share');
+function emitPlayerbarReplacement(f, part = sharePart('playerbar-action-share')) {
   f.emitPart(part);
-  assert.equal(f.batches.length, 1);
+  const contribution = f.contributions.find((entry) => entry.id === 'player-share');
+  contribution.handle.active = true;
+  contribution.handle.matches = [{ id: part.id, state: 'active', error: '' }];
+  return part;
+}
+
+test('playerbar replacement restores native share without a valid current song', async (t) => {
+  const f = activateHost(t);
+  const part = emitPlayerbarReplacement(f);
+  const contribution = f.contributions.find((entry) => entry.id === 'player-share');
+  assert.equal(contribution.handle.active, true);
+  f.changeTrack({ title: '本地音乐' });
+  assert.equal(contribution.handle.active, false, 'original share button is restored');
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 0);
+  f.changeTrack(CURRENT_SONG);
+  assert.equal(f.contributions.filter((entry) => entry.id === 'player-share').length, 2);
+  assert.equal(f.contributions.at(-1).handle.active, true);
+});
+
+test('replacement uses playback at click time; invalid targets are rejected', async (t) => {
+  const f = activateHost(t);
+  const part = emitPlayerbarReplacement(f);
   f.changeTrack({ ...CURRENT_SONG, hash: OTHER_HASH, title: '切换后的歌曲' });
   f.commands.get('share-entry')({ partId: part.id });
   await flushShareCommands();
   assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
+  assert.equal(f.dialogs.length, 1);
+
   f.changeTrack({ title: '本地音乐' });
-  assert.equal(f.batches[0].handle.active, false);
+  const before = f.dialogs.length;
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, before, 'current song must have valid hash');
+
   f.changeTrack(CURRENT_SONG);
-  assert.equal(f.batches.length, 2);
+  part.state.enabled = false;
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, before, 'disabled target');
+
+  part.state.enabled = true;
+  part.valid = false;
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, before, 'invalid target');
+
+  part.valid = true;
+  const contribution = f.contributions.find((entry) => entry.id === 'player-share');
+  contribution.handle.matches = [];
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, before, 'unloaded replacement retains host share');
 });
 
-test('detail replacement uses route song rather than current playback', async (t) => {
+test('detail filtering + replacement uses route song rather than current playback', async (t) => {
   const f = activateHost(t, {
     route: {
       name: 'song-detail',
@@ -1348,10 +1417,30 @@ test('detail replacement uses route song rather than current playback', async (t
       },
     },
   });
+  const unrelated = sharePart('other-action', 'unrelated');
+  unrelated.ancestorKey = 'songPageHeader';
+  unrelated.visuals.glyph = 'heart';
+  f.emitPart(unrelated);
+  assert.equal(f.batches.length, 0, 'glyph filter protects other buttons');
+
   const part = sharePart('detail-share');
   f.emitPart(part);
   await flushShareCommands();
   assert.equal(f.batches.length, 1);
+  const batch = f.batches[0];
+  assert.equal(batch.entries.length, 2);
+  assert.ok(batch.entries.every((entry) => entry.selector.id === part.id));
+  const definitions = batch.entries.map((entry) => entry.definition);
+  assert.ok(definitions.some((d) => d.operation === 'hide'));
+  assert.ok(
+    definitions.some(
+      (d) =>
+        d.operation === 'insert' &&
+        d.position === 'before' &&
+        d.component === 'qml/ShareAction.qml',
+    ),
+  );
+
   f.commands.get('share-entry')({ partId: part.id });
   await flushShareCommands();
   assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
@@ -1359,7 +1448,49 @@ test('detail replacement uses route song rather than current playback', async (t
   assert.equal(f.states.at(-1).share.albumAudioId, '42');
 });
 
-test('invalid or unrelated detail routes restore native sharing and never fall back to playback', async (t) => {
+test('detail replacement checks disabled + valid + active + song + route + membership', async (t) => {
+  const f = activateHost(t, {
+    route: {
+      name: 'song-detail',
+      resourceId: '42',
+      query: { type: 'music', hash: OTHER_HASH },
+    },
+  });
+  await flushShareCommands();
+  const part = sharePart('detail-share');
+  f.emitPart(part);
+  assert.equal(f.batches.length, 1);
+
+  part.state.enabled = false;
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 0, 'disabled target');
+  part.state.enabled = true;
+
+  part.valid = false;
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 0, 'invalid target');
+  part.valid = true;
+
+  f.commands.get('share-entry')({ partId: 'not-a-share-part' });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 0, 'unknown target');
+
+  f.batches[0].handle.state = 'loading';
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 0, 'replacement not committed');
+  f.batches[0].handle.state = 'active';
+
+  f.changeRoute({ name: 'song-detail', resourceId: '42', query: { type: 'music' } });
+  assert.equal(f.batches[0].handle.active, false);
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 0, 'song without valid hash');
+});
+
+test('invalid or unrelated detail routes restore native sharing; no playback fallback', async (t) => {
   const f = activateHost(t, {
     route: {
       name: 'song-detail',
@@ -1383,7 +1514,36 @@ test('invalid or unrelated detail routes restore native sharing and never fall b
   }
 });
 
-test('revoking navigation restores detail sharing and does not reuse the cached song on new pages', async (t) => {
+test('unrelated song, route, part and settings notifications do not repeat takeover', async (t) => {
+  const initialRoute = {
+    name: 'song-detail',
+    resourceId: '42',
+    query: { type: 'music', hash: OTHER_HASH, title: '详情歌曲' },
+  };
+  const f = activateHost(t, { route: initialRoute });
+  await flushShareCommands();
+  const part = sharePart('detail-share');
+  f.emitPart(part);
+  assert.equal(f.batches.length, 1);
+  const originalBatch = f.batches[0].handle;
+
+  f.emitPart(part, 'changed');
+  f.emitPart(part, 'event');
+  f.changeRoute({
+    ...initialRoute,
+    query: { ...initialRoute.query, title: '只改标题', artist: '不影响' },
+  });
+  f.commands.get('set-share-username')({ enabled: false });
+  await flushShareCommands();
+  assert.equal(f.batches.length, 1);
+  assert.equal(originalBatch.active, true);
+
+  f.changeRoute({ ...initialRoute, query: { ...initialRoute.query, hash: HASH } });
+  assert.equal(f.batches.length, 1, 'existing replacement stays');
+  assert.equal(originalBatch.active, true);
+});
+
+test('revoking navigation restores detail sharing; cached song not reused', async (t) => {
   const f = activateHost(t, {
     route: {
       name: 'song-detail',
@@ -1402,36 +1562,37 @@ test('revoking navigation restores detail sharing and does not reuse the cached 
   f.emitPart(next);
   f.commands.get('share-entry')({ partId: next.id });
   await flushShareCommands();
-  assert.equal(f.batches.length, 1);
-  assert.equal(f.dialogs.length, 0);
+  assert.equal(f.dialogs.length, 0, 'navigation lease revoked');
+
   clickPlayerShare(f);
   await flushShareCommands();
   assert.equal(f.states.at(-1).share.hash, HASH);
 });
 
-test('removed and recreated controls release old batches and disposal restores all entries', async (t) => {
+test('removed + recreated controls and disposal restore everything', async (t) => {
   const f = activateHost(t);
   await flushShareCommands();
-  const old = sharePart('playerbar-action-share', 'old-instance');
-  f.emitPart(old);
+  emitPlayerbarReplacement(f, sharePart('playerbar-action-share', 'old-instance'));
+
+  const detail = sharePart('detail-share', 'detail-instance');
+  f.changeRoute({
+    name: 'song-detail',
+    resourceId: '42',
+    query: { type: 'music', hash: OTHER_HASH },
+  });
+  f.emitPart(detail);
   assert.equal(f.batches.length, 1);
-  old.valid = false;
-  f.emitPart(old, 'removed');
+  detail.valid = false;
+  f.emitPart(detail, 'removed');
   assert.equal(f.batches[0].handle.active, false);
-  const next = sharePart('playerbar-action-share', 'next-instance');
-  f.emitPart(next);
-  assert.equal(f.batches.length, 2);
-  f.commands.get('share-entry')({ partId: old.id });
-  next.state.enabled = false;
-  f.commands.get('share-entry')({ partId: next.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 0);
+
   f.dispose();
   assert.ok(f.batches.every((batch) => !batch.handle.active));
   assert.ok(f.models.every((model) => !model.handle.active));
   assert.ok(f.observers.every((observer) => !observer.handle.active));
+  assert.ok(f.contributions.every((contribution) => !contribution.handle.active));
   f.emitPart(sharePart('playerbar-action-share', 'after-dispose'));
-  assert.equal(f.batches.length, 2);
+  assert.equal(f.batches.length, 1);
 });
 
 test('activate registers native-entry commands without opening a dialog', (t) => {

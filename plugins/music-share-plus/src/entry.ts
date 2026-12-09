@@ -5,6 +5,7 @@ import {
   type EchoPluginOperation,
   type EchoPluginRegistration,
   type EchoUiBatch,
+  type EchoUiContribution,
   type EchoUiPartRef,
   type HostNavigationState,
   type UiPartEvent,
@@ -57,9 +58,8 @@ const KUGOU_CHAIN_TIMEOUT_MS = 5000;
 /** 分享文案用户名开关关闭时使用的分享者。 */
 const SHARE_USERNAME_DISABLED = 'EchoMusicNext用户';
 
-interface ShareEntry {
+interface DetailShareEntry {
   part: EchoUiPartRef;
-  detail: boolean;
   batch: EchoUiBatch | null;
 }
 
@@ -830,12 +830,13 @@ export function activate(ctx: EchoPluginContext) {
     return null;
   });
 
-  const entries = new Map<string, ShareEntry>();
+  const detailEntries = new Map<string, DetailShareEntry>();
   const entryLeases: Array<{ dispose(): void } | null> = [];
   let route: HostNavigationState | null = null;
   let routeRevision = 0;
   let batchSerial = 0;
   let navigationLease: EchoPluginRegistration | null = null;
+  let lastDetailContextKey = '';
 
   function detailSong() {
     if (!navigationLease?.active || route?.name !== 'song-detail' || route.query.type !== 'music')
@@ -872,11 +873,15 @@ export function activate(ctx: EchoPluginContext) {
     }
   }
 
-  function refreshEntry(entry: ShareEntry) {
-    const song = entry.detail ? detailSong() : ctx.player.snapshot?.track;
-    if (!entry.part.valid || !normalizeHash(song?.hash)) {
-      entry.batch?.dispose();
-      entry.batch = null;
+  function releaseDetailEntry(entry: DetailShareEntry): void {
+    entry.batch?.dispose();
+    entry.batch = null;
+  }
+
+  function refreshDetailEntry(entry: DetailShareEntry): void {
+    const song = detailSong();
+    if (!entry.part.valid || entry.part.visuals.glyph !== 'share' || !normalizeHash(song?.hash)) {
+      releaseDetailEntry(entry);
       return;
     }
     if (entry.batch) return;
@@ -896,38 +901,97 @@ export function activate(ctx: EchoPluginContext) {
     ]);
   }
 
-  function refreshEntries() {
-    if (!disposed) for (const entry of entries.values()) refreshEntry(entry);
+  function refreshDetailEntries(): void {
+    if (disposed) return;
+    for (const entry of detailEntries.values()) refreshDetailEntry(entry);
   }
 
-  function observeEntry(event: UiPartEvent, detail = false) {
+  /** Only rescan detail entries when shareability or relevant route context changes. */
+  function relevantDetailKey(): string {
+    if (!navigationLease?.active) return 'navigation-off';
+    if (route?.name !== 'song-detail') return 'route:' + (route?.name ?? '');
+    if (route.query.type !== 'music') return 'route:song-detail:' + String(route.query.type ?? '');
+    const hash = normalizeHash(route.query.hash);
+    return hash ? 'song-detail:music:' + hash : 'song-detail:music:no-hash';
+  }
+
+  function refreshDetailEntriesIfChanged(): void {
+    if (disposed) return;
+    const nextKey = relevantDetailKey();
+    if (nextKey === lastDetailContextKey) return;
+    lastDetailContextKey = nextKey;
+    refreshDetailEntries();
+  }
+
+  function observeDetailShare(event: UiPartEvent): void {
     if (disposed || event.type === 'event') return;
     const part = event.part;
-    if (event.type === 'removed' || !part.valid) {
-      entries.get(part.id)?.batch?.dispose();
-      entries.delete(part.id);
+    const partId = part.id;
+    if (event.type === 'removed' || !part.valid || part.visuals.glyph !== 'share') {
+      const existing = detailEntries.get(partId);
+      if (existing) {
+        releaseDetailEntry(existing);
+        detailEntries.delete(partId);
+      }
       return;
     }
-    if (detail && part.visuals.glyph !== 'share') return;
-    let entry = entries.get(part.id);
+    let entry = detailEntries.get(partId);
     if (!entry) {
-      entry = { part, detail, batch: null };
-      entries.set(part.id, entry);
+      entry = { part, batch: null };
+      detailEntries.set(partId, entry);
+    } else {
+      entry.part = part;
     }
-    refreshEntry(entry);
+    refreshDetailEntry(entry);
+  }
+
+  // 播放栏：由宿主匹配、重建、挂载和撤销替代按钮；新按钮仍调用插件 share-entry。
+  let playerbarReplacement: EchoUiContribution | null = null;
+  let lastPlayerbarShareable: boolean | null = null;
+
+  function syncPlayerbarReplacement(): void {
+    if (disposed) return;
+    const shareable = !!normalizeHash(ctx.player.snapshot?.track?.hash);
+    if (shareable === lastPlayerbarShareable) return;
+    lastPlayerbarShareable = shareable;
+    if (shareable) {
+      if (playerbarReplacement) return;
+      playerbarReplacement = ctx.ui.parts.contribute(
+        'player-share',
+        { owner: '@host', key: 'playerbar-action-share' },
+        { operation: 'replace', component: 'qml/ShareAction.qml' },
+      );
+      if (playerbarReplacement) entryLeases.push(playerbarReplacement);
+      else
+        console.warn(
+          '[music-share-plus] 播放栏分享替换未注册，保留宿主入口：' + ctx.ui.parts.errorMessage,
+        );
+    } else if (playerbarReplacement) {
+      playerbarReplacement.dispose();
+      playerbarReplacement = null;
+    }
   }
 
   ctx.registerCommand('share-entry', (args) => {
-    const entry = entries.get(String(args?.partId ?? ''));
-    if (
-      disposed ||
-      !entry?.part.valid ||
-      !entry.part.state.enabled ||
-      entry.batch?.state !== 'active'
+    const partId = String(args?.partId ?? '');
+    const part = partId ? ctx.ui.parts.query({ id: partId }) : null;
+    if (disposed || !part?.valid || !part.state.enabled) return null;
+
+    const playerbar = part.key === 'playerbar-action-share' && part.owner === '@host';
+    const detail = !playerbar;
+    if (detail) {
+      const entry = detailEntries.get(partId);
+      if (!entry?.part.valid || entry.part.visuals.glyph !== 'share') return null;
+      if (entry.batch?.state !== 'active') return null;
+    } else if (
+      !playerbarReplacement?.active ||
+      !playerbarReplacement.matches.some((match) => match.id === partId && match.state === 'active')
     )
       return null;
-    const song = entry.detail ? detailSong() : ctx.player.snapshot?.track;
-    if (normalizeHash(song?.hash)) void openShare(song);
+
+    const song = detail ? detailSong() : ctx.player.snapshot?.track;
+    if (!normalizeHash(song?.hash)) return null;
+    void openShare(song);
     return null;
   });
 
@@ -942,14 +1006,8 @@ export function activate(ctx: EchoPluginContext) {
       },
     }),
   );
-  entryLeases.push(
-    ctx.ui.parts.observe(
-      'player-share',
-      { owner: '@host', key: 'playerbar-action-share' },
-      observeEntry,
-      true,
-    ),
-  );
+
+  // 详情页暂无稳定 share key；仅在 ancestor + glyph 筛选到分享按钮时接管。
   entryLeases.push(
     ctx.ui.parts.observe(
       'detail-share',
@@ -958,11 +1016,12 @@ export function activate(ctx: EchoPluginContext) {
         role: 'control.button',
         ancestor: { key: 'songPageHeader' },
       },
-      (event) => observeEntry(event, true),
+      observeDetailShare,
       true,
     ),
   );
-  entryLeases.push(ctx.onPlayerChanged('share-song', refreshEntries));
+  entryLeases.push(ctx.onPlayerChanged('share-song', syncPlayerbarReplacement));
+  syncPlayerbarReplacement();
 
   async function watchRoute() {
     try {
@@ -970,7 +1029,7 @@ export function activate(ctx: EchoPluginContext) {
         ctx.ui.navigation.observe('share-route', (state) => {
           ++routeRevision;
           route = state;
-          refreshEntries();
+          refreshDetailEntriesIfChanged();
         }),
       );
       if (disposed) {
@@ -982,7 +1041,7 @@ export function activate(ctx: EchoPluginContext) {
         if (!lease.active) {
           ++routeRevision;
           route = null;
-          refreshEntries();
+          refreshDetailEntriesIfChanged();
         }
       });
       if (!lease.active) return;
@@ -990,7 +1049,7 @@ export function activate(ctx: EchoPluginContext) {
       const state = await awaitOperation(ctx.ui.navigation.read());
       if (!disposed && revision === routeRevision) {
         route = state;
-        refreshEntries();
+        refreshDetailEntriesIfChanged();
       }
     } catch (error) {
       if (!disposed) console.warn('[music-share-plus] 详情分享保留宿主入口：' + errorText(error));
@@ -1006,8 +1065,8 @@ export function activate(ctx: EchoPluginContext) {
     ++sessionRevision;
     for (const lease of entryLeases) lease?.dispose();
     navigationLease?.dispose();
-    for (const entry of entries.values()) entry.batch?.dispose();
-    entries.clear();
+    for (const entry of detailEntries.values()) releaseDetailEntry(entry);
+    detailEntries.clear();
     disposeDialog();
     session = null;
     kugouChainCache.clear();
