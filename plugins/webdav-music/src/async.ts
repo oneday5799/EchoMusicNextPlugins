@@ -40,6 +40,8 @@ export function raceTimeout<T>(
   context: EchoPluginContext,
   promise: Promise<T>,
   timeoutMs: number,
+  onTimeout?: () => void,
+  onError?: (error: unknown) => void,
 ): Promise<T | null> {
   return new Promise<T | null>((resolve) => {
     let settled = false;
@@ -60,11 +62,29 @@ export function raceTimeout<T>(
       `webdav-race-${timerSequence}`,
       Math.max(0, timeoutMs),
       false,
-      () => finish(null),
+      () => {
+        finish(null);
+        if (onTimeout) {
+          try {
+            onTimeout();
+          } catch (error) {
+            // Cancellation is best-effort for already-settled operations.
+          }
+        }
+      },
     );
     promise.then(
       (value) => finish(value),
-      () => finish(null),
+      (error) => {
+        if (onError) {
+          try {
+            onError(error);
+          } catch (callbackError) {
+            // Preserve the default rejection-to-null behavior.
+          }
+        }
+        finish(null);
+      },
     );
   });
 }

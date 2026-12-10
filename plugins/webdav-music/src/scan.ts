@@ -25,7 +25,7 @@ import {
 
 const SCAN_TIMEOUT_MS = 15000;
 const CHUNK_SIZE = 400;
-export const FLAT_CACHE_VERSION = 2;
+export const FLAT_CACHE_VERSION = 3;
 
 export interface FlatCacheMeta extends Record<string, JsonValue> {
   version: number;
@@ -182,6 +182,8 @@ export interface CollectOptions extends FlatScanCallbacks {
   cap?: number;
   /** Fires once when the song cap stopped the walk early. */
   onTruncated?: () => void;
+  /** Best-effort per-song duration reader; failures leave duration unknown. */
+  readDuration?: (path: string) => Promise<number>;
 }
 
 export class FlatScanAborted extends Error {
@@ -255,14 +257,22 @@ export async function collectSongsUnder(
           queue.push(entry.path);
         }
       } else if (isAudioFile(entry.name)) {
-        songs.push(
-          songFromEntry({
-            libraryId,
-            path: entry.path,
-            name: entry.name,
-            size: entry.contentLength,
-          }),
-        );
+        const song = songFromEntry({
+          libraryId,
+          path: entry.path,
+          name: entry.name,
+          size: entry.contentLength,
+        });
+        if (options.readDuration) {
+          try {
+            const durationMs = await options.readDuration(entry.path);
+            if (isFinite(durationMs) && durationMs > 0) song.durationMs = Math.round(durationMs);
+          } catch (error) {
+            // Missing/unreadable tags do not discard an otherwise valid song.
+          }
+        }
+        if (options.shouldAbort && options.shouldAbort()) throw new FlatScanAborted(songs);
+        songs.push(song);
         if (cap > 0 && songs.length >= cap) {
           truncated = true;
           break;

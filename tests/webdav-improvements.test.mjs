@@ -5,6 +5,7 @@
 // Run through the repo test script, which registers the echo:plugin-sdk hook.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 
 // Register the echo:plugin-sdk resolution hook directly: under full-suite
@@ -20,6 +21,7 @@ import {
 import {
   compactSong,
   expandCompactSong,
+  makeSongId,
   parentFolderName,
   parseSourceId,
   songFromEntry,
@@ -748,7 +750,7 @@ test('伴生 .lrc 文件优先，酷狗歌词持久化后第二次解析不再�
   }
 });
 
-test('扫描上限触发 truncated 并写入 meta v2，读取往返一致', async () => {
+test('扫描上限触发 truncated 并写入 meta v3，读取往返一致', async () => {
   const env = await setup();
   const ctx = env.ctx;
   try {
@@ -782,7 +784,7 @@ test('扫描上限触发 truncated 并写入 meta v2，读取往返一致', asyn
     };
     await writeFlatCache(ctx, library, songs, true);
     const meta = env.store.get('flat:lib1');
-    assert.equal(meta.version, 2);
+    assert.equal(meta.version, 3);
     assert.equal(meta.truncated, true);
     const readBack = await readFlatCache(ctx, library);
     assert.equal(readBack.truncated, true);
@@ -900,12 +902,7 @@ test('deactivate 取消在途请求', async () => {
 
 function makeStableSongId(libraryId, path) {
   // Mirrors library.ts makeSongId so lyric-store keys line up with tracks.
-  let hash = 0;
-  const text = `${libraryId}|${path}`;
-  for (let i = 0; i < text.length; i += 1) {
-    hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
-  }
-  return `webdav-${(hash >>> 0).toString(36)}`;
+  return makeSongId(libraryId, path);
 }
 
 // ── Round 2 parity fixes ───────────────────────────────────────────────────
@@ -996,7 +993,7 @@ test('目录环被 visited 记忆阻断，扫描在有限请求内完成', async
   }
 });
 
-test('歌曲携带父文件夹作为默认专辑，compact 行兼容 6 字段旧格式', () => {
+test('歌曲携带父文件夹作为默认专辑，compact 行兼容旧格式', () => {
   assert.equal(parentFolderName('/music/专辑/song.mp3'), '专辑');
   assert.equal(parentFolderName('/song.mp3'), '');
   const song = songFromEntry({
@@ -1005,16 +1002,23 @@ test('歌曲携带父文件夹作为默认专辑，compact 行兼容 6 字段旧
     name: 'song.mp3',
     size: 10,
   });
+  song.durationMs = 123000;
   assert.equal(song.album, '专辑');
   const row = compactSong(song);
-  assert.equal(row.length, 7, 'compact 行含专辑字段');
+  assert.equal(row.length, 8, 'compact 行含专辑与时长字段');
   const expanded = expandCompactSong(row);
   assert.equal(expanded.album, '专辑');
+  assert.equal(expanded.durationMs, 123000);
   const legacy = expandCompactSong(row.slice(0, 6));
   assert.ok(legacy, '6 字段旧行仍可展开');
   assert.equal(legacy.album, '', '旧行专辑为空');
+  assert.equal(legacy.durationMs, 0, '旧行时长为空');
   assert.equal(legacy.title, song.title);
   assert.equal(legacy.size, song.size);
+  const legacyWithAlbum = expandCompactSong(row.slice(0, 7));
+  assert.ok(legacyWithAlbum, '7 字段旧行仍可展开');
+  assert.equal(legacyWithAlbum.album, '专辑');
+  assert.equal(legacyWithAlbum.durationMs, 0);
 });
 
 test('播放队列的专辑默认取歌曲父文件夹名', async () => {
@@ -1286,6 +1290,28 @@ test('flat.locate 与 play 使用同一排序视图', async () => {
   }
 });
 
+test('enrichment 持久化后发布 coverRevision + coveredIds，并保留其它 ui.state keys', async () => {
+  const env = await setup();
+  try {
+    await env.commands.get('play')({ libraryId: 'lib1', paths: ['/a.mp3'], mode: 'now' });
+    const songId = makeStableSongId('lib1', '/a.mp3');
+    await waitFor(() =>
+      env.published.some(
+        (entry) => Array.isArray(entry.coveredIds) && entry.coveredIds.includes(songId),
+      ),
+    );
+    const landed = env.published.find(
+      (entry) => Array.isArray(entry.coveredIds) && entry.coveredIds.includes(songId),
+    );
+    assert.ok(landed);
+    assert.ok(landed.coverRevision > 0);
+    assert.ok(Object.prototype.hasOwnProperty.call(landed, 'settingsRevision'));
+    assert.ok(Object.prototype.hasOwnProperty.call(landed, 'flatScan'));
+  } finally {
+    await env.deactivate();
+  }
+});
+
 test('flat.covers 从持久 enrichment 批量返回封面与时长', async () => {
   const cover = new Uint8Array(2000).fill(6);
   const env = await setup({
@@ -1372,8 +1398,18 @@ test('flat.covers 超限单封独占一批返回，截断的余量下一批补�
     // instead of skipping it forever (the page re-queues truncated ids).
     const big = `data:image/jpeg;base64,${'A'.repeat(600000)}`;
     const small = 'data:image/jpeg;base64,iVBORw0KGgo=';
-    env.store.set('enrich:webdav-big', { title: '大封面', cover: big, durationMs: 1000 });
-    env.store.set('enrich:webdav-small', { title: '小封面', cover: small, durationMs: 2000 });
+    env.store.set('enrich:webdav-big', {
+      title: '大封面',
+      cover: big,
+      durationMs: 1000,
+      source: 'embedded',
+    });
+    env.store.set('enrich:webdav-small', {
+      title: '小封面',
+      cover: small,
+      durationMs: 2000,
+      source: 'embedded',
+    });
 
     const first = await env.commands.get('flat.covers')({ ids: ['webdav-big', 'webdav-small'] });
     assert.equal(typeof first.covers['webdav-big'], 'string', '超限单封仍整发');
@@ -1408,6 +1444,213 @@ test('超过宿主存储 1MiB 限制的内嵌封面持久化时丢弃，时长�
     assert.equal(typeof record.durationMs, 'number', '记录其余字段完整写入');
     const batch = await env.commands.get('flat.covers')({ ids: [songId] });
     assert.equal(batch.covers[songId], undefined);
+  } finally {
+    await env.deactivate();
+  }
+});
+
+test('时长排序读取真实 durationMs，未知时长在升降序都排最后', async () => {
+  const scanXml = `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+ <d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+ <d:response><d:href>/a.mp3</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
+ <d:response><d:href>/b.mp3</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
+ <d:response><d:href>/c.mp3</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
+</d:multistatus>`;
+  const durations = { '/a.mp3': 300000, '/b.mp3': 100000 };
+  const env = await setup({
+    propfind: (path) => (path === '/' ? scanXml : ''),
+    get: (path) => {
+      if (!durations[path]) return { status: 404, data: new ArrayBuffer(0) };
+      return { status: 206, data: id3Tag([['TLEN', id3Text(0, String(durations[path]))]]) };
+    },
+  });
+  try {
+    await env.commands.get('flat.load')({ libraryId: 'lib1', force: true });
+    await waitFor(() => env.published.some((entry) => entry.flatScan && entry.flatScan.done));
+    const titles = (result) => result.songs.map((song) => song.title);
+    const ascending = await env.commands.get('flat.page')({
+      libraryId: 'lib1',
+      offset: 0,
+      limit: 10,
+      sort: 'duration',
+      sortDir: 1,
+    });
+    assert.deepEqual(titles(ascending), ['b', 'a', 'c']);
+    const descending = await env.commands.get('flat.page')({
+      libraryId: 'lib1',
+      offset: 0,
+      limit: 10,
+      sort: 'duration',
+      sortDir: 2,
+    });
+    assert.deepEqual(titles(descending), ['a', 'b', 'c']);
+    const a = ascending.songs.find((song) => song.title === 'a');
+    const b = ascending.songs.find((song) => song.title === 'b');
+    const c = ascending.songs.find((song) => song.title === 'c');
+    assert.equal(a.durationMs, 300000);
+    assert.equal(b.durationMs, 100000);
+    assert.equal(c.durationMs, 0);
+  } finally {
+    await env.deactivate();
+  }
+});
+
+test('single 播放队列模式下目录播放 all=true 播放完整目录，QML 入口同样传 all', async () => {
+  const env = await setup({ queueMode: 'single' });
+  try {
+    await env.commands.get('play')({
+      libraryId: 'lib1',
+      dir: '/',
+      mode: 'now',
+      index: 0,
+      all: true,
+    });
+    assert.equal(env.replaces.length, 1);
+    assert.equal(env.replaces[0].tracks.length, 2);
+  } finally {
+    await env.deactivate();
+  }
+
+  const qml = readFileSync(
+    new URL('../plugins/webdav-music/BrowserPage.qml', import.meta.url),
+    'utf8',
+  );
+  const playFolder = /function playFolder\(path\) \{[\s\S]*?\n    \}/.exec(qml);
+  assert.ok(playFolder, 'playFolder 入口存在');
+  assert.match(playFolder[0], /all:\s*true/);
+});
+
+test('切换资料来源会失效旧 enrichment，并按新的 merge rules 重新生成', async () => {
+  const embeddedCover = new Uint8Array(2000).fill(3);
+  const env = await setup({
+    get: () => ({
+      status: 206,
+      data: id3Tag([
+        ['TIT2', id3Text(1, '标签歌')],
+        ['TPE1', id3Text(1, '标签歌手')],
+        ['TALB', id3Text(1, '标签专辑')],
+        ['TLEN', id3Text(0, '123000')],
+        ['APIC', apicPayload(embeddedCover)],
+      ]),
+    }),
+    kugou: (kind) => {
+      if (kind === 'search') {
+        return {
+          kind: 'songs',
+          page: {
+            items: [
+              {
+                title: '标签歌',
+                artists: [{ name: '标签歌手' }],
+                album_title: '酷狗专辑',
+                duration_ms: 123000,
+                cover_url: 'https://img.kugou.com/cover.jpg',
+              },
+            ],
+          },
+        };
+      }
+      return null;
+    },
+  });
+  try {
+    await env.commands.get('play')({ libraryId: 'lib1', paths: ['/a.mp3'], mode: 'now' });
+    const songId = makeStableSongId('lib1', '/a.mp3');
+    const enrichKey = `enrich:${songId}`;
+    await waitFor(() => env.store.has(enrichKey));
+    assert.equal(env.store.get(enrichKey).source, 'embedded');
+    assert.equal(env.kugouCalls.length, 0, '完整内嵌标签时不调用 Kugou');
+
+    await env.commands.get('settings.patch')({ coverLyricSource: 'kugou' });
+    assert.equal(env.store.has(enrichKey), false, '旧 source mode 的记录被清理');
+    await env.commands.get('play')({ libraryId: 'lib1', paths: ['/a.mp3'], mode: 'now' });
+    await waitFor(() => env.store.get(enrichKey)?.source === 'kugou');
+    assert.ok(
+      env.kugouCalls.some((call) => call.kind === 'search'),
+      '新模式重新请求 Kugou',
+    );
+    const track = env.replaces[env.replaces.length - 1].tracks[0];
+    assert.equal(track.album, '酷狗专辑');
+    assert.equal(track.artist, '标签歌手');
+    assert.equal(track.cover, 'https://img.kugou.com/cover.jpg');
+  } finally {
+    await env.deactivate();
+  }
+});
+
+test('两首歌曲的在线歌词并发持久化时 record 与 lyrIndex 都不丢', async () => {
+  const lyricDoc = { lines: [{ text: '歌词', start_ms: 1000, words: [] }] };
+  const env = await setup({
+    kugou: (kind) => {
+      if (kind === 'search') return { kind: 'songs', page: { items: [{ duration_ms: 3000 }] } };
+      if (kind === 'lyricCandidatesByKeywords')
+        return [
+          { source_id: 'k1', access_key: 'ak', word_timed: false, scrollable: true, score: 5 },
+        ];
+      if (kind === 'lyric') return lyricDoc;
+      return null;
+    },
+  });
+  try {
+    const resolver = env.resolvers.lyrics;
+    const trackFor = (name) => ({
+      id: makeStableSongId('lib1', `/${name}.mp3`),
+      sourceId: `webdav:lib1:${makeStableSongId('lib1', `/${name}.mp3`)}`,
+      data: { p: `/${name}.mp3` },
+      title: name,
+      artist: '',
+      durationMs: 3000,
+    });
+    await Promise.all([
+      resolver.resolve({ track: trackFor('one'), durationMs: 3000 }),
+      resolver.resolve({ track: trackFor('two'), durationMs: 3000 }),
+    ]);
+    await waitFor(() => {
+      const index = env.store.get('lyrIndex');
+      return Array.isArray(index) && index.length === 2;
+    });
+    const ids = env.store.get('lyrIndex').slice().sort();
+    assert.equal(env.store.has(`lyr:${ids[0]}`), true);
+    assert.equal(env.store.has(`lyr:${ids[1]}`), true);
+  } finally {
+    await env.deactivate();
+  }
+});
+
+test('Kugou enrichment 在候选中选择最佳匹配，而不是固定取第一条', async () => {
+  const env = await setup({
+    kugou: (kind) => {
+      if (kind !== 'search') return null;
+      return {
+        kind: 'songs',
+        page: {
+          items: [
+            {
+              title: 'Completely Different',
+              artists: [{ name: 'Other' }],
+              album_title: 'Wrong',
+              duration_ms: 999000,
+              cover_url: 'wrong',
+            },
+            {
+              title: 'a',
+              artists: [{ name: 'Artist' }],
+              album_title: 'Right',
+              duration_ms: 123000,
+              cover_url: 'right',
+            },
+          ],
+        },
+      };
+    },
+  });
+  try {
+    await env.commands.get('play')({ libraryId: 'lib1', paths: ['/a.mp3'], mode: 'now' });
+    const track = env.replaces[0].tracks[0];
+    assert.equal(track.album, 'Right');
+    assert.equal(track.cover, 'right');
+    assert.equal(track.durationMs, 123000);
   } finally {
     await env.deactivate();
   }

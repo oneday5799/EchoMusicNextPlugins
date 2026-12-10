@@ -3,6 +3,7 @@
 // source id encodes both ids for the host's playback resolver.
 
 import type { JsonValue, QueueTrack } from 'echo:plugin-sdk';
+import { md5Hex } from './md5.ts';
 
 export const AUDIO_EXTENSIONS = [
   'mp3',
@@ -23,16 +24,12 @@ export const AUDIO_EXTENSIONS = [
 const SONG_ID_PREFIX = 'webdav-';
 export const SOURCE_ID_PREFIX = 'webdav:';
 
-export function hash36(text: string): string {
-  let hash = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
-  }
-  return (hash >>> 0).toString(36);
+export function hashMd5(text: string): string {
+  return md5Hex(text);
 }
 
 export function makeSongId(libraryId: string, path: string): string {
-  return `${SONG_ID_PREFIX}${hash36(`${libraryId}|${path}`)}`;
+  return `${SONG_ID_PREFIX}${md5Hex(`${libraryId}|${path}`)}`;
 }
 
 export function makeSourceId(libraryId: string, songId: string): string {
@@ -112,6 +109,8 @@ export interface SongInit {
   /** Immediate parent folder name ('' at the library root); the legacy
    * plugin used it as the album for scanned songs. */
   album: string;
+  /** Known duration in milliseconds; 0 means the remote tag did not reveal it. */
+  durationMs: number;
   size: number;
 }
 
@@ -142,6 +141,7 @@ export function songFromEntry(input: {
     title: parsed.title || input.name,
     artist: parsed.artist,
     album: parentFolderName(input.path),
+    durationMs: 0,
     size: input.size,
   };
 }
@@ -191,6 +191,7 @@ export function buildQueueTrack(song: SongInit, extras?: QueueTrackExtras | null
     if (extras.durationMs && extras.durationMs > 0)
       track.durationMs = Math.round(extras.durationMs);
   }
+  if (!track.durationMs && song.durationMs > 0) track.durationMs = Math.round(song.durationMs);
   if (!track.title) track.title = clampQueueText(song.title);
   if (!track.artist) track.artist = clampQueueText(song.artist);
   // Scanned songs carry their parent folder as a default album; explicit
@@ -199,13 +200,22 @@ export function buildQueueTrack(song: SongInit, extras?: QueueTrackExtras | null
   return track;
 }
 
-// v2 compact rows carried six fields; the album (parent folder name) was
-// added as an optional seventh so existing caches keep loading without a
-// forced rescan — expandCompactSong simply reads it when present.
+// Cache rows are [id, sourceId, path, title, artist, size, album?, durationMs?].
+// Optional trailing fields remain readable when absent; cache version checks
+// decide whether an older on-disk scan can be reused.
 const COMPACT_MIN_LENGTH = 5;
 
 export function compactSong(song: SongInit): JsonValue[] {
-  return [song.id, song.sourceId, song.path, song.title, song.artist, song.size, song.album];
+  return [
+    song.id,
+    song.sourceId,
+    song.path,
+    song.title,
+    song.artist,
+    song.size,
+    song.album,
+    song.durationMs,
+  ];
 }
 
 export function expandCompactSong(value: JsonValue): SongInit | null {
@@ -217,6 +227,7 @@ export function expandCompactSong(value: JsonValue): SongInit | null {
   const artist = value[4];
   const size = value[5];
   const album = value.length > 6 ? value[6] : undefined;
+  const durationMs = value.length > 7 ? value[7] : undefined;
   if (typeof id !== 'string' || typeof sourceId !== 'string' || typeof path !== 'string')
     return null;
   const parsed = parseSourceId(sourceId);
@@ -228,6 +239,8 @@ export function expandCompactSong(value: JsonValue): SongInit | null {
     title: typeof title === 'string' ? title : '',
     artist: typeof artist === 'string' ? artist : '',
     album: typeof album === 'string' ? album : '',
+    durationMs:
+      typeof durationMs === 'number' && isFinite(durationMs) && durationMs >= 0 ? durationMs : 0,
     size: typeof size === 'number' && isFinite(size) && size >= 0 ? size : 0,
   };
 }

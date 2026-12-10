@@ -7,6 +7,7 @@
 import { awaitOperation } from 'echo:plugin-sdk';
 import type {
   EchoPluginContext,
+  EchoPluginOperation,
   JsonValue,
   KugouDto_lyric_Lyrics,
   KugouDto_search_lyric_Candidate,
@@ -131,8 +132,8 @@ async function persistLyric(
     romanization: document.romanization || '',
     source: document.source || '酷狗歌词',
   };
-  await awaitOperation(context.io.writeValue(lyricStoreKey(songId), record));
-  await queueLyricStoreTask(async () => {
+  return queueLyricStoreTask(async () => {
+    await awaitOperation(context.io.writeValue(lyricStoreKey(songId), record));
     const indexValue = (await awaitOperation(context.io.readValue(LYRIC_INDEX_KEY))) as JsonValue;
     const index: string[] = [];
     const seen: { [songId: string]: boolean } = {};
@@ -174,11 +175,20 @@ export async function clearLyricStore(context: EchoPluginContext): Promise<numbe
 
 interface LyricEngineOptions {
   coverLyricSource: () => string;
-  readTags(libraryId: string, endpoint: WebdavEndpoint, path: string): Promise<AudioTags | null>;
+  readTags(
+    libraryId: string,
+    endpoint: WebdavEndpoint,
+    path: string,
+    onOperation?: (operation: { cancel(): void }) => void,
+  ): Promise<AudioTags | null>;
 }
 
 export interface LyricEngine {
   resolve(resolverContext: LyricResolverContext): Promise<LyricDocument | null>;
+  /** Invalidate in-flight resolves without removing already persisted data. */
+  invalidate(): void;
+  /** Release session state; safe to call once during deactivation. */
+  dispose(): void;
 }
 
 interface LyricTarget {
@@ -204,6 +214,7 @@ function stripBom(text: string): string {
 const SIDECAR_CACHE_LIMIT = 200;
 const sidecarCache = new Map<string, string>();
 const sidecarInflight = new Map<string, Promise<string>>();
+let sidecarEpoch = 0;
 
 function boundSidecar(songId: string, content: string): void {
   if (!songId) return;
@@ -218,6 +229,7 @@ function boundSidecar(songId: string, content: string): void {
 
 /** Test/refresh hook: forget cached sidecar lookups. */
 export function clearLyricCache(): void {
+  sidecarEpoch += 1;
   sidecarCache.clear();
   sidecarInflight.clear();
 }
@@ -230,19 +242,23 @@ async function sidecarLyric(
   endpoint: WebdavEndpoint,
   target: LyricTarget,
   deadline: number,
+  activeOperations?: Set<CancelableOperation>,
 ): Promise<string> {
   if (!target.songId) return '';
   const cached = sidecarCache.get(target.songId);
   if (cached !== undefined) return cached;
   const existing = sidecarInflight.get(target.songId);
   if (existing) return existing;
+  const session = sidecarEpoch;
   const promise = (async () => {
-    const content = await probeSidecar(context, endpoint, target, deadline);
-    boundSidecar(target.songId, content);
+    const content = await probeSidecar(context, endpoint, target, deadline, activeOperations);
+    if (session === sidecarEpoch) boundSidecar(target.songId, content);
     return content;
   })();
   sidecarInflight.set(target.songId, promise);
-  const cleanup = () => sidecarInflight.delete(target.songId);
+  const cleanup = () => {
+    if (sidecarInflight.get(target.songId) === promise) sidecarInflight.delete(target.songId);
+  };
   promise.then(cleanup, cleanup);
   return promise;
 }
@@ -252,6 +268,7 @@ async function probeSidecar(
   endpoint: WebdavEndpoint,
   target: LyricTarget,
   deadline: number,
+  activeOperations?: Set<CancelableOperation>,
 ): Promise<string> {
   const dirCut = target.path.lastIndexOf('/');
   const directory = dirCut > 0 ? target.path.slice(0, dirCut) : '';
@@ -260,8 +277,13 @@ async function probeSidecar(
   // A Range-ignoring server turns each probe into a full-file download the
   // host aborts; skip the probes rather than pay that per play.
   if (isRangeUnsupported(endpoint.serverUrl)) return '';
+  const session = sidecarEpoch;
   for (const extension of ['lrc', 'txt']) {
+    if (session !== sidecarEpoch) return '';
+    if (isRangeUnsupported(endpoint.serverUrl)) return '';
     if (Date.now() > deadline) return '';
+    const remaining = deadline - Date.now();
+    if (remaining <= 50) return '';
     const path = `${directory ? `${directory}/` : ''}${base}.${extension}`;
     const operation = readRangeRequest(
       context.net,
@@ -271,20 +293,24 @@ async function probeSidecar(
       SIDECAR_READ_LIMIT - 1,
       SIDECAR_TIMEOUT_MS,
     );
-    const remaining = deadline - Date.now();
-    if (remaining <= 50) return '';
+    if (activeOperations) activeOperations.add(operation);
     let response;
     try {
       response = await raceTimeout(
         context,
         awaitOperation(operation),
-        Math.max(250, Math.min(remaining, SIDECAR_TIMEOUT_MS)),
+        Math.max(1, Math.min(remaining, SIDECAR_TIMEOUT_MS)),
+        () => operation.cancel(),
+        (error) => {
+          // One unreadable candidate must not abort the whole probe; a
+          // whole-file body means the server ignores Range headers.
+          if (isResponseTooLarge(error)) markRangeUnsupported(endpoint.serverUrl);
+        },
       );
     } catch (error) {
-      // One unreadable candidate must not abort the whole probe; a
-      // whole-file body means the server ignores Range headers.
       if (isResponseTooLarge(error)) markRangeUnsupported(endpoint.serverUrl);
-      continue;
+    } finally {
+      if (activeOperations) activeOperations.delete(operation);
     }
     if (!response) continue;
     if (response.status !== 200 && response.status !== 206) continue;
@@ -297,23 +323,63 @@ async function probeSidecar(
 }
 
 async function embeddedLyric(
+  context: EchoPluginContext,
   engine: LyricEngineOptions,
   endpoint: WebdavEndpoint,
   target: LyricTarget,
+  deadline: number,
+  activeOperations?: Set<CancelableOperation>,
 ): Promise<LyricDocument | null> {
-  const tags = await engine.readTags(target.libraryId, endpoint, target.path);
-  if (!tags || !tags.lyric) return null;
-  return { format: 'lrc', content: tags.lyric, source: '内嵌歌词' };
+  const remaining = deadline - Date.now();
+  if (remaining <= 50) return null;
+  let operation: CancelableOperation | null = null;
+  let registered = false;
+  try {
+    const tags = await raceTimeout(
+      context,
+      engine.readTags(target.libraryId, endpoint, target.path, (value) => {
+        operation = value;
+        if (activeOperations) {
+          activeOperations.add(value);
+          registered = true;
+        }
+      }),
+      remaining,
+      () => {
+        if (operation) operation.cancel();
+      },
+    );
+    if (!tags || !tags.lyric) return null;
+    return { format: 'lrc', content: tags.lyric, source: '内嵌歌词' };
+  } finally {
+    if (activeOperations && registered && operation) activeOperations.delete(operation);
+  }
+}
+
+interface CancelableOperation {
+  cancel(): void;
 }
 
 async function deadlineStep<T>(
   context: EchoPluginContext,
   deadline: number,
-  run: () => Promise<T>,
+  createOperation: () => EchoPluginOperation<T>,
+  activeOperations?: Set<CancelableOperation>,
 ): Promise<T | null> {
   const remaining = deadline - Date.now();
   if (remaining <= 50) return null;
-  return raceTimeout(context, run(), Math.max(250, Math.min(remaining, STEP_BUDGET_MS)));
+  const operation = createOperation();
+  if (activeOperations) activeOperations.add(operation);
+  try {
+    return await raceTimeout(
+      context,
+      awaitOperation(operation),
+      Math.max(1, Math.min(remaining, STEP_BUDGET_MS)),
+      () => operation.cancel(),
+    );
+  } finally {
+    if (activeOperations) activeOperations.delete(operation);
+  }
 }
 
 function documentFromKugou(lyrics: KugouDto_lyric_Lyrics): LyricDocument | null {
@@ -338,22 +404,27 @@ async function kugouLyric(
   trackArtist: string,
   durationMs: number,
   deadline: number,
+  activeOperations?: Set<CancelableOperation>,
+  isCurrent: () => boolean = () => true,
 ): Promise<LyricDocument | null> {
   const title = stripExtension(trackTitle ?? '').trim();
   if (!title) return null;
   const attempts = trackArtist ? [`${trackArtist} ${title}`, title] : [title];
   for (const keyword of attempts) {
-    if (Date.now() > deadline) return null;
-    const search = await deadlineStep(context, deadline, () =>
-      awaitOperation(
+    if (Date.now() > deadline || !isCurrent()) return null;
+    const search = await deadlineStep(
+      context,
+      deadline,
+      () =>
         context.kugou.request('search', {
           kind: 'song',
           keyword,
           page: 1,
           pageSize: 3,
         }),
-      ),
+      activeOperations,
     );
+    if (!isCurrent()) return null;
     if (!search || search.kind !== 'songs') continue;
     const items = Array.isArray(search.page.items) ? search.page.items : [];
     if (items.length === 0) continue;
@@ -363,25 +434,31 @@ async function kugouLyric(
         : typeof items[0].duration_ms === 'number' && items[0].duration_ms > 0
           ? items[0].duration_ms
           : 0;
-    const candidates = await deadlineStep(context, deadline, () =>
-      awaitOperation(
+    const candidates = await deadlineStep(
+      context,
+      deadline,
+      () =>
         context.kugou.request('lyricCandidatesByKeywords', {
           keywords: keyword,
           durationMs: duration,
         }),
-      ),
+      activeOperations,
     );
+    if (!isCurrent()) return null;
     if (!candidates || !Array.isArray(candidates) || candidates.length === 0) continue;
     const candidate = pickLyricCandidate(candidates);
     if (!candidate) continue;
-    const lyric = await deadlineStep(context, deadline, () =>
-      awaitOperation(
+    const lyric = await deadlineStep(
+      context,
+      deadline,
+      () =>
         context.kugou.request('lyric', {
           id: candidate.source_id,
           accessKey: candidate.access_key,
         }),
-      ),
+      activeOperations,
     );
+    if (!isCurrent()) return null;
     if (!lyric) continue;
     const document = documentFromKugou(lyric);
     if (document) return document;
@@ -394,61 +471,115 @@ export function createLyricEngine(
   endpointFor: (libraryId: string) => WebdavEndpoint | null,
   engine: LyricEngineOptions,
 ): LyricEngine {
-  return {
-    async resolve(resolverContext: LyricResolverContext): Promise<LyricDocument | null> {
-      const target = targetOf(resolverContext);
-      if (!target) return null;
-      const endpoint = endpointFor(target.libraryId);
-      if (!endpoint) return null;
-      const deadline = Date.now() + RESOLVER_DEADLINE_MS;
-      const title = resolverContext.track.title ?? '';
-      const artist = resolverContext.track.artist ?? '';
-      // A sidecar file is the most explicit user intent; it always wins.
-      const sidecar = await sidecarLyric(context, endpoint, target, deadline);
-      if (sidecar) return { format: 'lrc', content: sidecar, source: '伴生歌词' };
-      const preferKugou = engine.coverLyricSource() === 'kugou';
-      const persisted = async (): Promise<LyricDocument | null> => {
-        const document = await raceTimeout(
-          context,
-          readPersistedLyric(context, target.songId, title, artist),
-          LYRIC_PERSIST_BUDGET_MS,
-        );
-        return document;
-      };
-      const remote = async (): Promise<LyricDocument | null> => {
-        const document = await kugouLyric(
-          context,
-          title,
-          artist,
-          resolverContext.durationMs,
-          deadline,
-        );
-        if (!document) return null;
-        // Best-effort persistence; the play itself never waits on the KV
-        // write beyond a small budget.
-        try {
-          await raceTimeout(
-            context,
-            persistLyric(context, target.songId, title, artist, document),
-            LYRIC_PERSIST_BUDGET_MS,
-          );
-        } catch (error) {
-          // The lyric still plays; the next run simply fetches again.
-        }
-        return document;
-      };
-      if (preferKugou) {
-        const stored = await persisted();
-        if (stored) return stored;
-        const online = await remote();
-        if (online) return online;
-        return embeddedLyric(engine, endpoint, target);
+  let epoch = 0;
+  const activeKugouOperations = new Set<CancelableOperation>();
+  const activeSidecarOperations = new Set<CancelableOperation>();
+  const cancelActiveOperations = (operations: Set<CancelableOperation>): void => {
+    for (const operation of operations) {
+      try {
+        operation.cancel();
+      } catch (error) {
+        // Operation already reached a terminal state.
       }
-      const embedded = await embeddedLyric(engine, endpoint, target);
-      if (embedded) return embedded;
+    }
+    operations.clear();
+  };
+  const cancelAllActiveOperations = (): void => {
+    cancelActiveOperations(activeKugouOperations);
+    cancelActiveOperations(activeSidecarOperations);
+  };
+  const invalidate = (): void => {
+    epoch += 1;
+    cancelAllActiveOperations();
+    clearLyricCache();
+  };
+  const resolveWithin = async (
+    resolverContext: LyricResolverContext,
+  ): Promise<LyricDocument | null> => {
+    const target = targetOf(resolverContext);
+    if (!target) return null;
+    const endpoint = endpointFor(target.libraryId);
+    if (!endpoint) return null;
+    const deadline = Date.now() + RESOLVER_DEADLINE_MS;
+    const title = resolverContext.track.title ?? '';
+    const artist = resolverContext.track.artist ?? '';
+    // A sidecar file is the most explicit user intent; it always wins.
+    const sidecar = await sidecarLyric(
+      context,
+      endpoint,
+      target,
+      deadline,
+      activeSidecarOperations,
+    );
+    if (sidecar) return { format: 'lrc', content: sidecar, source: '伴生歌词' };
+    const preferKugou = engine.coverLyricSource() === 'kugou';
+    const persisted = async (): Promise<LyricDocument | null> => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 50) return null;
+      return raceTimeout(
+        context,
+        readPersistedLyric(context, target.songId, title, artist),
+        Math.min(LYRIC_PERSIST_BUDGET_MS, remaining),
+      );
+    };
+    const remote = async (): Promise<LyricDocument | null> => {
+      const session = epoch;
+      const document = await kugouLyric(
+        context,
+        title,
+        artist,
+        resolverContext.durationMs,
+        deadline,
+        activeKugouOperations,
+        () => session === epoch,
+      );
+      if (!document || session !== epoch) return null;
+      // Best-effort persistence; the play itself never waits on the KV
+      // write beyond a small budget, or beyond the shared lyric deadline.
+      try {
+        if (session !== epoch) return null;
+        const remaining = deadline - Date.now();
+        if (remaining <= 50) return document;
+        await raceTimeout(
+          context,
+          persistLyric(context, target.songId, title, artist, document),
+          Math.min(LYRIC_PERSIST_BUDGET_MS, remaining),
+        );
+      } catch (error) {
+        // The lyric still plays; the next run simply fetches again.
+      }
+      return document;
+    };
+    if (preferKugou) {
       const stored = await persisted();
       if (stored) return stored;
-      return remote();
+      const online = await remote();
+      if (online) return online;
+      return embeddedLyric(context, engine, endpoint, target, deadline, activeSidecarOperations);
+    }
+    const embedded = await embeddedLyric(
+      context,
+      engine,
+      endpoint,
+      target,
+      deadline,
+      activeSidecarOperations,
+    );
+    if (embedded) return embedded;
+    const stored = await persisted();
+    if (stored) return stored;
+    return remote();
+  };
+  return {
+    invalidate,
+    dispose: invalidate,
+    async resolve(resolverContext: LyricResolverContext): Promise<LyricDocument | null> {
+      // Stay ahead of LyricExtensions' hard 2500ms callback watchdog. Every
+      // remote/local stage shares this inner deadline; this outer race is a
+      // last-resort guard for an unexpectedly slow await.
+      return raceTimeout(context, resolveWithin(resolverContext), RESOLVER_DEADLINE_MS, () =>
+        cancelAllActiveOperations(),
+      );
     },
   };
 }

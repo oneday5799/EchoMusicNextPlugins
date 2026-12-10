@@ -25,12 +25,13 @@ import {
   parentPath,
   parsePropfind,
 } from '../plugins/webdav-music/src/webdav.ts';
+import { md5Hex } from '../plugins/webdav-music/src/md5.ts';
 import { coverDataUrl, parseAudioTags } from '../plugins/webdav-music/src/tags.ts';
 import {
   buildQueueTrack,
   compactSong,
   expandCompactSong,
-  hash36,
+  hashMd5,
   isAudioFile,
   makeSongId,
   makeSourceId,
@@ -233,7 +234,7 @@ test('isAudioFile 与歌曲 id 稳定性', () => {
   const sourceId = makeSourceId('lib', id);
   assert.deepEqual(parseSourceId(sourceId), { libraryId: 'lib', songId: id });
   assert.equal(parseSourceId('other:lib:id'), null);
-  assert.equal(hash36('abc'), hash36('abc'));
+  assert.equal(hashMd5('abc'), hashMd5('abc'));
 });
 
 test('songFromEntry 与 buildQueueTrack 组装', () => {
@@ -428,4 +429,13 @@ test('pickLyricCandidate 偏好逐字与可滚动', () => {
   ];
   assert.equal(pickLyricCandidate(candidates).source_id, 'b');
   assert.equal(pickLyricCandidate([]), null);
+});
+
+test('MD5 digest is full-width and RFC 1321 compatible; song ids use it', () => {
+  assert.equal(md5Hex('abc'), '900150983cd24fb0d6963f7d28e17f72');
+  assert.equal(md5Hex(''), 'd41d8cd98f00b204e9800998ecf8427e');
+  assert.equal(md5Hex('你好'), '7eca689f0d3389d9dea66ae112e5cfd7');
+  const id = makeSongId('lib1', '/music/a.mp3');
+  assert.match(id, /^webdav-[0-9a-f]{32}$/);
+  assert.equal(hashMd5('abc'), md5Hex('abc'));
 });

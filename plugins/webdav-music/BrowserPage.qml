@@ -1,6 +1,5 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQml.Models
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import EchoMusic.Shell
@@ -290,8 +289,8 @@ Item {
             artistText: row.artist || "",
             albumText: row.album || "",
             coverUrl: "",
-            durationText: "",
-            durationMs: 0,
+            durationText: formatDuration(row.durationMs || 0),
+            durationMs: row.durationMs || 0,
             extraText: "",
             resourceId: row.id,
             // Host EchoArtistLinks reads `modelData.id.length` per delegate; an
@@ -356,7 +355,7 @@ Item {
         onTriggered: root.requestCoverBatch()
     }
 
-    function applyCovers(result, requestedIds) {
+    function applyCovers(result, requestedIds, coverRevisionAtRequest) {
         const covers = result && result.covers ? result.covers : {};
         const durations = result && result.durations ? result.durations : {};
         const truncated = !!(result && result.truncated);
@@ -406,6 +405,8 @@ Item {
             if (durationItem && !durationItem.pooled && durationItem.durationText !== text)
                 durationItem.durationText = text;
         }
+        if (coverRevisionAtRequest !== undefined && lastCoverRevision > coverRevisionAtRequest)
+            root.healCoveredRows(requestedIds);
         if (Object.keys(coverRequests).length > 0 && !coverBatchTimer.running)
             coverBatchTimer.restart();
     }
@@ -430,6 +431,28 @@ Item {
         return pageRows[index].coverUrl;
     }
 
+    /** Re-request completed ids whose earlier lookup missed; rows scrolled
+     * out heal through cleared misses when revealed later. */
+    function healCoveredRows(ids) {
+        if (!ids || ids.length === 0)
+            return;
+        let scheduled = false;
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i];
+            if (!id || coverInFlightIds[id] || coverRequests[id])
+                continue;
+            const index = songIndexById[id];
+            if (index === undefined || !pageRows[index])
+                continue;
+            if (pageRows[index].coverUrl.length > 0)
+                continue;
+            coverRequests[id] = true;
+            scheduled = true;
+        }
+        if (scheduled && !coverBatchTimer.running)
+            coverBatchTimer.restart();
+    }
+
     function requestCoverBatch() {
         const ids = Object.keys(coverRequests);
         if (ids.length === 0)
@@ -439,6 +462,7 @@ Item {
             return;
         }
         const batch = ids.slice(0, root.coverBatchSize);
+        const coverRevisionAtRequest = lastCoverRevision;
         for (let i = 0; i < batch.length; i++) {
             delete coverRequests[batch[i]];
             coverInFlightIds[batch[i]] = true;
@@ -462,7 +486,7 @@ Item {
             for (let f = 0; f < batch.length; f++)
                 delete coverInFlightIds[batch[f]];
             if (operation.state === 2)
-                applyCovers(operation.result, batch);
+                applyCovers(operation.result, batch, coverRevisionAtRequest);
         };
         operation.completed.connect(handler);
     }
@@ -678,7 +702,8 @@ Item {
             libraryId: activeLibraryId,
             dir: path,
             mode: "now",
-            index: 0
+            index: 0,
+            all: true
         }, null);
     }
 
@@ -886,10 +911,15 @@ Item {
         scanState = state && state.flatScan ? state.flatScan : {};
         const revision = state && typeof state.settingsRevision === "number" ? state.settingsRevision : 0;
         lastSettingsRevision = revision;
+        const coverRevision = state && typeof state.coverRevision === "number" ? state.coverRevision : 0;
+        lastCoverRevision = coverRevision;
         refreshSettings(true);
     }
 
     property int lastSettingsRevision: -1
+    // Play-time enrichment completions publish a revision with landed ids;
+    // re-request those rows without waiting for a rescan.
+    property int lastCoverRevision: -1
     // The 默认平铺视图 gate applies once, on the first settings load.
     property bool initialTabApplied: false
     // A library notification while the page sits in a background stack would
@@ -940,6 +970,14 @@ Item {
                 } else {
                     root.pendingLibraryRefresh = true;
                 }
+            }
+            const coverRevision = state && typeof state.coverRevision === "number" ? state.coverRevision : -1;
+            if (coverRevision >= 0 && coverRevision !== root.lastCoverRevision) {
+                root.lastCoverRevision = coverRevision;
+                // The store gained entries earlier lookups did not see;
+                // clear misses and re-request completed ids right away.
+                coverMisses = ({});
+                root.healCoveredRows(asArray(state.coveredIds));
             }
         }
     }
@@ -1186,8 +1224,8 @@ Item {
                         EchoIcon {
                             name: "chevron-right"
                             color: Theme.secondaryText
-                            width: 14
-                            height: 14
+                            Layout.preferredWidth: 14
+                            Layout.preferredHeight: 14
                             Layout.rightMargin: 10
                         }
                     }
@@ -1405,7 +1443,7 @@ Item {
                             color: Theme.secondaryText
                         }
                         Repeater {
-                            model: [root.currentLibrary && root.currentLibrary.name ? `${root.currentLibrary.name}` : "", root.viewTab === 1 ? `${root.displayDirRows.length} 项` : ""].filter(value => value.length > 0)
+                            model: root.viewTab === 1 ? [`${root.displayDirRows.length} 项`] : []
                             delegate: EchoTextTagRow {
                                 required property string modelData
                                 objectName: "webdavLibraryMetadataField"

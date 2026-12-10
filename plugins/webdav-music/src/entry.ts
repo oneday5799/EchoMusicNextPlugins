@@ -90,6 +90,7 @@ interface FileRowJson extends Record<string, JsonValue> {
   title: string;
   artist: string;
   album: string;
+  durationMs: number;
   size: number;
   ext: string;
   quality: string;
@@ -122,8 +123,12 @@ let scanJob: ScanJob | null = null;
 let scanEpoch = 0;
 let settingsRevision = 0;
 /** Last value published under flatScan; ui.setState replaces the whole state,
- * so every publish must carry both keys to avoid wiping its sibling. */
+ * so every publish must carry all sibling keys to avoid wiping them. */
 let lastFlatScan: JsonValue = null;
+/** Bumped when play-time enrichment lands; pages re-request missing art/info. */
+let coverRevision = 0;
+/** Song ids whose enrichment landed since the last publish. */
+let pendingCoveredIds: string[] = [];
 
 function requireContext(): EchoPluginContext {
   if (!context) throw new Error('插件未激活');
@@ -169,13 +174,23 @@ function enrichStoreKey(songId: string): string {
  * duration still reaches the flat list. */
 const MAX_PERSISTED_COVER_CHARS = 900_000;
 
-function enrichRecordOf(enrichment: TrackEnrichment): Record<string, JsonValue> {
+export type EnrichSource = 'embedded' | 'kugou';
+
+function enrichSource(): EnrichSource {
+  return settings.coverLyricSource === 'kugou' ? 'kugou' : 'embedded';
+}
+
+function enrichRecordOf(
+  enrichment: TrackEnrichment,
+  source: EnrichSource,
+): Record<string, JsonValue> {
   return {
     title: enrichment.title,
     artist: enrichment.artist,
     album: enrichment.album,
     cover: enrichment.cover.length <= MAX_PERSISTED_COVER_CHARS ? enrichment.cover : '',
     durationMs: enrichment.durationMs,
+    source,
   };
 }
 
@@ -202,6 +217,7 @@ function parseEnrichRecord(value: JsonValue | undefined): TrackEnrichment | null
 async function readPersistedEnrichment(
   ctx: EchoPluginContext,
   songId: string,
+  source: EnrichSource,
 ): Promise<TrackEnrichment | null> {
   if (!songId) return null;
   try {
@@ -210,6 +226,11 @@ async function readPersistedEnrichment(
       awaitOperation(ctx.io.readValue(enrichStoreKey(songId))),
       ENRICH_PERSIST_BUDGET_MS,
     )) as JsonValue;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const record = value as { [key: string]: JsonValue };
+    // Legacy records without a source, and records written for the other
+    // priority mode, are re-enriched once rather than leaking stale merges.
+    if (record.source !== source) return null;
     return parseEnrichRecord(value);
   } catch (error) {
     return null;
@@ -221,6 +242,7 @@ function queuePersistEnrichment(
   ctx: EchoPluginContext,
   songId: string,
   enrichment: TrackEnrichment,
+  source: EnrichSource,
 ): void {
   if (!songId) return;
   queueEnrichStoreTask(async () => {
@@ -228,7 +250,9 @@ function queuePersistEnrichment(
     // writing through the drained context would only resurrect state the
     // host already considers gone.
     if (context !== ctx) return;
-    await awaitOperation(ctx.io.writeValue(enrichStoreKey(songId), enrichRecordOf(enrichment)));
+    await awaitOperation(
+      ctx.io.writeValue(enrichStoreKey(songId), enrichRecordOf(enrichment, source)),
+    );
     const indexValue = (await awaitOperation(ctx.io.readValue(ENRICH_INDEX_KEY))) as JsonValue;
     const index: string[] = [];
     const seen: { [songId: string]: boolean } = {};
@@ -240,7 +264,13 @@ function queuePersistEnrichment(
     }
     if (!seen[songId]) index.push(songId);
     await awaitOperation(ctx.io.writeValue(ENRICH_INDEX_KEY, index));
-  }).catch(() => undefined);
+  })
+    .then(() => {
+      // The page holds rows whose earlier lookup missed this entry; publish
+      // the landed id so it re-requests instead of waiting for a rescan.
+      if (context === ctx) notifyEnrichmentPersisted(songId);
+    })
+    .catch(() => undefined);
 }
 
 /** Removes every stored enrichment record; returns how many were dropped. */
@@ -327,6 +357,7 @@ function fileRowFromSong(song: SongInit): FileRowJson {
     title: song.title,
     artist: song.artist,
     album: song.album,
+    durationMs: song.durationMs,
     size: song.size,
     ext: extension,
     quality: qualityForExtension(extension),
@@ -339,7 +370,7 @@ function fileRowFromSong(song: SongInit): FileRowJson {
 // locates and plays must all see the same ordering, so the query is applied
 // server-side instead of the page sorting its loaded page locally. The sort
 // keys follow the host SongListHeader contract (name/title/artist/album/
-// duration); duration has no scan-time data and sorts stably by path.
+// duration); unknown durations sort last in either direction.
 
 interface FlatViewQuery {
   keyword: string;
@@ -356,23 +387,32 @@ function flatViewQueryOf(args: Record<string, JsonValue>): FlatViewQuery {
   };
 }
 
+function simpleCompare(leftValue: string, rightValue: string): number {
+  const left = leftValue.toLowerCase();
+  const right = rightValue.toLowerCase();
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function flatCompare(a: SongInit, b: SongInit, sort: string, dir: 1 | 2): number {
+  const pathTie = (left: number): number => left || simpleCompare(a.path, b.path);
+  if (sort === 'duration') {
+    const durationA = isFinite(a.durationMs) && a.durationMs > 0 ? a.durationMs : 0;
+    const durationB = isFinite(b.durationMs) && b.durationMs > 0 ? b.durationMs : 0;
+    // Unknown duration is not a real zero-length song; keep it last whether
+    // the known durations are ascending or descending.
+    if (durationA === 0 && durationB === 0) return pathTie(0);
+    if (durationA === 0) return 1;
+    if (durationB === 0) return -1;
+    const result = pathTie(durationA - durationB);
+    return dir === 2 ? -result : result;
+  }
   const textOf = (song: SongInit): string => {
     if (sort === 'name') return song.path;
     if (sort === 'artist') return song.artist;
     if (sort === 'album') return song.album;
     return song.title;
   };
-  const left = textOf(a).toLowerCase();
-  const right = textOf(b).toLowerCase();
-  let result = left < right ? -1 : left > right ? 1 : 0;
-  if (result === 0) {
-    // Equal keys keep the deterministic scan order (path) instead of the
-    // engine's unstable sort order.
-    const pathA = a.path.toLowerCase();
-    const pathB = b.path.toLowerCase();
-    result = pathA < pathB ? -1 : pathA > pathB ? 1 : 0;
-  }
+  const result = pathTie(simpleCompare(textOf(a), textOf(b)));
   return dir === 2 ? -result : result;
 }
 
@@ -513,15 +553,32 @@ async function readFlatSongsSafe(
   }
 }
 
-function publishScan(values: Record<string, JsonValue>): void {
+function publishState(): void {
   const ctx = context;
   if (!ctx) return;
-  lastFlatScan = values;
   try {
-    ctx.ui.setState({ settingsRevision, flatScan: values });
+    ctx.ui.setState({
+      settingsRevision,
+      flatScan: lastFlatScan,
+      coverRevision,
+      coveredIds: pendingCoveredIds.splice(0, pendingCoveredIds.length),
+    });
   } catch (error) {
     // UI may already be draining during deactivation.
   }
+}
+
+function publishScan(values: Record<string, JsonValue>): void {
+  lastFlatScan = values;
+  publishState();
+}
+
+function notifyEnrichmentPersisted(songId: string): void {
+  if (!songId || !context) return;
+  coverRevision += 1;
+  if (pendingCoveredIds.indexOf(songId) < 0 && pendingCoveredIds.length < 16)
+    pendingCoveredIds.push(songId);
+  publishState();
 }
 
 function requestScanAbort(job: ScanJob): void {
@@ -616,6 +673,19 @@ async function runScanJob(
         shouldAbort: () => job.aborted || epoch !== scanEpoch,
         onOperation: (operation) => {
           job.inflight = operation;
+        },
+        readDuration: async (path) => {
+          const instance = enricher;
+          if (!instance || job.aborted || epoch !== scanEpoch) return 0;
+          const tags = await instance.readTags(
+            library.id,
+            endpointOf(library),
+            path,
+            (operation) => {
+              job.inflight = operation;
+            },
+          );
+          return tags && tags.durationMs > 0 ? tags.durationMs : 0;
         },
         onTruncated: () => {
           truncated = true;
@@ -829,8 +899,9 @@ async function flatClear(args: Record<string, JsonValue>): Promise<JsonValue> {
     }
   }
   const enrichments = await clearEnrichStore(ctx);
+  if (lyricEngine) lyricEngine.invalidate();
+  else clearLyricCache();
   const lyrics = await clearLyricStore(ctx);
-  clearLyricCache();
   return { ok: true, flats, enrichments, lyrics };
 }
 
@@ -881,6 +952,15 @@ async function flatCovers(args: Record<string, JsonValue>): Promise<JsonValue> {
         awaitOperation(ctx.io.readValue(enrichStoreKey(songId))),
         ENRICH_PERSIST_BUDGET_MS,
       )) as JsonValue;
+      // A source switch invalidates stale embedded/Kugou merges; replaying
+      // or re-enriching a song writes a current-source record.
+      if (
+        !value ||
+        typeof value !== 'object' ||
+        Array.isArray(value) ||
+        (value as { [key: string]: JsonValue }).source !== enrichSource()
+      )
+        continue;
       const record = parseEnrichRecord(value);
       if (!record) continue;
       if (record.durationMs > 0) durations[songId] = record.durationMs;
@@ -928,9 +1008,10 @@ async function enrichSong(
 ): Promise<TrackEnrichment | null> {
   const instance = enricher;
   if (!instance) return null;
-  // A previous play already resolved this song: answer from the store and
-  // skip the tag range read plus the Kugou round trip entirely.
-  const persisted = await readPersistedEnrichment(ctx, song.id);
+  const source = enrichSource();
+  // A previous play in this source mode already resolved this song: answer
+  // from the store and skip tag + Kugou round trips entirely.
+  const persisted = await readPersistedEnrichment(ctx, song.id, source);
   if (persisted) return persisted;
   const enrichment = await raceTimeout(
     ctx,
@@ -940,7 +1021,10 @@ async function enrichSong(
   // The enricher was disposed (deactivate) while this was in flight: drop
   // the result instead of persisting into the cleared session.
   if (enricher !== instance) return null;
-  if (enrichment) queuePersistEnrichment(ctx, song.id, enrichment);
+  // Source changed while tag/Kugou work was in flight; discard a result
+  // produced under the other merge rules.
+  if (source !== enrichSource()) return null;
+  if (enrichment) queuePersistEnrichment(ctx, song.id, enrichment, source);
   return enrichment;
 }
 
@@ -1102,7 +1186,7 @@ async function ensureStorage(ctx: EchoPluginContext): Promise<void> {
   if (fresh.libraries.length === 0) return;
   settings = fresh;
   settingsRevision += 1;
-  ctx.ui.setState({ settingsRevision, flatScan: lastFlatScan });
+  publishState();
 }
 
 async function settingsGet(): Promise<JsonValue> {
@@ -1147,8 +1231,8 @@ async function purgeRemovedLibraries(
     // Full reset: no library can address the persisted enrichment records or
     // online lyrics anymore, so drop them instead of leaving orphans.
     await clearEnrichStore(ctx);
+    if (lyricEngine) lyricEngine.invalidate();
     await clearLyricStore(ctx);
-    clearLyricCache();
   }
 }
 
@@ -1159,13 +1243,16 @@ async function persistSettings(next: WebdavSettings, previous: WebdavSettings): 
   // not leave disk and memory disagreeing about the library list.
   settings = next;
   settingsRevision += 1;
+  if (previous.coverLyricSource !== next.coverLyricSource) {
+    await clearEnrichStore(ctx);
+  }
   if (cacheSignature(previous) !== cacheSignature(next)) {
     flatSongs.clear();
     dirCovers.clear();
     truncatedIds.clear();
   }
   await purgeRemovedLibraries(ctx, previous, next);
-  ctx.ui.setState({ settingsRevision, flatScan: lastFlatScan });
+  publishState();
 }
 
 async function settingsPatch(args: Record<string, JsonValue>): Promise<JsonValue> {
@@ -1271,7 +1358,7 @@ export async function activate(ctx: EchoPluginContext): Promise<void> {
   const settingsPage = ctx.ui.registerSettings('Settings.qml');
   if (settingsPage) registrations.push(settingsPage);
   const sidebar = ctx.ui.registerSidebarItem('webdav-browser', {
-    title: 'WebDAV 音乐',
+    title: 'WebDAV',
     icon: 'cloud',
     pageId: 'webdav-browser',
     section: 'library',
@@ -1296,8 +1383,8 @@ export async function activate(ctx: EchoPluginContext): Promise<void> {
   });
   ctx.registerCommand('play', (commandArgs) => playCommand(commandArgs));
 
-  ctx.ui.setState({ settingsRevision, flatScan: null });
   lastFlatScan = null;
+  publishState();
   // Belt and braces: if the activation read came back empty while libraries
   // are configured on disk, re-check shortly after boot so the sidebar and
   // the browser page show the recovered state without any interaction. The
@@ -1348,8 +1435,8 @@ export async function deactivate(): Promise<void> {
     enricher.dispose();
     enricher = null;
   }
+  if (lyricEngine) lyricEngine.dispose();
   lyricEngine = null;
-  clearLyricCache();
   // The Range-support memo is session state like the caches above; a fresh
   // activation re-probes servers instead of trusting the old verdict.
   resetRangeSupportMemo();

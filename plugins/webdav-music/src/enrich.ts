@@ -36,10 +36,22 @@ export interface EnrichmentModeSource {
 }
 
 export interface Enricher {
-  readTags(libraryId: string, endpoint: WebdavEndpoint, path: string): Promise<AudioTags | null>;
+  readTags(
+    libraryId: string,
+    endpoint: WebdavEndpoint,
+    path: string,
+    onOperation?: (operation: { cancel(): void }) => void,
+  ): Promise<AudioTags | null>;
   enrichTrack(
     endpoint: WebdavEndpoint,
-    song: { libraryId: string; path: string; title: string; artist: string },
+    song: {
+      libraryId: string;
+      path: string;
+      title: string;
+      artist: string;
+      album?: string;
+      durationMs?: number;
+    },
     fallback: { title?: string; artist?: string },
   ): Promise<TrackEnrichment>;
   dispose(): void;
@@ -70,6 +82,7 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
     libraryId: string,
     endpoint: WebdavEndpoint,
     path: string,
+    onOperation?: (operation: { cancel(): void }) => void,
   ): Promise<AudioTags | null> {
     const key = `${libraryId}|${path}`;
     if (tagsCache.has(key)) return tagsCache.get(key) ?? null;
@@ -78,6 +91,7 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
     if (existing) return existing;
     const session = epoch;
     const promise = (async () => {
+      let disarm: (() => void) | null = null;
       try {
         const operation = readRangeRequest(
           context.net,
@@ -87,6 +101,8 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
           HEAD_READ_LIMIT - 1,
           HEAD_TIMEOUT_MS,
         );
+        if (onOperation) onOperation(operation);
+        disarm = cancelOperationAfter(context, operation, HEAD_TIMEOUT_MS);
         const response = await awaitOperation(operation);
         if (epoch !== session) return null;
         if (response.status !== 200 && response.status !== 206) return null;
@@ -106,6 +122,7 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
         if (isResponseTooLarge(error)) markRangeUnsupported(endpoint.serverUrl);
         return null;
       } finally {
+        if (disarm) disarm();
         tagsInFlight.delete(key);
       }
     })();
@@ -122,10 +139,56 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
     return names.join('/');
   }
 
-  async function kugouEnrich(title: string, artist: string): Promise<TrackEnrichment | null> {
+  function matchText(value: unknown): string {
+    return typeof value === 'string' ? value.trim().toLowerCase().replace(/\s+/g, ' ') : '';
+  }
+
+  function textMatchScore(actual: string, expected: string): number {
+    const left = matchText(actual);
+    const right = matchText(expected);
+    if (!left || !right) return 0;
+    if (left === right) return 4;
+    if (left.indexOf(right) >= 0 || right.indexOf(left) >= 0) return 3;
+    return 0;
+  }
+
+  function artistMatchScore(actual: string, expected: string): number {
+    const left = matchText(actual);
+    const right = matchText(expected);
+    if (!left || !right) return 0;
+    if (left === right) return 4;
+    const parts = right
+      .split(/[/、,，&;；]/)
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    if (parts.some((part) => left === part)) return 4;
+    if (
+      left.indexOf(right) >= 0 ||
+      right.indexOf(left) >= 0 ||
+      parts.some((part) => left.indexOf(part) >= 0 || part.indexOf(left) >= 0)
+    )
+      return 3;
+    return 0;
+  }
+
+  function durationMatchScore(actual: number | null, expected: number): number {
+    if (!actual || actual <= 0 || !expected || expected <= 0 || !isFinite(actual)) return 0;
+    const difference = Math.abs(actual - expected);
+    if (difference <= 2000) return 3;
+    if (difference <= 5000) return 2;
+    if (difference <= 15000) return 1;
+    return 0;
+  }
+
+  async function kugouEnrich(
+    title: string,
+    artist: string,
+    durationMs = 0,
+    album = '',
+  ): Promise<TrackEnrichment | null> {
     const keyword = `${artist} ${title}`.trim() || title;
     if (!keyword) return null;
-    const key = keyword.toLowerCase();
+    const key = [keyword.toLowerCase(), matchText(album), Math.round(durationMs)].join('\n');
     if (kugouCache.has(key)) return kugouCache.get(key) ?? null;
     const session = epoch;
     try {
@@ -143,11 +206,24 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
         disarm();
       }
       if (epoch !== session) return null;
-      let match = null;
+      let match: KugouDto_domain_SearchSong | null = null;
       if (response && response.kind === 'songs') {
         const items =
           response.page && Array.isArray(response.page.items) ? response.page.items : [];
-        match = items.length > 0 ? items[0] : null;
+        let matchScore = -1;
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i];
+          if (!item) continue;
+          const score =
+            textMatchScore(item.title || '', title) * 8 +
+            artistMatchScore(artistNames(item), artist) * 4 +
+            textMatchScore(item.album_title || '', album) * 2 +
+            durationMatchScore(item.duration_ms, durationMs);
+          if (score > matchScore) {
+            match = item;
+            matchScore = score;
+          }
+        }
       }
       const enrichment: TrackEnrichment | null = match
         ? {
@@ -170,7 +246,14 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
 
   async function enrichTrack(
     endpoint: WebdavEndpoint,
-    song: { libraryId: string; path: string; title: string; artist: string },
+    song: {
+      libraryId: string;
+      path: string;
+      title: string;
+      artist: string;
+      album?: string;
+      durationMs?: number;
+    },
     fallback: { title?: string; artist?: string },
   ): Promise<TrackEnrichment> {
     // Embedded tags win over the filename parse, mirroring the legacy
@@ -181,7 +264,8 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
     let artist = '';
     let album = '';
     let cover = '';
-    let durationMs = 0;
+    let durationMs =
+      typeof song.durationMs === 'number' && song.durationMs > 0 ? song.durationMs : 0;
     const session = epoch;
     const tags = await readTags(song.libraryId, endpoint, song.path);
     if (epoch !== session) {
@@ -213,7 +297,9 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
     const tagsComplete =
       !!tags && !!tags.coverData && !!album && !!artist && !!title && durationMs > 0;
     const kugou =
-      tagsComplete && !preferKugou ? null : await kugouEnrich(title || song.title, artist);
+      tagsComplete && !preferKugou
+        ? null
+        : await kugouEnrich(title || song.title, artist, durationMs, album);
     if (kugou) {
       if (preferKugou) {
         // 酷狗资料优先: the online match drives the metadata wherever it has
