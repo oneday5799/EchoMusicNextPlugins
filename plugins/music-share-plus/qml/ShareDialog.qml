@@ -91,7 +91,8 @@ Item {
 
     Component.onCompleted: {
         applyStateTemplate()
-        Qt.callLater(root.enableThumbs)
+        // 让正文先完成首帧，再实例化模板网格；否则 12 张缩略图会挤在打开动画里。
+        thumbsTimer.restart()
         root.dialog.loading = false
     }
     // 入口为另一首歌重新发布会话时，模板选择跟着入口记下的值走
@@ -99,6 +100,13 @@ Item {
     Component.onDestruction: {
         life.dead = true
         releaseLease()
+    }
+
+    Timer {
+        id: thumbsTimer
+
+        interval: 30
+        onTriggered: root.enableThumbs()
     }
 
     Item {
@@ -142,6 +150,7 @@ Item {
                             anchors.fill: parent
                             source: root.wide && root.card ? root.templateUrl(root.template) : ''
                             card: root.card
+                            placeholder: true
                         }
                     }
                 }
@@ -230,6 +239,7 @@ Item {
                             anchors.fill: parent
                             source: !root.wide && root.card ? root.templateUrl(root.template) : ''
                             card: root.card
+                            placeholder: true
                         }
                     }
                 }
@@ -602,7 +612,8 @@ Item {
         spacing: root.tileGap
 
         Repeater {
-            model: root.templates
+            // 首帧只建主预览；缩略图等正文就绪后再实例化，且只建当前版面的一套。
+            model: root.thumbsReady && grid.live ? root.templates : []
             delegate: StyleTile {
                 live: grid.live
             }

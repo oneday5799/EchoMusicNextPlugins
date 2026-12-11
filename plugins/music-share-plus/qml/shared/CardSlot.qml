@@ -18,6 +18,8 @@ Item {
     property var card: null
     /** 缩略图模式：二维码等细节画示意图元；模板异步孵化，不卡弹窗首帧 */
     property bool thumbnail: false
+    /** 主预览用：模板异步加载期间显示骨架 */
+    property bool placeholder: false
     /** 非空时覆盖卡片数据里的二维码内容（导出用短链） */
     property string qrUrl: ''
     property real textureScale: 1
@@ -25,6 +27,10 @@ Item {
     property bool fit: true
 
     readonly property Item instance: loader.item
+    /** 模板是否已经实例化；异步加载期间为 false */
+    readonly property bool ready: loader.status === Loader.Ready && loader.item !== null
+    /** 有模板源但还没就绪；占位骨架据此显隐 */
+    readonly property bool loading: slot.source.toString().length > 0 && !slot.ready
     /** 卡片画布的逻辑尺寸；模板实例化之前按默认画布占位 */
     readonly property real cardWidth: instance ? instance.width : 750
     readonly property real cardHeight: instance ? instance.height : 1000
@@ -33,7 +39,8 @@ Item {
     Loader {
         id: loader
 
-        asynchronous: slot.thumbnail
+        // 预览/缩略图异步孵化，不阻塞弹窗首帧；导出舞台沿用同步加载，导出流程已按旧行为等待。
+        asynchronous: slot.thumbnail || slot.placeholder
         source: slot.source
         transformOrigin: Item.TopLeft
         transform: Scale {
@@ -44,6 +51,16 @@ Item {
         }
         x: slot.fit ? (slot.width - slot.cardWidth * zoom.xScale) / 2 : 0
         y: slot.fit ? (slot.height - slot.cardHeight * zoom.yScale) / 2 : 0
+    }
+
+    // 主预览的异步加载占位：只在有 source 且未就绪时实例化，卡片就绪后销毁
+    Loader {
+        anchors.fill: parent
+        asynchronous: true
+        active: slot.placeholder && slot.loading
+        sourceComponent: CardSkeleton {
+            anchors.fill: parent
+        }
     }
 
     // 数据逐项绑到卡片根（CardBase 的属性）上；模板实例化之前 instance 为空，Binding 空转
