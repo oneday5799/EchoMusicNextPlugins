@@ -323,13 +323,33 @@ Item {
         songList.contentY = y;
     }
 
+    function clearCoveredRows() {
+        coverBatchEpoch += 1;
+        coversInFlight = false;
+        coverRequests = ({});
+        coverInFlightIds = ({});
+        coverMisses = ({});
+        const nextRows = [];
+        for (let i = 0; i < pageRows.length; i++) {
+            const row = Object.assign({}, pageRows[i]);
+            row.coverUrl = "";
+            row.durationText = "";
+            row.durationMs = 0;
+            nextRows.push(row);
+        }
+        pageRows = nextRows;
+    }
+
     function clearSongRows() {
         pageRows = [];
         songIndexById = ({});
         // The miss cache must not outlive the rows it describes: a library
         // rebuild (rescan, settings change) can produce covers for songs
         // whose earlier lookup failed transiently.
+        coverBatchEpoch += 1;
+        coversInFlight = false;
         coverRequests = ({});
+        coverInFlightIds = ({});
         coverMisses = ({});
     }
 
@@ -347,6 +367,7 @@ Item {
     property var coverInFlightIds: ({})
     property var coverMisses: ({})
     property bool coversInFlight: false
+    property int coverBatchEpoch: 0
     readonly property int coverBatchSize: 16
 
     Timer {
@@ -463,6 +484,7 @@ Item {
         }
         const batch = ids.slice(0, root.coverBatchSize);
         const coverRevisionAtRequest = lastCoverRevision;
+        const batchEpoch = coverBatchEpoch;
         for (let i = 0; i < batch.length; i++) {
             delete coverRequests[batch[i]];
             coverInFlightIds[batch[i]] = true;
@@ -475,13 +497,17 @@ Item {
             ids: batch
         });
         if (!operation) {
-            for (let r = 0; r < batch.length; r++)
-                delete coverInFlightIds[batch[r]];
-            coversInFlight = false;
+            if (batchEpoch === coverBatchEpoch) {
+                for (let r = 0; r < batch.length; r++)
+                    delete coverInFlightIds[batch[r]];
+                coversInFlight = false;
+            }
             return;
         }
         const handler = function () {
             operation.completed.disconnect(handler);
+            if (batchEpoch !== coverBatchEpoch)
+                return;
             coversInFlight = false;
             for (let f = 0; f < batch.length; f++)
                 delete coverInFlightIds[batch[f]];
@@ -913,6 +939,8 @@ Item {
         lastSettingsRevision = revision;
         const coverRevision = state && typeof state.coverRevision === "number" ? state.coverRevision : 0;
         lastCoverRevision = coverRevision;
+        const cacheClearedRevision = state && typeof state.cacheClearedRevision === "number" ? state.cacheClearedRevision : 0;
+        lastCacheClearedRevision = cacheClearedRevision;
         refreshSettings(true);
     }
 
@@ -920,6 +948,7 @@ Item {
     // Play-time enrichment completions publish a revision with landed ids;
     // re-request those rows without waiting for a rescan.
     property int lastCoverRevision: -1
+    property int lastCacheClearedRevision: -1
     // The 默认平铺视图 gate applies once, on the first settings load.
     property bool initialTabApplied: false
     // A library notification while the page sits in a background stack would
@@ -970,6 +999,20 @@ Item {
                 } else {
                     root.pendingLibraryRefresh = true;
                 }
+            }
+            const cacheClearedRevision = state && typeof state.cacheClearedRevision === "number" ? state.cacheClearedRevision : -1;
+            if (cacheClearedRevision >= 0 && cacheClearedRevision !== root.lastCacheClearedRevision) {
+                root.lastCacheClearedRevision = cacheClearedRevision;
+                root.clearCoveredRows();
+                root.clearSongRows();
+                root.pageEpoch += 1;
+                root.songTotal = 0;
+                root.flatReady = false;
+                root.flatCount = 0;
+                root.flatTruncated = false;
+                root.pageLoading = false;
+                root.loadingMore = false;
+                root.locateLoading = false;
             }
             const coverRevision = state && typeof state.coverRevision === "number" ? state.coverRevision : -1;
             if (coverRevision >= 0 && coverRevision !== root.lastCoverRevision) {

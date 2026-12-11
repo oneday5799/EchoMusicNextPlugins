@@ -218,3 +218,118 @@ test('扫描中止：取消在途请求、保留部分结果、flat.page 可读'
     await deactivate();
   }
 });
+
+test('flat.clear invalidation prevents an in-flight scan from restoring cleared caches', async () => {
+  const { activate, deactivate } = await import('../plugins/webdav-music/src/entry.ts');
+  const commands = new Map();
+  const store = new Map();
+  const published = [];
+  let stuckOperation = null;
+  const ctx = {
+    io: {
+      readValue(key) {
+        const op = new FakeOperation();
+        op.resolve(store.has(key) ? store.get(key) : undefined);
+        return op;
+      },
+      writeValue(key, value) {
+        const op = new FakeOperation();
+        store.set(key, value);
+        op.resolve(undefined);
+        return op;
+      },
+      removeValue(key) {
+        const op = new FakeOperation();
+        store.delete(key);
+        op.resolve(undefined);
+        return op;
+      },
+    },
+    net: {
+      request(request) {
+        const op = new FakeOperation();
+        if (request.method === 'PROPFIND') {
+          stuckOperation = op;
+          return op;
+        }
+        op.reject(`Unexpected ${request.method}`);
+        return op;
+      },
+    },
+    setTimer(id, intervalMs, repeat, callback) {
+      const handle = setTimeout(callback, Math.max(0, intervalMs));
+      return { dispose: () => clearTimeout(handle) };
+    },
+    ui: {
+      setState(values) {
+        published.push(values);
+      },
+      registerPage() {
+        return null;
+      },
+      registerSettings() {
+        return null;
+      },
+      registerSidebarItem() {
+        return null;
+      },
+    },
+    player: {
+      audioSource: {
+        registerResolver() {
+          return null;
+        },
+      },
+    },
+    lyrics: {
+      registerResolver() {
+        return null;
+      },
+    },
+    tasks: {
+      registerTask() {
+        return null;
+      },
+    },
+    registerCommand(id, handler) {
+      commands.set(id, handler);
+    },
+  };
+  store.set('settings', {
+    libraries: [
+      {
+        id: 'lib1',
+        name: '测试库',
+        serverUrl: 'http://webdav.local',
+        username: '',
+        password: '',
+        rootPath: '/',
+      },
+    ],
+    activeLibraryId: 'lib1',
+  });
+  await activate(ctx);
+  try {
+    await commands.get('flat.load')({ libraryId: 'lib1', force: true });
+    await waitFor(() => stuckOperation !== null);
+    const marker = published.length;
+    await commands.get('flat.clear')({ libraryId: 'lib1' });
+    assert.equal(stuckOperation.cancelRequested, true);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      [...store.keys()].some((key) => key.startsWith('flat:lib1')),
+      false,
+    );
+    assert.equal(
+      published.slice(marker).some((entry) => entry.flatScan && entry.flatScan.done === true),
+      false,
+      'stale scan did not publish completion after clear',
+    );
+    const page = await commands.get('flat.page')({ libraryId: 'lib1', offset: 0, limit: 100 });
+    assert.equal(page.ready, false);
+    assert.equal(page.total, 0);
+  } finally {
+    await deactivate();
+  }
+});

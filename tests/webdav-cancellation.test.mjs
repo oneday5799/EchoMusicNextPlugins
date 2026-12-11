@@ -4,7 +4,8 @@ import { register } from 'node:module';
 
 register('./helpers/echo-sdk-hooks.mjs', import.meta.url);
 
-const { createLyricEngine, clearLyricCache } = await import('../plugins/webdav-music/src/lyric.ts');
+const { createLyricEngine, clearLyricCache, clearLyricStore } =
+  await import('../plugins/webdav-music/src/lyric.ts');
 
 class FakeOperation {
   constructor() {
@@ -171,6 +172,42 @@ test('invalidate 取消 in-flight sidecar，并阻止 .txt 继续探测', async 
   for (const handle of timers) handle.dispose();
 });
 
+test('伴生歌词支持 UTF-16 LE/BE BOM 与 UTF-8 BOM', async () => {
+  const text = '[00:01.00]hello';
+  const utf16 = (bigEndian) => {
+    const bytes = [bigEndian ? 0xfe : 0xff, bigEndian ? 0xff : 0xfe];
+    for (let i = 0; i < text.length; i++) {
+      const unit = text.charCodeAt(i);
+      if (bigEndian) bytes.push(unit >> 8, unit & 0xff);
+      else bytes.push(unit & 0xff, unit >> 8);
+    }
+    return new Uint8Array(bytes);
+  };
+  const samples = [
+    utf16(false),
+    utf16(true),
+    new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(text)]),
+  ];
+  for (let sampleIndex = 0; sampleIndex < samples.length; sampleIndex++) {
+    clearLyricCache();
+    const { context } = createContext();
+    context.net.request = () => {
+      const op = new FakeOperation();
+      const sample = samples[sampleIndex];
+      op.resolve({ status: 200, data: sample.slice().buffer });
+      return op;
+    };
+    const engine = await createEngine(context);
+    const result = await engine.resolve({
+      track: trackFor(`encoding-${sampleIndex}`),
+      durationMs: 0,
+    });
+    assert.ok(result);
+    assert.ok(result.content.includes('hello'));
+    engine.dispose();
+  }
+});
+
 test(
   'slow embedded read cannot exceed host 2500ms lyric callback watchdog',
   { timeout: 3200 },
@@ -229,4 +266,20 @@ test('Kugou 歌词每一步超时会 cancel operation，不继续后台下载', 
   for (const handle of timers) handle.dispose();
   await promise;
   engine.dispose();
+});
+
+test('stuck lyric-store io times out and cannot block later chained tasks', async () => {
+  clearLyricCache();
+  const { context, timers } = createContext();
+  const savedReadValue = context.io.readValue;
+  let hanging = true;
+  context.io.readValue = (key) => (hanging ? new FakeOperation() : savedReadValue(key));
+  const first = clearLyricStore(context);
+  await tick();
+  triggerLatestRaceTimer(timers);
+  await first;
+  hanging = false;
+  context.io.readValue = savedReadValue;
+  await clearLyricStore(context);
+  for (const handle of timers) handle.dispose();
 });

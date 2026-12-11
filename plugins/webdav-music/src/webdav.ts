@@ -30,18 +30,102 @@ export const COVER_NAMES = [
 ];
 
 const PROPFIND_BODY =
-  '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/><d:getcontentlength/><d:getcontenttype/><d:getlastmodified/></d:prop></d:propfind>';
+  '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/><d:getcontentlength/><d:getcontenttype/><d:getlastmodified/><d:getetag/></d:prop></d:propfind>';
 
 const RESPONSE_PATTERN =
   /<(?:[\w.-]+:)?response(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?response\s*>/gi;
+const PROPSTAT_PATTERN =
+  /<(?:[\w.-]+:)?propstat(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?propstat\s*>/gi;
+const MULTISTATUS_PATTERN = /<(?:[\w.-]+:)?multistatus\b/i;
 const COLLECTION_PATTERN = /<(?:[\w.-]+:)?collection[\s/>]/i;
 
+function invalidServerUrl(value: string): Error {
+  return new Error(`Invalid server URL: ${redactUrlCredentials(value)}`);
+}
+
+/** Remove URL userinfo from diagnostic text; never echo a password back in an
+ * error message. Scheme-relative URLs are covered as well as normal URLs. */
+export function redactUrlCredentials(value: string): string {
+  const text = value ?? '';
+  return text
+    .replace(/\b([a-z][a-z\d+.-]*:\/\/)([^\s/]+@)/gi, '$1***@')
+    .replace(/(^|[\s("'=])\/\/([^\s/]+@)/gi, '$1//***@');
+}
+
 export function normalizeServerUrl(value: string): string {
-  let url = (value ?? '').trim();
-  if (!url) return '';
-  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-  while (url.length > 0 && url.charCodeAt(url.length - 1) === 47) url = url.slice(0, -1);
-  return url;
+  const original = (value ?? '').trim();
+  if (!original) return '';
+  // Reject all ASCII controls, including an explicitly embedded NUL.
+  if (/[\u0000-\u001f\u007f]/.test(original)) throw invalidServerUrl(original);
+  let url = original;
+  if (/^https?:\/\//i.test(url)) {
+    // Already an HTTP(S) URL.
+  } else if (/^[a-z][a-z\d+.-]*:\/\//i.test(url)) {
+    throw invalidServerUrl(original);
+  } else {
+    url = `https://${url}`;
+  }
+  if (url.indexOf('?') >= 0 || url.indexOf('#') >= 0) throw invalidServerUrl(original);
+  // Reject `http:///host` instead of silently promoting `host` to authority.
+  const schemeCut = url.indexOf('://');
+  if (schemeCut < 0) throw invalidServerUrl(original);
+  const rest = url.slice(schemeCut + 3);
+  const pathCut = rest.indexOf('/');
+  const authority = pathCut >= 0 ? rest.slice(0, pathCut) : rest;
+  const path = pathCut >= 0 ? rest.slice(pathCut) : '';
+  if (!authority) throw invalidServerUrl(original);
+  if (authority.indexOf('@') >= 0) throw invalidServerUrl(original);
+
+  let host = '';
+  let port: string | undefined;
+  if (authority[0] === '[') {
+    const close = authority.indexOf(']');
+    if (close <= 1) throw invalidServerUrl(original);
+    host = authority.slice(1, close);
+    if (host.indexOf(':') < 0 || !/^[0-9a-fA-F:.]+$/.test(host)) {
+      throw invalidServerUrl(original);
+    }
+    const remainder = authority.slice(close + 1);
+    if (remainder) {
+      if (remainder[0] !== ':') throw invalidServerUrl(original);
+      port = remainder.slice(1);
+    }
+  } else {
+    const colon = authority.indexOf(':');
+    if (colon >= 0) {
+      if (authority.indexOf(':', colon + 1) >= 0) throw invalidServerUrl(original);
+      host = authority.slice(0, colon);
+      port = authority.slice(colon + 1);
+    } else {
+      host = authority;
+    }
+  }
+  if (!host || host === '.') throw invalidServerUrl(original);
+  if (
+    /[\s/\\@?#\u0000-\u001f\u007f]/.test(host) ||
+    host.indexOf('%') >= 0 ||
+    host.indexOf('[') >= 0 ||
+    host.indexOf(']') >= 0
+  ) {
+    throw invalidServerUrl(original);
+  }
+  if (port !== undefined) {
+    if (!/^\d+$/.test(port)) throw invalidServerUrl(original);
+    const portNumber = Number(port);
+    if (!isFinite(portNumber) || portNumber < 0 || portNumber > 65535) {
+      throw invalidServerUrl(original);
+    }
+  }
+  // Validate percent escaping in the path without requiring it in ordinary
+  // spaces or international text; encodePath() will escape those later.
+  for (let i = path.indexOf('%'); i >= 0; i = path.indexOf('%', i + 1)) {
+    if (!/^[0-9a-fA-F]{2}/.test(path.slice(i + 1, i + 3))) throw invalidServerUrl(original);
+  }
+  let normalized = url;
+  while (normalized.length > 0 && normalized.charCodeAt(normalized.length - 1) === 47) {
+    normalized = normalized.slice(0, -1);
+  }
+  return normalized;
 }
 
 export function normalizeDir(value: string): string {
@@ -154,6 +238,31 @@ export interface DavEntry {
   contentLength: number;
   contentType: string;
   lastModified: string;
+  etag: string;
+}
+
+function propstatStatusOk(block: string): boolean {
+  const status = tagText(block, 'status').trim();
+  if (!status) return true;
+  const match = /(?:^|\s)(\d{3})(?:\s|$)/.exec(status);
+  if (!match) return false;
+  const code = parseInt(match[1], 10);
+  return code >= 200 && code < 300;
+}
+
+/** WebDAV returns independent propstat groups per property; only properties
+ * from successful groups may contribute. Responses without propstat retain
+ * compatibility with simple servers and existing callers. */
+function successfulPropstat(block: string): string {
+  const groups: string[] = [];
+  PROPSTAT_PATTERN.lastIndex = 0;
+  let match = PROPSTAT_PATTERN.exec(block);
+  while (match) {
+    if (propstatStatusOk(match[1])) groups.push(match[1]);
+    match = PROPSTAT_PATTERN.exec(block);
+  }
+  if (PROPSTAT_PATTERN.lastIndex === 0 && !/<(?:[\w.-]+:)?propstat\b/i.test(block)) return block;
+  return groups.join('\n');
 }
 
 export function parsePropfind(xml: string): DavEntry[] {
@@ -166,21 +275,51 @@ export function parsePropfind(xml: string): DavEntry[] {
     const href = tagText(block, 'href');
     if (href) {
       const path = normalizeDir(entryPath(href));
-      const contentType = tagText(block, 'getcontenttype');
-      const lengthText = tagText(block, 'getcontentlength');
+      const properties = successfulPropstat(block);
+      const contentType = tagText(properties, 'getcontenttype');
+      const lengthText = tagText(properties, 'getcontentlength');
+      const parsedLength = lengthText ? Number(lengthText) : 0;
       entries.push({
         path,
-        name: tagText(block, 'displayname').trim() || baseName(path),
+        name: tagText(properties, 'displayname').trim() || baseName(path),
         isCollection:
-          COLLECTION_PATTERN.test(block) || contentType.toLowerCase().indexOf('directory') >= 0,
-        contentLength: lengthText ? parseInt(lengthText, 10) || 0 : 0,
+          COLLECTION_PATTERN.test(properties) ||
+          contentType.toLowerCase().indexOf('directory') >= 0,
+        contentLength:
+          isFinite(parsedLength) && parsedLength > 0
+            ? Math.min(Math.floor(parsedLength), Number.MAX_SAFE_INTEGER)
+            : 0,
         contentType,
-        lastModified: tagText(block, 'getlastmodified'),
+        lastModified: tagText(properties, 'getlastmodified'),
+        etag: tagText(properties, 'getetag'),
       });
     }
     match = RESPONSE_PATTERN.exec(xml);
   }
   return entries;
+}
+
+function headerValue(headers: Record<string, string | string[]> | undefined, name: string): string {
+  if (!headers) return '';
+  const wanted = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() !== wanted) continue;
+    const value = headers[key];
+    if (Array.isArray(value)) return value.join(', ');
+    return typeof value === 'string' ? value : '';
+  }
+  return '';
+}
+
+/** True only for an actual DAV multistatus document, not an HTML login page
+ * or an arbitrary 200 response. Content-Type is checked when supplied. */
+export function propfindResponseOk(response: NetworkResponse): boolean {
+  if (!propfindStatusOk(response.status)) return false;
+  const contentType = headerValue(response.headers, 'content-type').toLowerCase();
+  if (contentType.indexOf('html') >= 0) return false;
+  const body = typeof response.data === 'string' ? response.data : '';
+  if (/<(?:html|!doctype\s+html)\b/i.test(body)) return false;
+  return MULTISTATUS_PATTERN.test(body);
 }
 
 export function propfindStatusOk(status: number): boolean {
@@ -247,13 +386,22 @@ const rangeUnsupportedServers = new Set<string>();
 
 /** Records that a server ignores Range headers (observed via ResponseTooLarge). */
 export function markRangeUnsupported(serverUrl: string): void {
-  const normalized = normalizeServerUrl(serverUrl);
+  let normalized = '';
+  try {
+    normalized = normalizeServerUrl(serverUrl);
+  } catch (error) {
+    return;
+  }
   if (normalized) rangeUnsupportedServers.add(normalized);
 }
 
 /** True when earlier reads proved this server ignores Range headers. */
 export function isRangeUnsupported(serverUrl: string): boolean {
-  return rangeUnsupportedServers.has(normalizeServerUrl(serverUrl));
+  try {
+    return rangeUnsupportedServers.has(normalizeServerUrl(serverUrl));
+  } catch (error) {
+    return false;
+  }
 }
 
 /** True when the error is the host's response-size abort — the signature of

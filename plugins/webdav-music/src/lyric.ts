@@ -15,7 +15,7 @@ import type {
   LyricResolverContext,
 } from 'echo:plugin-sdk';
 import { raceTimeout } from './async.ts';
-import { asArrayBuffer, coerceJsonArray, utf8Decode } from './codec.ts';
+import { asArrayBuffer, coerceJsonArray, utf16Decode, utf8Decode } from './codec.ts';
 import { buildLrcFromKugou, pickLyricCandidate } from './lrc.ts';
 import { parseSourceId, stripExtension } from './library.ts';
 import type { AudioTags } from './tags.ts';
@@ -34,6 +34,8 @@ const SIDECAR_READ_LIMIT = 512 * 1024;
 const SIDECAR_TIMEOUT_MS = 8000;
 /** Persisted-lyric KV reads and writes must not stretch the resolver deadline. */
 const LYRIC_PERSIST_BUDGET_MS = 600;
+/** A stuck host I/O operation cannot permanently block later lyric tasks. */
+const LYRIC_IO_TIMEOUT_MS = 600;
 
 // ── Persisted online lyrics ────────────────────────────────────────────────
 //
@@ -61,6 +63,31 @@ function queueLyricStoreTask<T>(task: () => Promise<T>): Promise<T> {
   return next;
 }
 
+type LyricIoResult<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+/** Bounded KV operation. The host I/O contract has no cancellation hook; on
+ * timeout this stops waiting and, crucially, releases later chained tasks. */
+async function lyricIo<T>(
+  context: EchoPluginContext,
+  create: () => Promise<T>,
+  timeoutMs = LYRIC_IO_TIMEOUT_MS,
+): Promise<T> {
+  let promise: Promise<T>;
+  try {
+    promise = create();
+  } catch (error) {
+    promise = Promise.reject(error);
+  }
+  const observed = promise.then(
+    (value): LyricIoResult<T> => ({ ok: true, value }),
+    (error): LyricIoResult<T> => ({ ok: false, error }),
+  );
+  const result = await raceTimeout(context, observed, timeoutMs);
+  if (result === null) throw new Error('歌词缓存读写超时');
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
 function lyricStoreKey(songId: string): string {
   return `${LYRIC_STORE_PREFIX}${songId}`;
 }
@@ -73,6 +100,7 @@ interface PersistedLyricRecord extends Record<string, JsonValue> {
   translation: string;
   romanization: string;
   source: string;
+  libraryId: string;
 }
 
 function parsePersistedLyric(value: JsonValue | undefined): PersistedLyricRecord | null {
@@ -88,6 +116,7 @@ function parsePersistedLyric(value: JsonValue | undefined): PersistedLyricRecord
     translation: text('translation'),
     romanization: text('romanization'),
     source: text('source') || '酷狗歌词',
+    libraryId: text('libraryId'),
   };
 }
 
@@ -100,7 +129,9 @@ async function readPersistedLyric(
   artist: string,
 ): Promise<LyricDocument | null> {
   try {
-    const value = (await awaitOperation(context.io.readValue(lyricStoreKey(songId)))) as JsonValue;
+    const value = (await lyricIo(context, async () => {
+      return (await awaitOperation(context.io.readValue(lyricStoreKey(songId)))) as JsonValue;
+    })) as JsonValue;
     const record = parsePersistedLyric(value);
     if (!record || record.t !== title || record.a !== artist) return null;
     return {
@@ -118,11 +149,13 @@ async function readPersistedLyric(
 async function persistLyric(
   context: EchoPluginContext,
   songId: string,
+  libraryId: string,
   title: string,
   artist: string,
   document: LyricDocument,
+  isCurrent: () => boolean = () => true,
 ): Promise<void> {
-  if (!songId || !document.content) return;
+  if (!songId || !document.content || !isCurrent()) return;
   const record: PersistedLyricRecord = {
     t: title,
     a: artist,
@@ -131,10 +164,18 @@ async function persistLyric(
     translation: document.translation || '',
     romanization: document.romanization || '',
     source: document.source || '酷狗歌词',
+    libraryId,
   };
   return queueLyricStoreTask(async () => {
-    await awaitOperation(context.io.writeValue(lyricStoreKey(songId), record));
-    const indexValue = (await awaitOperation(context.io.readValue(LYRIC_INDEX_KEY))) as JsonValue;
+    if (!isCurrent()) return;
+    await lyricIo(context, async () => {
+      await awaitOperation(context.io.writeValue(lyricStoreKey(songId), record));
+    });
+    if (!isCurrent()) return;
+    const indexValue = (await lyricIo(context, async () => {
+      return (await awaitOperation(context.io.readValue(LYRIC_INDEX_KEY))) as JsonValue;
+    })) as JsonValue;
+    if (!isCurrent()) return;
     const index: string[] = [];
     const seen: { [songId: string]: boolean } = {};
     for (const item of coerceJsonArray(indexValue)) {
@@ -144,26 +185,80 @@ async function persistLyric(
       }
     }
     if (!seen[songId]) index.push(songId);
-    await awaitOperation(context.io.writeValue(LYRIC_INDEX_KEY, index));
+    if (!isCurrent()) return;
+    await lyricIo(context, async () => {
+      await awaitOperation(context.io.writeValue(LYRIC_INDEX_KEY, index));
+    });
   });
 }
 
-/** Removes every stored lyric record; returns how many were dropped. */
-export async function clearLyricStore(context: EchoPluginContext): Promise<number> {
+/** Removes stored lyric records; an optional library id limits removal. */
+export async function clearLyricStore(
+  context: EchoPluginContext,
+  libraryId?: string,
+): Promise<number> {
   return queueLyricStoreTask(async () => {
     let count = 0;
     try {
-      const indexValue = (await awaitOperation(context.io.readValue(LYRIC_INDEX_KEY))) as JsonValue;
+      const indexValue = (await lyricIo(context, async () => {
+        return (await awaitOperation(context.io.readValue(LYRIC_INDEX_KEY))) as JsonValue;
+      })) as JsonValue;
+      const ids: string[] = [];
       for (const item of coerceJsonArray(indexValue)) {
-        if (typeof item !== 'string' || !item) continue;
+        if (typeof item === 'string' && item) ids.push(item);
+      }
+      if (!libraryId) {
+        for (const id of ids) {
+          try {
+            await lyricIo(context, async () => {
+              await awaitOperation(context.io.removeValue(lyricStoreKey(id)));
+            });
+            count += 1;
+          } catch (error) {
+            // Best-effort.
+          }
+        }
+        await lyricIo(context, async () => {
+          await awaitOperation(context.io.removeValue(LYRIC_INDEX_KEY));
+        });
+        return count;
+      }
+      const retained: string[] = [];
+      for (const id of ids) {
+        let matches = false;
         try {
-          await awaitOperation(context.io.removeValue(lyricStoreKey(item)));
+          const value = (await lyricIo(context, async () => {
+            return (await awaitOperation(context.io.readValue(lyricStoreKey(id)))) as JsonValue;
+          })) as JsonValue;
+          if (value && typeof value === 'object' && !Array.isArray(value)) {
+            const record = value as { [key: string]: JsonValue };
+            matches = record.libraryId === libraryId;
+          }
+        } catch (error) {
+          // Legacy / unreadable records cannot be attributed in scoped clear.
+        }
+        if (!matches) {
+          retained.push(id);
+          continue;
+        }
+        try {
+          await lyricIo(context, async () => {
+            await awaitOperation(context.io.removeValue(lyricStoreKey(id)));
+          });
           count += 1;
         } catch (error) {
           // Best-effort.
         }
       }
-      await awaitOperation(context.io.removeValue(LYRIC_INDEX_KEY));
+      if (retained.length > 0) {
+        await lyricIo(context, async () => {
+          await awaitOperation(context.io.writeValue(LYRIC_INDEX_KEY, retained));
+        });
+      } else {
+        await lyricIo(context, async () => {
+          await awaitOperation(context.io.removeValue(LYRIC_INDEX_KEY));
+        });
+      }
     } catch (error) {
       // No index: nothing persisted.
     }
@@ -209,6 +304,18 @@ function targetOf(context: LyricResolverContext): LyricTarget | null {
 
 function stripBom(text: string): string {
   return text.replace(/^\uFEFF/, '').trim();
+}
+
+function decodeSidecar(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return utf16Decode(bytes, 2, bytes.length, false);
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return utf16Decode(bytes, 2, bytes.length, true);
+  }
+  let start = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) start = 3;
+  return utf8Decode(bytes, start, bytes.length);
 }
 
 const SIDECAR_CACHE_LIMIT = 200;
@@ -316,7 +423,7 @@ async function probeSidecar(
     if (response.status !== 200 && response.status !== 206) continue;
     const buffer = asArrayBuffer(response.data);
     if (!buffer || buffer.byteLength === 0) continue;
-    const content = stripBom(utf8Decode(new Uint8Array(buffer)));
+    const content = stripBom(decodeSidecar(new Uint8Array(buffer)));
     if (content) return content;
   }
   return '';
@@ -542,7 +649,15 @@ export function createLyricEngine(
         if (remaining <= 50) return document;
         await raceTimeout(
           context,
-          persistLyric(context, target.songId, title, artist, document),
+          persistLyric(
+            context,
+            target.songId,
+            target.libraryId,
+            title,
+            artist,
+            document,
+            () => session === epoch,
+          ),
           Math.min(LYRIC_PERSIST_BUDGET_MS, remaining),
         );
       } catch (error) {

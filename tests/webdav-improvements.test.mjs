@@ -634,6 +634,116 @@ test('播放过的歌曲持久化 enrichment，第二次播放零网络请求', 
   }
 });
 
+test('persistSettings server/root/credentials/source changes invalidate relevant caches', async () => {
+  const env = await setup();
+  const baseLibrary = {
+    id: 'lib1',
+    name: '测试库',
+    serverUrl: 'http://webdav.local',
+    username: 'user',
+    password: 'pass',
+    rootPath: '/',
+    flatView: false,
+  };
+  const patch = async (library, source = 'embedded') => {
+    const result = await env.commands.get('settings.patch')({
+      libraries: [library],
+      activeLibraryId: 'lib1',
+      coverLyricSource: source,
+    });
+    assert.equal(result.ok, true, result.message || 'settings patch failed');
+  };
+  const seed = async (library) => {
+    await writeFlatCache(
+      env.ctx,
+      library,
+      [songFromEntry({ libraryId: 'lib1', path: '/a.mp3', name: 'a.mp3', size: 1 })],
+      false,
+    );
+    env.store.set('enrich:song1', { libraryId: 'lib1', title: 'one', source: 'embedded' });
+    env.store.set('enrichIndex', ['song1']);
+    env.store.set('lyr:song1', { libraryId: 'lib1', content: 'one' });
+    env.store.set('lyrIndex', ['song1']);
+  };
+  const hasPrefix = (prefix) => [...env.store.keys()].some((key) => key.startsWith(prefix));
+  try {
+    await patch(baseLibrary);
+    const changes = [
+      { name: 'server', library: { ...baseLibrary, serverUrl: 'http://other.local' }, scan: true },
+      { name: 'root', library: { ...baseLibrary, rootPath: '/music' }, scan: true },
+      { name: 'credentials', library: { ...baseLibrary, username: 'new-user' }, scan: true },
+    ];
+    for (const change of changes) {
+      await seed(baseLibrary);
+      await patch(change.library);
+      assert.equal(hasPrefix('flat:'), !change.scan, change.name);
+      assert.equal(env.store.has('enrich:song1'), false, `${change.name} enrichment`);
+      assert.equal(env.store.has('lyr:song1'), false, `${change.name} lyric`);
+    }
+    await patch(baseLibrary);
+    await seed(baseLibrary);
+    await patch(baseLibrary, 'kugou');
+    assert.equal(hasPrefix('flat:'), true, 'source keeps scan cache');
+    assert.equal(env.store.has('enrich:song1'), false, 'source enrichment');
+    assert.equal(env.store.has('lyr:song1'), false, 'source lyric');
+  } finally {
+    await env.deactivate();
+  }
+});
+
+test('flat.clear { libraryId } 只清空目标库 caches，并保留其它库', async () => {
+  const env = await setup();
+  try {
+    const lib1 = {
+      id: 'lib1',
+      name: 'One',
+      serverUrl: 'http://webdav.local',
+      username: '',
+      password: '',
+      rootPath: '/',
+      flatView: false,
+    };
+    const lib2 = { ...lib1, id: 'lib2', name: 'Two' };
+    await writeFlatCache(
+      env.ctx,
+      lib1,
+      [songFromEntry({ libraryId: 'lib1', path: '/a.mp3', name: 'a.mp3', size: 1 })],
+      false,
+    );
+    await writeFlatCache(
+      env.ctx,
+      lib2,
+      [songFromEntry({ libraryId: 'lib2', path: '/a.mp3', name: 'a.mp3', size: 1 })],
+      false,
+    );
+    env.store.set('enrich:song1', { libraryId: 'lib1', title: 'one', source: 'embedded' });
+    env.store.set('enrich:song2', { libraryId: 'lib2', title: 'two', source: 'embedded' });
+    env.store.set('enrichIndex', ['song1', 'song2']);
+    env.store.set('lyr:song1', { libraryId: 'lib1', content: 'one' });
+    env.store.set('lyr:song2', { libraryId: 'lib2', content: 'two' });
+    env.store.set('lyrIndex', ['song1', 'song2']);
+    const result = await env.commands.get('flat.clear')({ libraryId: 'lib1' });
+    assert.equal(result.ok, true);
+    const currentKeys = [...env.store.keys()];
+    assert.equal(
+      currentKeys.some((key) => key === 'flat:lib1' || key.startsWith('flat:lib1:')),
+      false,
+    );
+    assert.equal(
+      currentKeys.some((key) => key === 'flat:lib2' || key.startsWith('flat:lib2:')),
+      true,
+    );
+    assert.equal(env.store.has('enrich:song1'), false);
+    assert.equal(env.store.has('enrich:song2'), true);
+    assert.equal(env.store.has('lyr:song1'), false);
+    assert.equal(env.store.has('lyr:song2'), true);
+    assert.deepEqual(env.store.get('enrichIndex'), ['song2']);
+    assert.deepEqual(env.store.get('lyrIndex'), ['song2']);
+  } finally {
+    await env.deactivate();
+  }
+});
+
 test('flat.locate 返回歌曲索引，flat.clear 清空扫描列表与持久缓存', async () => {
   const env = await setup();
   try {
@@ -789,6 +899,143 @@ test('扫描上限触发 truncated 并写入 meta v3，读取往返一致', asyn
     const readBack = await readFlatCache(ctx, library);
     assert.equal(readBack.truncated, true);
     assert.equal(readBack.songs.length, 1);
+  } finally {
+    await env.deactivate();
+  }
+});
+
+test('scan-time ID3 title/artist/album/cover/duration 写入列表与 persisted enrichment', async () => {
+  const cover = new Uint8Array(2000).fill(6);
+  const bytes = id3Tag([
+    ['TIT2', id3Text(1, '真实标题')],
+    ['TPE1', id3Text(1, '真实歌手')],
+    ['TALB', id3Text(1, '真实专辑')],
+    ['TLEN', id3Text(0, '123000')],
+    ['APIC', apicPayload(cover)],
+  ]);
+  const env = await setup({
+    propfind: (path) => (path === '/' ? LIB_XML : ''),
+    get: (path) => {
+      if (path !== '/a.mp3') return { status: 404, data: new ArrayBuffer(0) };
+      return { status: 206, data: bytes.slice().buffer };
+    },
+  });
+  try {
+    const mark = env.published.length;
+    await env.commands.get('flat.load')({ libraryId: 'lib1', force: true });
+    await waitFor(() =>
+      env.published.slice(mark).some((entry) => entry.flatScan && entry.flatScan.done),
+    );
+    const songId = makeSongId('lib1', '/a.mp3');
+    const page = await env.commands.get('flat.page')({
+      libraryId: 'lib1',
+      offset: 0,
+      limit: 100,
+      keyword: '真实',
+    });
+    const row = page.songs.find((item) => item.id === songId);
+    assert.ok(row);
+    assert.equal(row.title, '真实标题');
+    assert.equal(row.artist, '真实歌手');
+    assert.equal(row.album, '真实专辑');
+    assert.equal(row.durationMs, 123000);
+    await waitFor(() => env.store.has(`enrich:${songId}`));
+    const record = env.store.get(`enrich:${songId}`);
+    assert.equal(record.title, '真实标题');
+    assert.equal(record.artist, '真实歌手');
+    assert.equal(record.album, '真实专辑');
+    assert.equal(record.durationMs, 123000);
+    assert.ok(record.cover.startsWith('data:image/jpeg;base64,'));
+  } finally {
+    await env.deactivate();
+  }
+});
+
+test('flat cache 新 generation 全部落盘前不触碰旧 cache，提交失败可回读旧数据', async () => {
+  const env = await setup();
+  try {
+    const library = {
+      id: 'lib1',
+      name: '测试库',
+      serverUrl: 'http://webdav.local',
+      username: 'user',
+      password: 'pass',
+      rootPath: '/',
+      flatView: false,
+    };
+    const original = songFromEntry({ libraryId: 'lib1', path: '/a.mp3', name: 'a.mp3', size: 1 });
+    original.title = 'Original';
+    await writeFlatCache(env.ctx, library, [original], false);
+    const before = await readFlatCache(env.ctx, library);
+    assert.ok(before);
+    const keysBefore = new Set(env.store.keys());
+
+    const savedWrite = env.ctx.io.writeValue;
+    let failMeta = true;
+    env.ctx.io.writeValue = (key, value) => {
+      if (failMeta && key === 'flat:lib1') {
+        const op = new FakeOperation();
+        op.reject('injected meta failure');
+        return op;
+      }
+      return savedWrite(key, value);
+    };
+    const replacement = songFromEntry({
+      libraryId: 'lib1',
+      path: '/a.mp3',
+      name: 'a.mp3',
+      size: 1,
+    });
+    replacement.title = 'Replacement';
+    await assert.rejects(writeFlatCache(env.ctx, library, [replacement], false), /injected/);
+    failMeta = false;
+
+    const after = await readFlatCache(env.ctx, library);
+    assert.ok(after);
+    assert.equal(after.songs[0].title, 'Original');
+    const addedKeys = [...env.store.keys()].filter((key) => !keysBefore.has(key));
+    assert.deepEqual(addedKeys, [], 'failed generation temporary chunks are removed');
+  } finally {
+    await env.deactivate();
+  }
+});
+
+test('ETag / mtime / contentLength 任一远端版本变化会失效已缓存扫描', async () => {
+  let etag = 'v1';
+  let size = 10;
+  let mtime = 'Wed, 11 Nov 2026 10:00:00 GMT';
+  const songXml = () => `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+ <d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+ <d:response><d:href>/a.mp3</d:href><d:propstat><d:prop>
+   <d:resourcetype/><d:getcontentlength>${size}</d:getcontentlength>
+   <d:getlastmodified>${mtime}</d:getlastmodified><d:getetag>${etag}</d:getetag>
+ </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`;
+  const env = await setup({ propfind: (path) => (path === '/' ? songXml() : '') });
+  const scanOnce = async () => {
+    const mark = env.published.length;
+    await env.commands.get('flat.load')({ libraryId: 'lib1', force: true });
+    await waitFor(() =>
+      env.published.slice(mark).some((entry) => entry.flatScan && entry.flatScan.done),
+    );
+  };
+  try {
+    await scanOnce();
+    const verifyAndRescan = async (label) => {
+      const mark = env.published.length;
+      const result = await env.commands.get('flat.load')({ libraryId: 'lib1' });
+      assert.equal(result.started, true, `${label} triggers rescan`);
+      await waitFor(() =>
+        env.published.slice(mark).some((entry) => entry.flatScan && entry.flatScan.done),
+      );
+    };
+    etag = 'v2';
+    await verifyAndRescan('ETag');
+    mtime = 'Wed, 11 Nov 2026 11:00:00 GMT';
+    await verifyAndRescan('mtime');
+    size = 20;
+    await verifyAndRescan('contentLength');
   } finally {
     await env.deactivate();
   }

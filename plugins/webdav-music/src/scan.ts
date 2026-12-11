@@ -19,9 +19,18 @@ import {
   normalizeServerUrl,
   parsePropfind,
   propfindRequest,
-  propfindStatusOk,
+  propfindResponseOk,
+  type DavEntry,
   type WebdavEndpoint,
 } from './webdav.ts';
+
+/** Strongest version hints a DAV server exposes without reading file bytes. */
+function remoteVersionOf(entry: DavEntry): string {
+  const parts = [`size=${entry.contentLength}`];
+  if (entry.lastModified) parts.push(`mtime=${entry.lastModified}`);
+  if (entry.etag) parts.push(`etag=${entry.etag}`);
+  return parts.join('|');
+}
 
 const SCAN_TIMEOUT_MS = 15000;
 const CHUNK_SIZE = 400;
@@ -34,6 +43,10 @@ export interface FlatCacheMeta extends Record<string, JsonValue> {
   serverUrl: string;
   rootPath: string;
   truncated: boolean;
+  /** Immutable chunk namespace; '' means legacy in-place keys. */
+  chunkPrefix: string;
+  /** Per-song server version hints keyed by remote path. */
+  remoteVersions: { [path: string]: JsonValue };
 }
 
 export function flatMetaKey(libraryId: string): string {
@@ -44,11 +57,16 @@ export function flatChunkKey(libraryId: string, index: number): string {
   return `flat:${libraryId}:${index}`;
 }
 
+function legacyChunkPrefix(libraryId: string): string {
+  return `flat:${libraryId}:`;
+}
+
 export function buildFlatMeta(
   library: WebdavLibraryConfig,
   count: number,
   chunks: number,
   truncated: boolean,
+  chunkPrefix = '',
 ): FlatCacheMeta {
   return {
     version: FLAT_CACHE_VERSION,
@@ -57,6 +75,8 @@ export function buildFlatMeta(
     serverUrl: normalizeServerUrl(library.serverUrl),
     rootPath: normalizeDir(library.rootPath || '/'),
     truncated,
+    chunkPrefix,
+    remoteVersions: {},
   };
 }
 
@@ -75,6 +95,13 @@ function parseFlatMeta(value: JsonValue | undefined): FlatCacheMeta | null {
     serverUrl: typeof record.serverUrl === 'string' ? record.serverUrl : '',
     rootPath: typeof record.rootPath === 'string' ? record.rootPath : '/',
     truncated: record.truncated === true,
+    chunkPrefix: typeof record.chunkPrefix === 'string' ? record.chunkPrefix : '',
+    remoteVersions:
+      record.remoteVersions &&
+      typeof record.remoteVersions === 'object' &&
+      !Array.isArray(record.remoteVersions)
+        ? record.remoteVersions
+        : {},
   };
 }
 
@@ -100,31 +127,70 @@ export function chunkSongs(songs: SongInit[]): JsonValue[][] {
   return chunks;
 }
 
+let cacheWriteSequence = 0;
+
 export async function writeFlatCache(
   context: EchoPluginContext,
   library: WebdavLibraryConfig,
   songs: SongInit[],
   truncated: boolean,
+  shouldAbort?: () => boolean,
 ): Promise<void> {
   const chunks = chunkSongs(songs);
-  const previousMeta = parseFlatMeta(
-    await awaitOperation(context.io.readValue(flatMetaKey(library.id))),
-  );
-  for (let i = 0; i < chunks.length; i += 1) {
-    await awaitOperation(context.io.writeValue(flatChunkKey(library.id, i), chunks[i]));
+  let previousMeta: FlatCacheMeta | null = null;
+  try {
+    previousMeta = parseFlatMeta(
+      await awaitOperation(context.io.readValue(flatMetaKey(library.id))),
+    );
+  } catch (error) {
+    // A damaged previous cache must not prevent replacing it with a clean,
+    // complete generation. Old keys are cleaned only when known.
   }
-  await awaitOperation(
-    context.io.writeValue(
-      flatMetaKey(library.id),
-      buildFlatMeta(library, songs.length, chunks.length, truncated),
-    ),
-  );
-  if (previousMeta && previousMeta.chunks > chunks.length) {
-    for (let i = chunks.length; i < previousMeta.chunks; i += 1) {
+  if (shouldAbort?.()) return;
+
+  cacheWriteSequence += 1;
+  const chunkPrefix = `flat:${library.id}:${cacheWriteSequence}:`;
+  const createdKeys: string[] = [];
+  let committed = false;
+  try {
+    for (let i = 0; i < chunks.length; i += 1) {
+      if (shouldAbort?.()) return;
+      const key = `${chunkPrefix}${i}`;
+      await awaitOperation(context.io.writeValue(key, chunks[i]));
+      createdKeys.push(key);
+    }
+    if (shouldAbort?.()) return;
+    const meta = buildFlatMeta(library, songs.length, chunks.length, truncated);
+    meta.chunkPrefix = chunkPrefix;
+    for (const song of songs) {
+      if (song.remoteVersion) meta.remoteVersions[song.path] = song.remoteVersion;
+    }
+    // No existing chunk is overwritten before every new chunk has landed.
+    // The single meta value is the commit point; readers keep seeing either
+    // the complete previous generation or the complete new generation.
+    await awaitOperation(context.io.writeValue(flatMetaKey(library.id), meta));
+    committed = true;
+  } finally {
+    if (!committed) {
+      for (const key of createdKeys) {
+        try {
+          await awaitOperation(context.io.removeValue(key));
+        } catch (error) {
+          // Orphaned temporary chunks are unreachable from any meta value.
+        }
+      }
+    }
+  }
+
+  if (previousMeta) {
+    const oldPrefix = previousMeta.chunkPrefix || legacyChunkPrefix(library.id);
+    for (let i = 0; i < previousMeta.chunks; i += 1) {
+      const key = `${oldPrefix}${i}`;
+      if (key === `${chunkPrefix}${i}`) continue;
       try {
-        await awaitOperation(context.io.removeValue(flatChunkKey(library.id, i)));
+        await awaitOperation(context.io.removeValue(key));
       } catch (error) {
-        // A missing stale chunk is fine.
+        // A missing stale chunk is fine; current meta is already committed.
       }
     }
   }
@@ -137,12 +203,17 @@ export async function readFlatCache(
   const meta = parseFlatMeta(await awaitOperation(context.io.readValue(flatMetaKey(library.id))));
   if (!meta || !metaMatches(meta, library)) return null;
   const songs: SongInit[] = [];
+  const chunkPrefix = meta.chunkPrefix || legacyChunkPrefix(library.id);
   for (let i = 0; i < meta.chunks; i += 1) {
-    const chunk = await awaitOperation(context.io.readValue(flatChunkKey(library.id, i)));
+    const chunk = await awaitOperation(context.io.readValue(`${chunkPrefix}${i}`));
     if (!Array.isArray(chunk)) return null;
     for (const item of chunk) {
       const song = expandCompactSong(item);
-      if (song) songs.push(song);
+      if (song) {
+        const remoteVersion = meta.remoteVersions[song.path];
+        song.remoteVersion = typeof remoteVersion === 'string' ? remoteVersion : '';
+        songs.push(song);
+      }
     }
   }
   if (songs.length !== meta.count) return null;
@@ -150,11 +221,17 @@ export async function readFlatCache(
 }
 
 export async function clearFlatCache(context: EchoPluginContext, libraryId: string): Promise<void> {
-  const meta = parseFlatMeta(await awaitOperation(context.io.readValue(flatMetaKey(libraryId))));
+  let meta: FlatCacheMeta | null = null;
+  try {
+    meta = parseFlatMeta(await awaitOperation(context.io.readValue(flatMetaKey(libraryId))));
+  } catch (error) {
+    // Remove meta even if it cannot be read.
+  }
   if (meta) {
+    const chunkPrefix = meta.chunkPrefix || legacyChunkPrefix(libraryId);
     for (let i = 0; i < meta.chunks; i += 1) {
       try {
-        await awaitOperation(context.io.removeValue(flatChunkKey(libraryId, i)));
+        await awaitOperation(context.io.removeValue(`${chunkPrefix}${i}`));
       } catch (error) {
         // Best-effort cleanup.
       }
@@ -230,8 +307,8 @@ export async function collectSongsUnder(
     let entries;
     try {
       const response = await awaitOperation(operation);
-      if (!propfindStatusOk(response.status)) {
-        throw new Error(`PROPFIND ${directory} 失败（HTTP ${response.status}）`);
+      if (!propfindResponseOk(response)) {
+        throw new Error(`PROPFIND ${directory} 失败（HTTP ${response.status}，非 DAV XML 响应）`);
       }
       entries = parsePropfind(typeof response.data === 'string' ? response.data : '');
     } catch (error) {
@@ -262,6 +339,7 @@ export async function collectSongsUnder(
           path: entry.path,
           name: entry.name,
           size: entry.contentLength,
+          remoteVersion: remoteVersionOf(entry),
         });
         if (options.readDuration) {
           try {

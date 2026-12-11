@@ -52,6 +52,15 @@ function decodeId3Text(bytes: Uint8Array, start: number, end: number): string {
   return decodeId3String(bytes, bytes[start], start + 1, end);
 }
 
+function readSyncsafe32(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] & 127) << 21) |
+    ((bytes[offset + 1] & 127) << 14) |
+    ((bytes[offset + 2] & 127) << 7) |
+    (bytes[offset + 3] & 127)
+  );
+}
+
 function normalizeImageMime(value: string): string {
   const mime = value.trim().toLowerCase();
   if (mime.indexOf('/') >= 0) return mime;
@@ -167,15 +176,15 @@ function parseId3v2(bytes: Uint8Array): AudioTags | null {
   if (major !== 3 && major !== 4) return null;
   const flags = bytes[5];
   // Syncsafe 28-bit size, one 7-bit group per byte.
-  const size =
-    ((bytes[6] & 127) << 21) |
-    ((bytes[7] & 127) << 14) |
-    ((bytes[8] & 127) << 7) |
-    (bytes[9] & 127);
+  const size = readSyncsafe32(bytes, 6);
   let offset = 10;
   if ((flags & 64) !== 0 && offset + 4 <= bytes.length) {
-    const view = viewOf(bytes);
-    offset += 4 + view.getUint32(offset);
+    if (major === 4) {
+      offset += 4 + readSyncsafe32(bytes, offset);
+    } else {
+      const view = viewOf(bytes);
+      offset += 4 + view.getUint32(offset);
+    }
   }
   const limit = Math.min(bytes.length, 10 + size);
   const tags = emptyTags();
@@ -189,13 +198,7 @@ function parseId3v2(bytes: Uint8Array): AudioTags | null {
     );
     if (!/^[A-Z0-9]{4}$/.test(id)) break;
     const view = viewOf(bytes);
-    const frameSize =
-      major === 4
-        ? ((bytes[offset + 4] & 127) << 21) |
-          ((bytes[offset + 5] & 127) << 14) |
-          ((bytes[offset + 6] & 127) << 7) |
-          (bytes[offset + 7] & 127)
-        : view.getUint32(offset + 4);
+    const frameSize = major === 4 ? readSyncsafe32(bytes, offset + 4) : view.getUint32(offset + 4);
     if (frameSize <= 0 || offset + 10 + frameSize > limit) break;
     applyId3Frame(tags, id, bytes, offset + 10, offset + 10 + frameSize, false);
     found = true;

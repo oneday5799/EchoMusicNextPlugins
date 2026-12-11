@@ -46,12 +46,14 @@ import {
   normalizeServerUrl,
   parsePropfind,
   propfindRequest,
-  propfindStatusOk,
+  redactUrlCredentials,
+  propfindResponseOk,
   readRangeRequest,
   resetRangeSupportMemo,
   type WebdavEndpoint,
 } from './webdav.ts';
 import { clearLyricCache, createLyricEngine, clearLyricStore, type LyricEngine } from './lyric.ts';
+import { coverDataUrl, type AudioTags } from './tags.ts';
 import {
   clearFlatCache,
   collectSongsUnder,
@@ -129,10 +131,16 @@ let lastFlatScan: JsonValue = null;
 let coverRevision = 0;
 /** Song ids whose enrichment landed since the last publish. */
 let pendingCoveredIds: string[] = [];
+/** Incremented when caches are cleared so rendered rows can be reset. */
+let cacheClearedRevision = 0;
 
 function requireContext(): EchoPluginContext {
   if (!context) throw new Error('插件未激活');
   return context;
+}
+
+function dirCoverKey(libraryId: string, directory: string): string {
+  return `${libraryId}\n${directory}`;
 }
 
 // ── Persisted per-song enrichment ──────────────────────────────────────────
@@ -152,6 +160,7 @@ const ENRICH_PERSIST_BUDGET_MS = 800;
 // Enrichment store read-modify-write cycles (the index update) must not
 // interleave; a chain serializes them like the lyric store's.
 let enrichStoreChain: Promise<unknown> = Promise.resolve();
+let enrichStoreEpoch = 0;
 
 function queueEnrichStoreTask<T>(task: () => Promise<T>): Promise<T> {
   const next = enrichStoreChain.then(task, task);
@@ -164,6 +173,19 @@ function queueEnrichStoreTask<T>(task: () => Promise<T>): Promise<T> {
 
 function enrichStoreKey(songId: string): string {
   return `${ENRICH_STORE_PREFIX}${songId}`;
+}
+
+async function hasPersistedEnrichment(ctx: EchoPluginContext, songId: string): Promise<boolean> {
+  try {
+    const value = await raceTimeout(
+      ctx,
+      awaitOperation(ctx.io.readValue(enrichStoreKey(songId))),
+      ENRICH_PERSIST_BUDGET_MS,
+    );
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+  } catch (error) {
+    return false;
+  }
 }
 
 /** The host storage rejects any single value over 1 MiB and the enrichment
@@ -183,8 +205,12 @@ function enrichSource(): EnrichSource {
 function enrichRecordOf(
   enrichment: TrackEnrichment,
   source: EnrichSource,
+  libraryId: string,
+  path: string,
 ): Record<string, JsonValue> {
   return {
+    libraryId,
+    path,
     title: enrichment.title,
     artist: enrichment.artist,
     album: enrichment.album,
@@ -243,17 +269,25 @@ function queuePersistEnrichment(
   songId: string,
   enrichment: TrackEnrichment,
   source: EnrichSource,
+  libraryId: string,
+  path: string,
 ): void {
   if (!songId) return;
+  const session = enrichStoreEpoch;
+  const current = (): boolean => context === ctx && session === enrichStoreEpoch;
   queueEnrichStoreTask(async () => {
-    // The plugin may have deactivated while the enrichment was in flight;
-    // writing through the drained context would only resurrect state the
-    // host already considers gone.
-    if (context !== ctx) return;
+    // The plugin may have deactivated or caches may have been cleared while
+    // this write was queued/in flight; don't recreate stale output.
+    if (!current()) return;
     await awaitOperation(
-      ctx.io.writeValue(enrichStoreKey(songId), enrichRecordOf(enrichment, source)),
+      ctx.io.writeValue(
+        enrichStoreKey(songId),
+        enrichRecordOf(enrichment, source, libraryId, path),
+      ),
     );
+    if (!current()) return;
     const indexValue = (await awaitOperation(ctx.io.readValue(ENRICH_INDEX_KEY))) as JsonValue;
+    if (!current()) return;
     const index: string[] = [];
     const seen: { [songId: string]: boolean } = {};
     for (const item of coerceJsonArray(indexValue)) {
@@ -263,32 +297,65 @@ function queuePersistEnrichment(
       }
     }
     if (!seen[songId]) index.push(songId);
+    if (!current()) return;
     await awaitOperation(ctx.io.writeValue(ENRICH_INDEX_KEY, index));
   })
     .then(() => {
       // The page holds rows whose earlier lookup missed this entry; publish
       // the landed id so it re-requests instead of waiting for a rescan.
-      if (context === ctx) notifyEnrichmentPersisted(songId);
+      if (current()) notifyEnrichmentPersisted(songId);
     })
     .catch(() => undefined);
 }
 
-/** Removes every stored enrichment record; returns how many were dropped. */
-async function clearEnrichStore(ctx: EchoPluginContext): Promise<number> {
+/** Removes stored enrichment; an optional library id limits removal. */
+async function clearEnrichStore(ctx: EchoPluginContext, libraryId?: string): Promise<number> {
+  enrichStoreEpoch += 1;
   return queueEnrichStoreTask(async () => {
     let count = 0;
     try {
       const indexValue = (await awaitOperation(ctx.io.readValue(ENRICH_INDEX_KEY))) as JsonValue;
+      const ids: string[] = [];
       for (const item of coerceJsonArray(indexValue)) {
-        if (typeof item !== 'string' || !item) continue;
+        if (typeof item === 'string' && item) ids.push(item);
+      }
+      if (!libraryId) {
+        for (const id of ids) {
+          try {
+            await awaitOperation(ctx.io.removeValue(enrichStoreKey(id)));
+            count += 1;
+          } catch (error) {
+            // Best-effort.
+          }
+        }
+        await awaitOperation(ctx.io.removeValue(ENRICH_INDEX_KEY));
+        return count;
+      }
+      const retained: string[] = [];
+      for (const id of ids) {
+        let matches = false;
         try {
-          await awaitOperation(ctx.io.removeValue(enrichStoreKey(item)));
+          const value = (await awaitOperation(ctx.io.readValue(enrichStoreKey(id)))) as JsonValue;
+          if (value && typeof value === 'object' && !Array.isArray(value)) {
+            const record = value as { [key: string]: JsonValue };
+            matches = record.libraryId === libraryId;
+          }
+        } catch (error) {
+          // Treat unreadable / legacy records as unrelated in scoped clear.
+        }
+        if (!matches) {
+          retained.push(id);
+          continue;
+        }
+        try {
+          await awaitOperation(ctx.io.removeValue(enrichStoreKey(id)));
           count += 1;
         } catch (error) {
-          // Best-effort.
+          // Best-effort; don't leave a known removed id in the index.
         }
       }
-      await awaitOperation(ctx.io.removeValue(ENRICH_INDEX_KEY));
+      if (retained.length > 0) await awaitOperation(ctx.io.writeValue(ENRICH_INDEX_KEY, retained));
+      else await awaitOperation(ctx.io.removeValue(ENRICH_INDEX_KEY));
     } catch (error) {
       // No index: nothing persisted.
     }
@@ -416,8 +483,22 @@ function flatCompare(a: SongInit, b: SongInit, sort: string, dir: 1 | 2): number
   return dir === 2 ? -result : result;
 }
 
+/** Repeated pagination/locate/play requests share one filtered+sorted view per
+ * immutable source array. Scans and cache reads install new arrays; clearing
+ * simply drops the only strong reference. */
+const flatViewCache = new WeakMap<SongInit[], Map<string, SongInit[]>>();
+
 function buildFlatView(songs: SongInit[], query: FlatViewQuery): SongInit[] {
   const keyword = query.keyword;
+  const queryKey = `${keyword}\n${query.sort}\n${query.sortDir}`;
+  let byQuery = flatViewCache.get(songs);
+  if (byQuery) {
+    const cached = byQuery.get(queryKey);
+    if (cached) return cached;
+  } else {
+    byQuery = new Map();
+    flatViewCache.set(songs, byQuery);
+  }
   const filtered = keyword
     ? songs.filter(
         (song) =>
@@ -425,7 +506,9 @@ function buildFlatView(songs: SongInit[], query: FlatViewQuery): SongInit[] {
           matchesKeyword(song.title, keyword),
       )
     : songs;
-  return filtered.slice().sort((a, b) => flatCompare(a, b, query.sort, query.sortDir));
+  const result = filtered.slice().sort((a, b) => flatCompare(a, b, query.sort, query.sortDir));
+  byQuery.set(queryKey, result);
+  return result;
 }
 
 function compareByTitle(
@@ -498,16 +581,16 @@ async function browseLoad(args: Record<string, JsonValue>): Promise<JsonValue> {
   } catch (error) {
     return {
       error: 'network',
-      message: `连接失败：${error instanceof Error ? error.message : String(error)}`,
+      message: `连接失败：${redactUrlCredentials(error instanceof Error ? error.message : String(error))}`,
     };
   } finally {
     disarm();
   }
-  if (!propfindStatusOk(response.status)) {
+  if (!propfindResponseOk(response)) {
     return {
       error: 'http',
       status: response.status,
-      message: `服务器返回 HTTP ${response.status}，请检查地址、账号或目录权限`,
+      message: `服务器返回 HTTP ${response.status} 或非 DAV XML 响应，请检查地址、账号或目录权限`,
     };
   }
   const entries = parsePropfind(typeof response.data === 'string' ? response.data : '');
@@ -534,10 +617,11 @@ async function browseLoad(args: Record<string, JsonValue>): Promise<JsonValue> {
   }
   dirs.sort(compareByTitle);
   files.sort(compareByTitle);
-  let cover = dirCovers.get(directory) ?? '';
+  const coverKey = dirCoverKey(library.id, directory);
+  let cover = dirCovers.get(coverKey) ?? '';
   if (!cover && coverCandidates.length > 0) {
     cover = await fetchCoverDataUrl(ctx, endpoint, coverCandidates);
-    if (cover) dirCovers.set(directory, cover);
+    if (cover) dirCovers.set(coverKey, cover);
   }
   return { libraryId: library.id, path: directory, root: endpoint.rootPath, dirs, files, cover };
 }
@@ -562,6 +646,7 @@ function publishState(): void {
       flatScan: lastFlatScan,
       coverRevision,
       coveredIds: pendingCoveredIds.splice(0, pendingCoveredIds.length),
+      cacheClearedRevision,
     });
   } catch (error) {
     // UI may already be draining during deactivation.
@@ -599,6 +684,9 @@ async function runScanJob(
   job: ScanJob,
   epoch: number,
 ): Promise<void> {
+  /** A user abort keeps partial output; clear/settings invalidation owns a new
+   * epoch and makes every stale write and publish a no-op. */
+  const scanCurrent = (): boolean => scanJob === job && epoch === scanEpoch;
   const finishTask = (status: 'completed' | 'error' | 'aborted', label: string, error?: string) => {
     try {
       job.task?.finish(status, { progress: { done: 1, total: 1, label }, error });
@@ -628,6 +716,7 @@ async function runScanJob(
     pendingProgress = null;
     pendingTaskProgress = null;
     if (!values) return;
+    if (!scanCurrent()) return;
     const now = Date.now();
     lastProgressFlush = now;
     if (task && now - lastTaskProgress >= TASK_PROGRESS_INTERVAL_MS) {
@@ -662,6 +751,7 @@ async function runScanJob(
   };
   let truncated = false;
   let skippedDirs = 0;
+  const scanTagsByPath = new Map<string, AudioTags>();
   try {
     const songs = await collectSongsUnder(
       ctx,
@@ -670,7 +760,7 @@ async function runScanJob(
       endpointOf(library).rootPath,
       {
         cap: FLAT_SONG_CAP,
-        shouldAbort: () => job.aborted || epoch !== scanEpoch,
+        shouldAbort: () => job.aborted || !scanCurrent(),
         onOperation: (operation) => {
           job.inflight = operation;
         },
@@ -685,6 +775,7 @@ async function runScanJob(
               job.inflight = operation;
             },
           );
+          if (tags) scanTagsByPath.set(path, tags);
           return tags && tags.durationMs > 0 ? tags.durationMs : 0;
         },
         onTruncated: () => {
@@ -704,18 +795,58 @@ async function runScanJob(
         },
       },
     );
+    if (!scanCurrent()) throw new FlatScanAborted(songs);
+    // Real embedded metadata wins over filename-derived values; cover and
+    // complete playback enrichment are persisted only when no existing Kugou
+    // or embedded record should take precedence.
+    for (const song of songs) {
+      const tags = scanTagsByPath.get(song.path);
+      if (!tags) continue;
+      if (tags.title) song.title = tags.title;
+      if (tags.artist) song.artist = tags.artist;
+      if (tags.album) song.album = tags.album;
+      if (tags.durationMs > 0) song.durationMs = Math.round(tags.durationMs);
+    }
     // Every directory unreadable and nothing found is a connection/auth
     // problem, not an empty library — report it as a failure.
     if (songs.length === 0 && skippedDirs > 0) {
       throw new Error(`无法读取服务器目录（${skippedDirs} 个目录失败），请检查地址、账号或权限`);
     }
+    // Persist scan-time embedded metadata when no play-time Kugou/embedded
+    // record already exists; never overwrite richer persisted enrichment.
+    for (const song of songs) {
+      const tags = scanTagsByPath.get(song.path);
+      if (!tags) continue;
+      const cover = tags.coverData ? coverDataUrl(tags) : '';
+      const hasMetadata =
+        !!tags.title || !!tags.artist || !!tags.album || !!tags.durationMs || !!cover;
+      if (!hasMetadata) continue;
+      if (await hasPersistedEnrichment(ctx, song.id)) continue;
+      if (!scanCurrent()) return;
+      queuePersistEnrichment(
+        ctx,
+        song.id,
+        {
+          title: tags.title || song.title,
+          artist: tags.artist || song.artist,
+          album: tags.album || song.album,
+          cover,
+          durationMs: tags.durationMs > 0 ? Math.round(tags.durationMs) : song.durationMs,
+        },
+        'embedded',
+        library.id,
+        song.path,
+      );
+    }
+    if (!scanCurrent()) return;
     // A failed cache write must not fail the scan itself: the in-memory list
     // stays valid for this session and the next scan retries the write.
     try {
-      await writeFlatCache(ctx, library, songs, truncated);
+      await writeFlatCache(ctx, library, songs, truncated, scanCurrent);
     } catch (cacheError) {
       // Best-effort persistence.
     }
+    if (!scanCurrent()) return;
     flatSongs.set(library.id, songs);
     if (truncated) truncatedIds.add(library.id);
     else truncatedIds.delete(library.id);
@@ -730,18 +861,23 @@ async function runScanJob(
       truncated,
     });
   } catch (error) {
-    const aborted = error instanceof FlatScanAborted || job.aborted || epoch !== scanEpoch;
+    // Cache clearing, settings changes, replacement scans and deactivation
+    // invalidate this job's epoch; stale work must not repopulate cleared
+    // state or publish after a newer scan owns the UI.
+    if (!scanCurrent()) return;
+    const aborted = error instanceof FlatScanAborted || job.aborted;
     if (aborted) {
       // Keep whatever was collected so the list button has something to show.
       const partial = error instanceof FlatScanAborted ? error.partial : [];
       if (partial.length > 0) {
         try {
-          await writeFlatCache(ctx, library, partial, truncated);
-          flatSongs.set(library.id, partial);
+          await writeFlatCache(ctx, library, partial, truncated, scanCurrent);
+          if (scanCurrent()) flatSongs.set(library.id, partial);
         } catch (cacheError) {
           // A failed partial write must not mask the abort itself.
         }
       }
+      if (!scanCurrent()) return;
       finishTask(
         'aborted',
         partial.length > 0 ? `扫描已中止，已保留 ${partial.length} 首` : '扫描已中止',
@@ -755,13 +891,13 @@ async function runScanJob(
         truncated,
       });
     } else {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = redactUrlCredentials(error instanceof Error ? error.message : String(error));
       finishTask('error', '扫描失败', message);
       flushProgress();
       publishScan({ libraryId: job.libraryId, running: false, error: message });
     }
   } finally {
-    if (scanJob && scanJob.libraryId === job.libraryId) scanJob = null;
+    if (scanJob === job) scanJob = null;
   }
 }
 
@@ -802,21 +938,88 @@ function startScanJob(ctx: EchoPluginContext, library: WebdavLibraryConfig): voi
   void runScanJob(ctx, library, job, epoch);
 }
 
+async function remoteCacheMatches(
+  ctx: EchoPluginContext,
+  library: WebdavLibraryConfig,
+  cached: SongInit[],
+  cachedTruncated: boolean,
+): Promise<boolean> {
+  const session = scanEpoch;
+  let remoteTruncated = false;
+  let skippedDirs = 0;
+  let remote: SongInit[];
+  try {
+    remote = await collectSongsUnder(
+      ctx,
+      endpointOf(library),
+      library.id,
+      endpointOf(library).rootPath,
+      {
+        cap: FLAT_SONG_CAP,
+        shouldAbort: () => session !== scanEpoch,
+        onTruncated: () => {
+          remoteTruncated = true;
+        },
+        onDirectorySkipped: () => {
+          skippedDirs += 1;
+        },
+      },
+    );
+  } catch (error) {
+    // A failed verification cannot prove remote change; serve verified local
+    // cache rather than discarding it. Connection/auth errors surface on scan.
+    return session === scanEpoch;
+  }
+  if (session !== scanEpoch) return true;
+  // Incomplete listings cannot disprove equality. A previously complete cache
+  // can still be checked against everything the remote returned.
+  if (skippedDirs > 0) return true;
+  if (cached.some((song) => !song.remoteVersion)) return false;
+  const key = (song: SongInit): string => `${song.path}\n${song.size}\n${song.remoteVersion}`;
+  const left = cached.map(key).sort();
+  const right = remote.map(key).sort();
+  if (left.length !== right.length || remoteTruncated !== cachedTruncated) return false;
+  for (let i = 0; i < left.length; i += 1) if (left[i] !== right[i]) return false;
+  return true;
+}
+
 async function flatLoad(args: Record<string, JsonValue>): Promise<JsonValue> {
   const ctx = requireContext();
   const library = libraryFromArgs(args);
   if (!library) return { error: 'no-library', message: '请先在设置中添加 WebDAV 库' };
   if (!library.serverUrl) return { error: 'no-server', message: '该库尚未配置服务器地址' };
   if (!argBoolean(args, 'force')) {
+    const session = scanEpoch;
+    let cachedSongs: SongInit[] | null = null;
+    let cachedTruncated = false;
     const memory = flatSongs.get(library.id);
-    if (memory)
-      return { ready: true, count: memory.length, truncated: truncatedIds.has(library.id) };
-    const cached = await readFlatSongsSafe(ctx, library);
-    if (cached) {
-      flatSongs.set(library.id, cached.songs);
-      if (cached.truncated) truncatedIds.add(library.id);
-      else truncatedIds.delete(library.id);
-      return { ready: true, count: cached.songs.length, truncated: cached.truncated };
+    if (memory) {
+      cachedSongs = memory;
+      cachedTruncated = truncatedIds.has(library.id);
+    } else {
+      const cached = await readFlatSongsSafe(ctx, library);
+      if (cached) {
+        cachedSongs = cached.songs;
+        cachedTruncated = cached.truncated;
+      }
+    }
+    if (cachedSongs) {
+      const matches = await remoteCacheMatches(ctx, library, cachedSongs, cachedTruncated);
+      if (session !== scanEpoch) return { ready: false, count: 0, truncated: false };
+      if (matches) {
+        flatSongs.set(library.id, cachedSongs);
+        if (cachedTruncated) truncatedIds.add(library.id);
+        else truncatedIds.delete(library.id);
+        return { ready: true, count: cachedSongs.length, truncated: cachedTruncated };
+      }
+      // Fall through to a full rescan when ETag / mtime / size / membership
+      // or another remote version signal says the cached listing is stale.
+    } else if (session !== scanEpoch) {
+      return { ready: false, count: 0, truncated: false };
+    }
+    if (scanJob) {
+      if (scanJob.libraryId === library.id) return { started: true, already: true };
+      return { started: false, busy: true, message: '已有扫描任务正在进行' };
     }
   }
   if (scanJob) {
@@ -886,9 +1089,29 @@ async function flatClear(args: Record<string, JsonValue>): Promise<JsonValue> {
   // every persisted cache (scan chunks, enrichment records, online lyrics).
   const requested = argString(args, 'libraryId');
   const flatIds = requested ? [requested] : settings.libraries.map((library) => library.id);
-  flatSongs.clear();
-  truncatedIds.clear();
-  dirCovers.clear();
+  // Cancel in-flight scan / enrichment / lyric work; invalidate + clear
+  // epochs prevent stale results from writing back after this clear.
+  scanEpoch += 1;
+  if (scanJob) {
+    requestScanAbort(scanJob);
+    scanJob = null;
+  }
+  enricher?.clearSessionCaches();
+  if (lyricEngine) lyricEngine.invalidate();
+  else clearLyricCache();
+  if (requested) {
+    flatSongs.delete(requested);
+    truncatedIds.delete(requested);
+    const prefix = `${requested}\n`;
+    for (const key of [...dirCovers.keys()]) {
+      if (key.slice(0, prefix.length) === prefix) dirCovers.delete(key);
+    }
+  } else {
+    flatSongs.clear();
+    truncatedIds.clear();
+    dirCovers.clear();
+  }
+  lastFlatScan = null;
   let flats = 0;
   for (const libraryId of flatIds) {
     try {
@@ -898,10 +1121,10 @@ async function flatClear(args: Record<string, JsonValue>): Promise<JsonValue> {
       // Best-effort.
     }
   }
-  const enrichments = await clearEnrichStore(ctx);
-  if (lyricEngine) lyricEngine.invalidate();
-  else clearLyricCache();
-  const lyrics = await clearLyricStore(ctx);
+  const enrichments = await clearEnrichStore(ctx, requested || undefined);
+  const lyrics = await clearLyricStore(ctx, requested || undefined);
+  cacheClearedRevision += 1;
+  publishState();
   return { ok: true, flats, enrichments, lyrics };
 }
 
@@ -1009,10 +1232,15 @@ async function enrichSong(
   const instance = enricher;
   if (!instance) return null;
   const source = enrichSource();
+  const storeEpoch = enrichStoreEpoch;
   // A previous play in this source mode already resolved this song: answer
   // from the store and skip tag + Kugou round trips entirely.
   const persisted = await readPersistedEnrichment(ctx, song.id, source);
-  if (persisted) return persisted;
+  if (storeEpoch !== enrichStoreEpoch) return null;
+  if (persisted) {
+    notifyEnrichmentPersisted(song.id);
+    return persisted;
+  }
   const enrichment = await raceTimeout(
     ctx,
     instance.enrichTrack(endpointOf(library), song, { title: '', artist: '' }),
@@ -1024,7 +1252,9 @@ async function enrichSong(
   // Source changed while tag/Kugou work was in flight; discard a result
   // produced under the other merge rules.
   if (source !== enrichSource()) return null;
-  if (enrichment) queuePersistEnrichment(ctx, song.id, enrichment, source);
+  if (storeEpoch !== enrichStoreEpoch) return null;
+  if (enrichment)
+    queuePersistEnrichment(ctx, song.id, enrichment, source, song.libraryId, song.path);
   return enrichment;
 }
 
@@ -1195,13 +1425,24 @@ async function settingsGet(): Promise<JsonValue> {
   return settingsToValue(settings);
 }
 
+function cacheServerUrl(value: string): string {
+  if (!value || !value.trim()) return '';
+  try {
+    return normalizeServerUrl(value);
+  } catch (error) {
+    // Preserve an invalid legacy value for comparison; persistSettings rejects
+    // replacement invalid values before any caches are committed.
+    return value.trim();
+  }
+}
+
 /** Identity of the library set the in-memory caches depend on: id plus the
  * coordinates the flat cache validates against. */
 function cacheSignature(value: WebdavSettings): string {
   return value.libraries
     .map(
       (library) =>
-        `${library.id}|${normalizeServerUrl(library.serverUrl)}|${normalizeDir(
+        `${library.id}|${cacheServerUrl(library.serverUrl)}|${normalizeDir(
           library.rootPath || '/',
         )}`,
     )
@@ -1236,43 +1477,88 @@ async function purgeRemovedLibraries(
   }
 }
 
+function credentialsSignature(value: WebdavSettings): string {
+  return value.libraries
+    .map((library) => `${library.id}\n${library.username ?? ''}\n${library.password ?? ''}`)
+    .sort()
+    .join('\n');
+}
+
 async function persistSettings(next: WebdavSettings, previous: WebdavSettings): Promise<void> {
   const ctx = requireContext();
+  // Reject malformed server addresses, embedded credentials, query strings,
+  // fragments, NULs and unsupported schemes before persisting anything.
+  for (const library of next.libraries) {
+    if (library.serverUrl && library.serverUrl.trim()) normalizeServerUrl(library.serverUrl);
+  }
   await awaitOperation(ctx.io.writeValue(SETTINGS_KEY, settingsToValue(next)));
   // Only commit to memory after the write succeeded: a failed persist must
   // not leave disk and memory disagreeing about the library list.
   settings = next;
   settingsRevision += 1;
-  if (previous.coverLyricSource !== next.coverLyricSource) {
+  const sourceChanged = previous.coverLyricSource !== next.coverLyricSource;
+  const cacheChanged = cacheSignature(previous) !== cacheSignature(next);
+  const credentialsChanged = credentialsSignature(previous) !== credentialsSignature(next);
+  const invalidated = sourceChanged || cacheChanged || credentialsChanged;
+  const scanInvalidated = cacheChanged || credentialsChanged;
+  if (invalidated) {
+    scanEpoch += 1;
+    if (scanJob) {
+      requestScanAbort(scanJob);
+      scanJob = null;
+    }
+    enricher?.clearSessionCaches();
+    lyricEngine?.invalidate();
+  }
+  if (invalidated) {
     await clearEnrichStore(ctx);
   }
-  if (cacheSignature(previous) !== cacheSignature(next)) {
+  if (invalidated) {
+    await clearLyricStore(ctx);
+  }
+  if (scanInvalidated) {
     flatSongs.clear();
     dirCovers.clear();
     truncatedIds.clear();
+    const ids = new Set<string>();
+    for (const library of previous.libraries) ids.add(library.id);
+    for (const library of next.libraries) ids.add(library.id);
+    for (const libraryId of ids) {
+      try {
+        await clearFlatCache(ctx, libraryId);
+      } catch (error) {
+        // Best-effort persisted-cache invalidation.
+      }
+    }
   }
+  if (invalidated) cacheClearedRevision += 1;
   await purgeRemovedLibraries(ctx, previous, next);
   publishState();
 }
 
 async function settingsPatch(args: Record<string, JsonValue>): Promise<JsonValue> {
   const previous = settings;
-  // A malformed or unloaded draft must never wipe the library list: the
-  // libraries block is applied only when it arrives as a real array. A page
-  // whose settings.get failed sends no libraries at all — that patch keeps
-  // the stored list instead of writing an empty one.
-  const hasLibraries = !!args && Array.isArray(args.libraries);
-  if (!hasLibraries) {
-    const merged: WebdavSettings = { ...settings };
-    if (args && typeof args.coverLyricSource === 'string') {
-      merged.coverLyricSource = args.coverLyricSource === 'kugou' ? 'kugou' : 'embedded';
+  try {
+    // A malformed or unloaded draft must never wipe the library list: the
+    // libraries block is applied only when it arrives as a real array. A page
+    // whose settings.get failed sends no libraries at all — that patch keeps
+    // the stored list instead of writing an empty one.
+    const hasLibraries = !!args && Array.isArray(args.libraries);
+    if (!hasLibraries) {
+      const merged: WebdavSettings = { ...settings };
+      if (args && typeof args.coverLyricSource === 'string') {
+        merged.coverLyricSource = args.coverLyricSource === 'kugou' ? 'kugou' : 'embedded';
+      }
+      await persistSettings(merged, previous);
+      return { ok: true, libraries: merged.libraries.length };
     }
-    await persistSettings(merged, previous);
-    return { ok: true, libraries: merged.libraries.length };
+    const next = normalizeSettings(args);
+    await persistSettings(next, previous);
+    return { ok: true, libraries: next.libraries.length };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, message: redactUrlCredentials(message) };
   }
-  const next = normalizeSettings(args);
-  await persistSettings(next, previous);
-  return { ok: true, libraries: next.libraries.length };
 }
 
 async function settingsReset(): Promise<JsonValue> {
@@ -1444,6 +1730,7 @@ export async function deactivate(): Promise<void> {
   truncatedIds = new Set();
   dirCovers = new Map();
   lastFlatScan = null;
+  pendingCoveredIds = [];
   context = null;
   settings = normalizeSettings(undefined);
 }

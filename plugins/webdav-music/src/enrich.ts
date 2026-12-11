@@ -35,6 +35,10 @@ export interface EnrichmentModeSource {
   coverLyricSource: () => string;
 }
 
+interface CancelableOperation {
+  cancel(): void;
+}
+
 export interface Enricher {
   readTags(
     libraryId: string,
@@ -54,6 +58,8 @@ export interface Enricher {
     },
     fallback: { title?: string; artist?: string },
   ): Promise<TrackEnrichment>;
+  /** Cancel in-flight reads and drop session metadata/caches. */
+  clearSessionCaches(): void;
   dispose(): void;
 }
 
@@ -62,6 +68,8 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
   const tagsInFlight = new Map<string, Promise<AudioTags | null>>();
   const coverCache = new Map<string, string>();
   const kugouCache = new Map<string, TrackEnrichment | null>();
+  const activeReadOperations = new Set<CancelableOperation>();
+  const activeKugouOperations = new Set<CancelableOperation>();
   // Session algebra: dispose() bumps the epoch, and every continuation that
   // settles after a dispose checks it — otherwise an in-flight read would
   // write back into the cleared caches and "resurrect" state the host
@@ -90,10 +98,11 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
     const existing = tagsInFlight.get(key);
     if (existing) return existing;
     const session = epoch;
+    let operation: CancelableOperation | null = null;
     const promise = (async () => {
       let disarm: (() => void) | null = null;
       try {
-        const operation = readRangeRequest(
+        const createdOperation = readRangeRequest(
           context.net,
           endpoint,
           path,
@@ -101,9 +110,11 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
           HEAD_READ_LIMIT - 1,
           HEAD_TIMEOUT_MS,
         );
-        if (onOperation) onOperation(operation);
-        disarm = cancelOperationAfter(context, operation, HEAD_TIMEOUT_MS);
-        const response = await awaitOperation(operation);
+        operation = createdOperation;
+        if (onOperation) onOperation(createdOperation);
+        activeReadOperations.add(createdOperation);
+        disarm = cancelOperationAfter(context, createdOperation, HEAD_TIMEOUT_MS);
+        const response = await awaitOperation(createdOperation);
         if (epoch !== session) return null;
         if (response.status !== 200 && response.status !== 206) return null;
         const buffer = asArrayBuffer(response.data);
@@ -123,10 +134,14 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
         return null;
       } finally {
         if (disarm) disarm();
-        tagsInFlight.delete(key);
+        if (operation) activeReadOperations.delete(operation);
       }
     })();
     tagsInFlight.set(key, promise);
+    const cleanup = () => {
+      if (tagsInFlight.get(key) === promise) tagsInFlight.delete(key);
+    };
+    promise.then(cleanup, cleanup);
     return promise;
   }
 
@@ -198,12 +213,14 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
         page: 1,
         pageSize: 3,
       });
+      activeKugouOperations.add(operation);
       const disarm = cancelOperationAfter(context, operation, KUGOU_TIMEOUT_MS);
       let response;
       try {
         response = await raceTimeout(context, awaitOperation(operation), KUGOU_TIMEOUT_MS + 250);
       } finally {
         disarm();
+        activeKugouOperations.delete(operation);
       }
       if (epoch !== session) return null;
       let match: KugouDto_domain_SearchSong | null = null;
@@ -318,15 +335,33 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
     return { title, artist, album, cover, durationMs };
   }
 
+  function cancelOperations(operations: Set<CancelableOperation>): void {
+    for (const operation of operations) {
+      try {
+        operation.cancel();
+      } catch (error) {
+        // Operation already reached a terminal state.
+      }
+    }
+    operations.clear();
+  }
+
+  function clearSessionCaches(): void {
+    epoch += 1;
+    cancelOperations(activeReadOperations);
+    cancelOperations(activeKugouOperations);
+    tagsCache.clear();
+    tagsInFlight.clear();
+    coverCache.clear();
+    kugouCache.clear();
+  }
+
   return {
     readTags,
     enrichTrack,
+    clearSessionCaches,
     dispose() {
-      epoch += 1;
-      tagsCache.clear();
-      tagsInFlight.clear();
-      coverCache.clear();
-      kugouCache.clear();
+      clearSessionCaches();
     },
   };
 }

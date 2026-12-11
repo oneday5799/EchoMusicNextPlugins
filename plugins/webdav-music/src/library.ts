@@ -17,6 +17,7 @@ export const AUDIO_EXTENSIONS = [
   'opus',
   'aiff',
   'alac',
+  'wv',
   'dsf',
   'dff',
 ];
@@ -112,6 +113,8 @@ export interface SongInit {
   /** Known duration in milliseconds; 0 means the remote tag did not reveal it. */
   durationMs: number;
   size: number;
+  /** Server version signal (ETag / mtime / content length) for cache checks. */
+  remoteVersion: string;
 }
 
 /** Immediate parent folder of a server path; '' when the file sits at the
@@ -130,6 +133,7 @@ export function songFromEntry(input: {
   path: string;
   name: string;
   size: number;
+  remoteVersion?: string;
 }): SongInit {
   const id = makeSongId(input.libraryId, input.path);
   const parsed = parseTitleArtist(input.name);
@@ -143,6 +147,7 @@ export function songFromEntry(input: {
     album: parentFolderName(input.path),
     durationMs: 0,
     size: input.size,
+    remoteVersion: input.remoteVersion ?? '',
   };
 }
 
@@ -155,9 +160,8 @@ export interface QueueTrackExtras {
 }
 
 /** The host queue validator caps a track's cover string at 16384 chars
- * (EchoPluginPlaylist::parse) and stays silent beyond that, so oversized
- * embedded art must be withheld from queue payloads instead of submitting
- * it and failing the whole call. */
+ * (EchoPluginPlaylist::parse); we stay a safe margin below it and withhold
+ * oversized embedded art instead of failing the whole queue call. */
 export const QUEUE_COVER_LIMIT = 16000;
 
 /** Same validator caps title/artist/album at 1024 chars each — a longer
@@ -242,5 +246,6 @@ export function expandCompactSong(value: JsonValue): SongInit | null {
     durationMs:
       typeof durationMs === 'number' && isFinite(durationMs) && durationMs >= 0 ? durationMs : 0,
     size: typeof size === 'number' && isFinite(size) && size >= 0 ? size : 0,
+    remoteVersion: '',
   };
 }

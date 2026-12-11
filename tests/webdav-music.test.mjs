@@ -24,6 +24,9 @@ import {
   normalizeServerUrl,
   parentPath,
   parsePropfind,
+  propfindResponseOk,
+  propfindStatusOk,
+  redactUrlCredentials,
 } from '../plugins/webdav-music/src/webdav.ts';
 import { md5Hex } from '../plugins/webdav-music/src/md5.ts';
 import { coverDataUrl, parseAudioTags } from '../plugins/webdav-music/src/tags.ts';
@@ -182,6 +185,36 @@ test('normalizeDir 与 normalizeServerUrl 规整', () => {
   assert.equal(normalizeServerUrl('http://x//'), 'http://x');
 });
 
+test('normalizeServerUrl 拒绝无效地址、内嵌凭据、查询与片段', () => {
+  const invalid = [
+    'not a url',
+    'http://',
+    'http:///music',
+    'http://x/\u0000music',
+    'http://x/\nmusic',
+    'http://x/?token=a',
+    'http://x/?',
+    'http://x/#frag',
+    'http://x/#',
+    'http://user@x/music',
+    'http://user:secret@x/music',
+    'ftp://x/music',
+    'file:///music',
+    'javascript:alert(1)',
+  ];
+  for (const value of invalid) assert.throws(() => normalizeServerUrl(value), Error, value);
+});
+
+test('redactUrlCredentials 清除 URL userinfo 但不回显密码', () => {
+  const raw = 'failed https://alice:super-secret@dav.example/music and //bob:pw@host/x';
+  const redacted = redactUrlCredentials(raw);
+  assert.ok(!redacted.includes('alice'));
+  assert.ok(!redacted.includes('super-secret'));
+  assert.ok(!redacted.includes('bob'));
+  assert.ok(!redacted.includes('pw@'));
+  assert.ok(redacted.includes('https://***@dav.example/music'));
+});
+
 test('encodePath、baseName 与 buildAuthUrl', () => {
   assert.equal(
     encodePath('/音乐/我的 歌.mp3'),
@@ -211,6 +244,71 @@ test('parsePropfind 解析目录、文件与封面', () => {
   assert.equal(parsePropfind('').length, 0);
 });
 
+test('parsePropfind 只合并成功的 propstat，忽略 404 属性', () => {
+  const xml = `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+    <d:response>
+      <d:href>/mixed/</d:href>
+      <d:propstat>
+        <d:prop><d:resourcetype/><d:displayname>mixed</d:displayname></d:prop>
+        <d:status>HTTP/1.1 200 OK</d:status>
+      </d:propstat>
+      <d:propstat>
+        <d:prop>
+          <d:resourcetype><d:collection/></d:resourcetype>
+          <d:getcontentlength>999</d:getcontentlength>
+          <d:getcontenttype>text/html</d:getcontenttype>
+          <d:getlastmodified>bad</d:getlastmodified>
+        </d:prop>
+        <d:status>HTTP/1.1 404 Not Found</d:status>
+      </d:propstat>
+    </d:response>
+    <d:response>
+      <d:href>/failed.mp3</d:href>
+      <d:propstat>
+        <d:prop><d:getcontentlength>12345</d:getcontentlength></d:prop>
+        <d:status>HTTP/1.1 999 Nope</d:status>
+      </d:propstat>
+    </d:response>
+  </d:multistatus>`;
+  const entries = parsePropfind(xml);
+  const mixed = entries.find((entry) => entry.path === '/mixed');
+  assert.ok(mixed);
+  assert.equal(mixed.isCollection, false);
+  assert.equal(mixed.contentLength, 0);
+  assert.equal(mixed.contentType, '');
+  assert.equal(mixed.lastModified, '');
+  const failed = entries.find((entry) => entry.path === '/failed.mp3');
+  assert.ok(failed);
+  assert.equal(failed.contentLength, 0);
+});
+
+test('PROPFIND 要求真实 DAV XML，并拒绝 HTML / 错误 Content-Type', () => {
+  const dav = `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>`;
+  assert.equal(propfindStatusOk(200), true);
+  assert.equal(propfindStatusOk(207), true);
+  assert.equal(propfindStatusOk(1), false);
+  assert.equal(propfindStatusOk(999), false);
+  assert.equal(propfindResponseOk({ status: 200, data: dav, headers: {} }), true);
+  assert.equal(
+    propfindResponseOk({
+      status: 200,
+      data: dav,
+      headers: { 'Content-Type': 'application/xml; charset=utf-8' },
+    }),
+    true,
+  );
+  assert.equal(propfindResponseOk({ status: 200, data: '<html>Login</html>', headers: {} }), false);
+  assert.equal(
+    propfindResponseOk({
+      status: 200,
+      data: dav,
+      headers: { 'Content-Type': 'text/html' },
+    }),
+    false,
+  );
+  assert.equal(propfindResponseOk({ status: 200, data: '', headers: {} }), false);
+});
+
 test('parseTitleArtist 与 qualityForExtension', () => {
   assert.deepEqual(parseTitleArtist('01 - Artist - Title.mp3'), {
     title: 'Title',
@@ -225,6 +323,7 @@ test('parseTitleArtist 与 qualityForExtension', () => {
 
 test('isAudioFile 与歌曲 id 稳定性', () => {
   assert.equal(isAudioFile('a.MP3'), true);
+  assert.equal(isAudioFile('a.wv'), true);
   assert.equal(isAudioFile('b.txt'), false);
   assert.equal(isAudioFile('noext'), false);
   const id = makeSongId('lib', '/a.mp3');
@@ -348,6 +447,46 @@ test('USLT 同步歌词（chi 语言描述符 + UTF-16 BOM）', () => {
   const bytes = new Uint8Array([...header, ...head, ...lyricBody]);
   const tags = parseAudioTags(bytes);
   assert.equal(tags.lyric, text);
+});
+
+test('ID3v2.4 syncsafe frame size + UTF-8 文本帧', () => {
+  function syncsafe(value) {
+    return [(value >>> 21) & 127, (value >>> 14) & 127, (value >>> 7) & 127, value & 127];
+  }
+  function frame(id, payload) {
+    const out = new Uint8Array(10 + payload.length);
+    for (let i = 0; i < 4; i++) out[i] = id.charCodeAt(i);
+    out.set(syncsafe(payload.length), 4);
+    out.set(payload, 10);
+    return out;
+  }
+  function text(textValue) {
+    const encoded = utf8Bytes(textValue);
+    const payload = new Uint8Array(1 + encoded.length);
+    payload[0] = 3;
+    payload.set(encoded, 1);
+    return payload;
+  }
+  const frames = [
+    frame('TIT2', text('ID3v2.4 标题')),
+    frame('TPE1', text('歌手')),
+    frame('TALB', text('专辑')),
+  ];
+  const total = frames.reduce((sum, item) => sum + item.length, 0);
+  const header = new Uint8Array(10);
+  header.set([0x49, 0x44, 0x33, 4, 0, 0], 0);
+  header.set(syncsafe(total), 6);
+  const bytes = new Uint8Array(10 + total);
+  bytes.set(header, 0);
+  let offset = 10;
+  for (const item of frames) {
+    bytes.set(item, offset);
+    offset += item.length;
+  }
+  const tags = parseAudioTags(bytes);
+  assert.equal(tags.title, 'ID3v2.4 标题');
+  assert.equal(tags.artist, '歌手');
+  assert.equal(tags.album, '专辑');
 });
 
 test('FLAC STREAMINFO 时长 + Vorbis 小端注释块 + 封面', () => {
