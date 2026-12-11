@@ -158,6 +158,21 @@ test('normalizeSettings 归一化服务器地址并去重', () => {
   assert.equal(fallback.coverLyricSource, 'embedded');
 });
 
+test('normalizeSettings 默认平铺视图缺省开启，显式关闭保留', () => {
+  const settings = normalizeSettings({
+    libraries: [
+      { id: 'a', serverUrl: 'https://a/' },
+      { id: 'b', serverUrl: 'https://b/', flatView: false },
+      { id: 'c', serverUrl: 'https://c/', flatView: true },
+      { id: 'd', serverUrl: 'https://d/', flatView: 'yes' },
+    ],
+  });
+  assert.equal(settings.libraries[0].flatView, true, '未存该字段的旧记录视为开启');
+  assert.equal(settings.libraries[1].flatView, false, '显式关闭不被覆盖');
+  assert.equal(settings.libraries[2].flatView, true);
+  assert.equal(settings.libraries[3].flatView, true, '非布尔值回落到默认开启');
+});
+
 test('findLibrary 与 activeLibrary 回退', () => {
   const settings = normalizeSettings({
     libraries: [

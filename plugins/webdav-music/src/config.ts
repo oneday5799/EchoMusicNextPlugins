@@ -53,7 +53,9 @@ function normalizeLibrary(value: JsonValue | undefined): WebdavLibraryConfig | n
     username: asString(record.username),
     password: asString(record.password),
     rootPath: asString(record.rootPath),
-    flatView: asBoolean(record.flatView, false),
+    // 默认平铺视图 defaults to on: a record that never stored the flag
+    // (pre-1.3 libraries) opens on the 歌曲 tab like a freshly added one.
+    flatView: asBoolean(record.flatView, true),
   };
 }
 

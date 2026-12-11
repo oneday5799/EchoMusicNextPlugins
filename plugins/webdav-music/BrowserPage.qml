@@ -212,11 +212,14 @@ Item {
             activeLibraryId = nextId;
             currentLibrary = libraryById(nextId);
             // 默认平铺视图 decides the tab the page opens on (the legacy
-            // flatMode semantics: on → 歌曲, off → start in 目录). Later
-            // setting revisions must not yank the user between tabs mid-use.
+            // flatMode semantics: on → 歌曲, off → start in 目录). It defaults
+            // to on, so only an explicit opt-out starts in 目录; a page without
+            // any library lands on 歌曲, whose empty state links to settings.
+            // Later setting revisions must not yank the user between tabs
+            // mid-use.
             if (!initialTabApplied) {
                 initialTabApplied = true;
-                viewTab = currentLibrary && currentLibrary.flatView === true ? 0 : 1;
+                viewTab = currentLibrary && currentLibrary.flatView === false ? 1 : 0;
             }
             if (reload)
                 reloadCurrent();

@@ -195,7 +195,7 @@ ColumnLayout {
             username: "",
             password: "",
             rootPath: "/",
-            flatView: false
+            flatView: true
         });
         updateDraft({
             libraries: libraries,
