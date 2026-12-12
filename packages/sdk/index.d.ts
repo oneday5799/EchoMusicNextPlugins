@@ -4518,15 +4518,27 @@ declare module 'echo:plugin-sdk' {
     readonly user_id: string;
     readonly vip_type_code: number | null;
     readonly user_type_code: number | null;
+    /** 概念版成长等级/积分，与听歌等级、会员倍率相互独立。 */
+    readonly membership_grade: number | null;
+    readonly membership_score: number | null;
+    /** 主站年费身份码（user_y_type）。 */
+    readonly annual_type_code: number | null;
     readonly deluxe_begins_at: string | null;
     readonly super_begins_at: string | null;
     readonly deluxe_expires_at: string | null;
     readonly super_expires_at: string | null;
     readonly products: KugouDto_user_vip_detail_MembershipProduct[];
+    readonly extension: Record<string, JsonValue>;
   }
   export interface KugouDto_user_vip_detail_MembershipProduct {
     readonly active: boolean | null;
     readonly active_code: number | null;
+    readonly paid: boolean | null;
+    readonly paid_code: number | null;
+    readonly year_code: number | null;
+    readonly daily_quota: number | null;
+    readonly quota_extension: Record<string, JsonValue>;
+    readonly extension: Record<string, JsonValue>;
     readonly product: string;
     readonly business: string;
     readonly begins_at: string | null;
@@ -4535,6 +4547,8 @@ declare module 'echo:plugin-sdk' {
   export interface KugouDto_user_grade_info_ListeningGrade {
     readonly user_id: string;
     readonly grade: number | null;
+    /** 服务端下发的听歌经验倍率（p_speed），1/1.5/2/2.5。 */
+    readonly listening_speed: number | null;
     readonly listening_seconds: number | null;
     readonly current_points: number | null;
     readonly grade_points: number | null;
