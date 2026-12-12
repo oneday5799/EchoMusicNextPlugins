@@ -1,0 +1,158 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import EchoMusic.PluginSdk
+import EchoMusic.Controls
+import EchoMusic.Theme
+
+// 挂在 scroll.container 上的前景装饰层：与宿主「回到顶部」同一套视觉与生命周期，
+// 位置在它正上方（right 12 / bottom 60），不与其重叠。
+Item {
+    id: owner
+
+    required property EchoPluginContext plugin
+    required property EchoUiPartRef part
+
+    readonly property var settings: plugin.ui.state
+    readonly property bool switchOn: settings.quickToBottom === true
+    readonly property real position: Number(part.state.position ?? 0)
+    readonly property bool atBottom: part.state.atBottom === true
+    // 与宿主 EchoBackToTop 一致的滚动阈值。
+    readonly property real threshold: 300
+    readonly property bool resourceActive: part.valid && part.visible && width > 0 && height > 0 && Window.window !== null && Window.window.visible && Window.window.visibility !== Window.Minimized
+    readonly property bool wanted: switchOn && resourceActive && position > threshold && !atBottom
+    readonly property bool animate: resourceActive && Theme.store.motionEnabled
+    readonly property Surface surface: body.item as Surface
+
+    function scrollToBottom(): void {
+        if (part.valid)
+            part.invoke("bottom");
+    }
+
+    function retire(): void {
+        if (!wanted)
+            body.active = false;
+    }
+
+    function sync(): void {
+        if (wanted && !body.active)
+            body.active = true;
+        else if (surface)
+            surface.sync();
+    }
+
+    onWantedChanged: sync()
+    onAnimateChanged: sync()
+    Component.onCompleted: sync()
+
+    // 未越过阈值时不创建按钮，避免每个滚动容器常驻一个隐藏控件。
+    Loader {
+        id: body
+
+        active: false
+        width: 36
+        height: 36
+        anchors.right: parent.right
+        anchors.rightMargin: 12
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 60
+        onLoaded: if (owner.surface)
+            owner.surface.sync()
+        sourceComponent: Surface {}
+    }
+
+    component Surface: Item {
+        id: surface
+
+        opacity: 0
+        enabled: owner.wanted
+
+        function sync(): void {
+            fade.stop();
+            if (owner.animate) {
+                fade.to = owner.wanted ? 1 : 0;
+                fade.start();
+            } else {
+                opacity = owner.wanted ? 1 : 0;
+                owner.retire();
+            }
+        }
+
+        NumberAnimation {
+            id: fade
+
+            target: surface
+            property: "opacity"
+            duration: Theme.fastDuration
+            easing.type: Easing.BezierSpline
+            easing.bezierCurve: owner.wanted ? Theme.easeEnter : Theme.easeExit
+            onFinished: owner.retire()
+        }
+
+        EchoIconButton {
+            id: button
+
+            objectName: "quickToBottomButton"
+            anchors.fill: parent
+            glyph: "arrow-bar-to-down"
+            text: qsTr("快速到底")
+            tooltipText: qsTr("快速到底")
+            padding: 10
+            foreground: hovered || visualFocus ? colors.text : colors.iconMain
+            Keys.onPressed: event => {
+                if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                    if (!event.isAutoRepeat)
+                        button.clicked();
+                    event.accepted = true;
+                }
+            }
+            scale: down && owner.animate ? 0.96 : 1
+            Behavior on scale {
+                enabled: owner.animate
+                NumberAnimation {
+                    duration: Theme.fastDuration
+                    easing.type: Easing.BezierSpline
+                    easing.bezierCurve: Theme.easeStandard
+                }
+            }
+            transform: Translate {
+                y: owner.animate && (button.hovered || button.visualFocus) ? 1 : 0
+                Behavior on y {
+                    enabled: owner.animate
+                    NumberAnimation {
+                        duration: Theme.fastDuration
+                        easing.type: Easing.BezierSpline
+                        easing.bezierCurve: Theme.easeStandard
+                    }
+                }
+            }
+            contentItem: EchoIcon {
+                name: button.glyph
+                color: button.foreground
+                transform: Translate {
+                    y: owner.animate && button.hovered ? 2 : 0
+                    Behavior on y {
+                        enabled: owner.animate
+                        NumberAnimation {
+                            duration: Theme.fastDuration
+                            easing.type: Easing.BezierSpline
+                            easing.bezierCurve: Theme.easeStandard
+                        }
+                    }
+                }
+            }
+            background: EchoActionBackground {
+                EchoDashedFrame {
+                    anchors.fill: parent
+                    solid: true
+                    strokeColor: button.visualFocus ? Theme.accent : Theme.withAlpha(button.colors.text, button.hovered ? 0.36 : 0.22)
+                    radius: Theme.controlRadius
+                    thickness: button.visualFocus ? 2 : 1
+                }
+                colors: button.colors
+                pressed: button.down
+                highlighted: button.hovered || button.visualFocus
+            }
+            onClicked: owner.scrollToBottom()
+        }
+    }
+}

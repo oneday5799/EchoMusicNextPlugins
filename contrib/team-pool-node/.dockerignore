@@ -1,0 +1,9 @@
+# 构建上下文只该有运行所需文件；测试与文档进镜像只会放大攻击面与体积。
+test/
+README.md
+DEPLOY.md
+Dockerfile
+.dockerignore
+compose.yaml
+.env.example
+*.md
