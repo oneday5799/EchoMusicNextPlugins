@@ -74,6 +74,16 @@
       "repo": "https://github.com/yda0412/Echo-fantasy"
     },
     {
+      "id": "github-accelerate",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/github-accelerate"
+    },
+    {
+      "id": "std-vip-gift",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/std-vip-gift"
+    },
+    {
       "id": "webdav-music",
       "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
       "path": "plugins/webdav-music"

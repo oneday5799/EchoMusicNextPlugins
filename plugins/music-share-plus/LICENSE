@@ -1,0 +1,43 @@
+音乐分享+（music-share-plus）许可与第三方声明
+
+本插件是 EchoMusic（Electron 版）插件 music-card-share 的 EchoMusicNext 移植版。
+
+1. 移植部分
+   QML 卡片模板、TypeScript 入口与导出流程为本次移植新写的代码，以 MIT
+   许可证发布，Copyright (c) 2026 Oneday5799（全文见文末）。
+
+2. 原插件
+   歌曲卡片分享（music-card-share）© xiaotian2333
+   https://github.com/EchoMusic-org/music-card-share
+   上游仓库未附带许可证文件。卡片设计、模板布局与文案源自该作品，对原作品
+   及其素材的权利归原作者所有；再发布或二次修改前请先向上游作者确认授权。
+
+3. 第三方组件与素材
+   - QR Code Generator for JavaScript © 2009 Kazuhiko Arase，MIT 许可证
+     （qml/vendor/qrcode.mjs，仅追加了 ES module 导出）。QR Code 是 DENSO
+     WAVE INCORPORATED 的注册商标。
+   - qml/assets/kugou/ 下的前景素材取自酷狗音乐官方分享卡片，相关权利归
+     酷狗所有，仅用于还原原插件中对应的卡片样式。
+
+MIT License
+
+Copyright (c) 2009 Kazuhiko Arase
+Copyright (c) 2026 Oneday5799
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

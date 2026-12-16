@@ -1,0 +1,27 @@
+{
+  "entry": "src/entry.ts",
+  "assets": ["qml", "icon.svg", "LICENSE"],
+  "modules": ["qml"],
+  "shaders": [
+    {
+      "source": "shaders/rounded-cover.frag",
+      "output": "qml/shaders/rounded-cover.frag.qsb"
+    },
+    {
+      "source": "shaders/css-filter.frag",
+      "output": "qml/shaders/css-filter.frag.qsb"
+    },
+    {
+      "source": "shaders/reflect.frag",
+      "output": "qml/shaders/reflect.frag.qsb"
+    },
+    {
+      "source": "shaders/box-shadow.frag",
+      "output": "qml/shaders/box-shadow.frag.qsb"
+    },
+    {
+      "source": "shaders/glass-panel.frag",
+      "output": "qml/shaders/glass-panel.frag.qsb"
+    }
+  ]
+}

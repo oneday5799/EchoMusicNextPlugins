@@ -1,0 +1,44 @@
+{
+  "format": "echomod",
+  "schemaVersion": 1,
+  "id": "webdav-music",
+  "name": "WebDAV 音乐",
+  "version": "1.0.0",
+  "description": "连接 WebDAV 服务器，浏览、搜索并播放网盘中的音乐文件，支持内嵌与酷狗歌词封面。",
+  "author": "Oneday5799",
+  "license": "MIT",
+  "icon": "icon.svg",
+  "kind": "qml-js",
+  "entry": "entry.mjs",
+  "requires": {
+    "hostVersion": ">=0.1.0",
+    "sdkVersion": ">=1.0.0 <2.0.0",
+    "features": [
+      "lifecycle",
+      "operations",
+      "commands",
+      "storage",
+      "net.request",
+      "playback.audioSource",
+      "playback.queues",
+      "playback.controls",
+      "lyrics.resolvers",
+      "ui.pages",
+      "ui.sidebar",
+      "ui.settings",
+      "ui.state",
+      "ui.toast",
+      "ui.dialogs",
+      "tasks.full",
+      "kugou.api",
+      "cover.themed"
+    ]
+  },
+  "capabilities": ["unrestrictedNetwork", "audioSource", "lyrics", "kugouApi", "cover"],
+  "contexts": ["main"],
+  "tags": ["WebDAV", "音源", "网盘", "歌词"],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/webdav-music-v1.0.0/webdav-music-1.0.0.echomod",
+    "sha256": "70ba7097a0bbb18638aa4133409e9cb0dacad523b63a39736a75d5d448c723c8"
+  }
+}
