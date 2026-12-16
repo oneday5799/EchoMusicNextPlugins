@@ -18,6 +18,8 @@
 命令：`share-current-card`、`select-template`、`select-share-link-style {id}`、
 `copy-link {style?}`、`short-link {hash, albumAudioId?}`、`export-image`、`export-failed`、`share-entry`。
 `copy-link` 的 `style` 可一次性覆盖格式，不改当前选中。
+资源分享（歌单/歌手/专辑）命令：`select-resource-style {id}`、`copy-resource-link {style?}`、
+`set-share-username {enabled}`（分享文案里的「EchoMusicNext用户」署名开关）。
 
 ## 分享链接识别
 

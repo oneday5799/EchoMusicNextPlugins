@@ -133,7 +133,7 @@ contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身�
 
 ## 兼容性
 
-- `requires.hostVersion: >=0.1.12`（完播经验依赖新版会员字段与 `userGradeInfo.listening_speed`；
+- `requires.hostVersion: >=0.1.13`（完播经验依赖新版会员字段与 `userGradeInfo.listening_speed`；
   速刷依赖 `playback.climax` 与 `climaxchange`），`sdkVersion: >=1.0.0 <2.0.0`。
 - 插件整体需要 `kugouApi` 能力（会员档位与 `songMv`/`videoUrl`）与 `audioSource` 能力（MV 音频解析器）；
   高潮标记本身无需额外授权。未登录时按无 VIP 计算，MV音频不可用。

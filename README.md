@@ -39,6 +39,14 @@ prepare:source 将本地包和候选发布清单写入 dist/，只更新索引�
 - [动态主题](plugins/dynamic-themes/README.md)：五款整窗主题、实时光效与分层动画，可单独构建安装包。
 - [WebDAV 备份](plugins/webdav-backup/README.md)：将应用设置、插件和插件数据保存到自己的 WebDAV 存储，接入主程序备份与恢复。
 - [GitHub 加速](plugins/github-accelerate/README.md)：每日拉取社区镜像列表并测速选优，一键复制推荐地址到宿主网络设置。
+- [音乐分享+](plugins/music-share-plus/README.md)：多种分享卡片样式；识别并分享 EchoMusicNext/EchoMusic/酷狗链接（歌曲/歌单/歌手/专辑）。
+- [本地音乐](plugins/local-music/README.md)：扫描本地文件夹音乐，读取标签、封面与歌词，侧边栏浏览播放。
+- [WebDAV 音乐](plugins/webdav-music/README.md)：连接 WebDAV 服务器，浏览、搜索并播放网盘中的音乐文件。
+- [Apple Music 风格播放页](plugins/apple-music-style/README.md)：完整播放页皮肤，双栏布局 + AMLL 风格逐字歌词流。
+- [自动组队领VIP](plugins/auto-team-vip/README.md)：码池组队协议自动领 VIP，配合 team-pool 码池服务。
+- [自动领取VIP](plugins/std-vip-gift/README.md)：自动领取酷狗概念版 VIP（复用宿主登录态）与豪华 VIP（自带标准版扫码）。
+- [妙妙小工具](plugins/miaomiao-tools/README.md)：六个互相独立的小开关（完播经验、MV 倍速等），默认关闭。
+- [自定义图标](plugins/custom-icon/README.md)：自定义窗口、托盘、快捷方式与任务栏图标。
 
 ## 许可证
 

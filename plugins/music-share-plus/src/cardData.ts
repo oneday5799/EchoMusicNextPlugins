@@ -1242,13 +1242,6 @@ export function parseKugouGenerateCommonResponse(data: unknown): string {
  */
 export type ResourceShareStyle = ShareLinkStyle;
 
-export const RESOURCE_SHARE_STYLES: readonly { id: ResourceShareStyle; name: string }[] = [
-  { id: 'echomusicnext-web', name: 'EchoMusicNext' },
-  { id: 'echomusic-web', name: 'EchoMusic' },
-  { id: KUGOU_STANDARD_STYLE, name: '酷狗标准版' },
-  { id: KUGOU_CONCEPT_STYLE, name: '酷狗概念版' },
-];
-
 function resourceWebTarget(kind: 'playlist' | 'artist' | 'album', id: string): ShareTarget {
   return { type: kind, id };
 }
