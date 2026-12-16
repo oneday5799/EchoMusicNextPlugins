@@ -88,7 +88,7 @@ generate/common 才给 `c_` 前缀的专辑短链，与真实 App 20.9.0 捕获�
 node --import ./tests/helpers/register-echo-sdk.mjs --test \
   tests/music-share-plus.test.mjs tests/music-share-plus-kugou-share.test.mjs
 npx echo-plugin build plugins/music-share-plus --out dist
-npx echo-plugin validate dist/music-share-plus-1.0.5.echomod
+npx echo-plugin validate dist/music-share-plus-1.0.6.echomod
 ```
 
 Shader：5 个 `.frag` → `.qsb`；QML `SplitButton`；`Theme.floating`。见 `AGENTS.md`（根）。

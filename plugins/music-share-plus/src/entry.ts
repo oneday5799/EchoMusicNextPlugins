@@ -66,7 +66,7 @@ export { awaitOperation } from 'echo:plugin-sdk';
 export { captureLayout, captureLayoutAt, exportRatio } from './cardData.ts';
 
 // 与 manifest.version 同步（宿主上下文不暴露 manifest）
-const PLUGIN_VERSION = '1.0.5';
+const PLUGIN_VERSION = '1.0.6';
 /** 宿主剪贴板图片上限 */
 const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
 /** 播放队列可能很长，按页查找 */

@@ -1,4 +1,9 @@
-import { awaitOperation, type EchoPluginContext, type ShareTarget } from 'echo:plugin-sdk';
+import {
+  awaitOperation,
+  type EchoPluginContext,
+  type EchoPluginRegistration,
+  type ShareTarget,
+} from 'echo:plugin-sdk';
 import { normalizeHash, positiveIntegerString } from './cardData.ts';
 
 interface KugouUrlQuery {
@@ -34,7 +39,7 @@ const URL_CANDIDATE_RE = /https?:\/\/[^\s<>"'`]+/gi;
 const KUGOU_T1_URL_RE = /https:\/\/t1\.kugou\.com\/[0-9A-Za-z]{4,32}/gi;
 const TRAILING_URL_PUNCTUATION = [')', ']', '}', '>', '，', '。', '！', '？', '；', ';', ','];
 
-type KugouShareIo = Pick<EchoPluginContext, 'net'>;
+type KugouShareIo = Pick<EchoPluginContext, 'net' | 'kugou' | 'setTimer'>;
 
 type KugouQuery = Record<string, string>;
 
@@ -330,13 +335,7 @@ function parseMKugouZlist(url: KugouUrl): ShareTarget | null {
   return listId ? { type: 'playlist', id: listId } : null;
 }
 
-/**
- * 服务端解析后的歌单落地页（m.kugou.com/songlist/gcid_<id>/）。
- * songlist 短链 302 到这里：路径里的 gcid_<…> 是短码 encode_gic（带前缀），不是 global_collection_id；
- * 落地页 global_collection_id 字段为空，src_cid 参数也不被 get_list_info 接受。
- * 这类 web 分享歌单在公开歌单库里没有 global_collection_id 记录，只能用 specialid 查。
- * 需要抓落地页 HTML，从 $output JSON 里取 specialid 作为 playlist id。
- */
+/** 歌单落地页路径是编码 ID，需先取公开编号和创建者，再查询正式集合 ID。 */
 function parseMKugouSonglistLandingUrl(url: KugouUrl): KugouUrl | null {
   if (url.hostname.toLowerCase() !== 'm.kugou.com') return null;
   const match = /^\/songlist\/([^/]+)\/?$/i.exec(url.pathname);
@@ -355,12 +354,11 @@ function extractLandingPlaylistIdentity(body: string): LandingPlaylistIdentity |
   const output = extractBalancedJson(body, /\$output\s*=/i, '{') as {
     info?: { listinfo?: { specialid?: unknown; list_create_userid?: unknown } };
   } | null;
-  const specialid = output?.info?.listinfo?.specialid;
-  if (typeof specialid !== 'number' || specialid <= 0) return null;
-  const userId = output?.info?.listinfo?.list_create_userid;
+  const specialId = positiveIntegerString(output?.info?.listinfo?.specialid);
+  if (!specialId) return null;
   return {
-    specialId: String(specialid),
-    userId: typeof userId === 'number' && userId > 0 ? String(userId) : '',
+    specialId,
+    userId: positiveIntegerString(output?.info?.listinfo?.list_create_userid),
   };
 }
 
@@ -376,6 +374,52 @@ function landingTarget(identity: LandingPlaylistIdentity): ShareTarget {
     : { type: 'playlist', id: identity.specialId };
 }
 
+async function resolveLandingPlaylist(
+  identity: LandingPlaylistIdentity,
+  io: KugouShareIo | null,
+  deadline: number,
+): Promise<ShareTarget> {
+  const fallback = landingTarget(identity);
+  if (!io || !identity.userId || kugouTimeoutFor(deadline) <= 0) return fallback;
+  let timer: EchoPluginRegistration | null = null;
+  try {
+    const operation = io.kugou.request('playlistDetails', {
+      creatorId: identity.userId,
+      specialId: identity.specialId,
+    });
+    if (operation.state < 2) {
+      timer = io.setTimer('kugou-playlist-identity', kugouTimeoutFor(deadline), false, () =>
+        operation.cancel(),
+      );
+      if (!timer) {
+        operation.cancel();
+        return fallback;
+      }
+    }
+    const details = await awaitOperation(operation);
+    const detail = details.find(
+      (item) =>
+        positiveIntegerString(item.public_id) === identity.specialId &&
+        (!item.creator_id || positiveIntegerString(item.creator_id) === identity.userId),
+    );
+    if (!detail) return fallback;
+    const globalId = [trim(detail.global_id), trim(detail.creator_global_id)].find((id) =>
+      id.startsWith('collection_'),
+    );
+    if (globalId) return { type: 'playlist', id: globalId };
+    const creatorId = positiveIntegerString(detail.creator_id);
+    const creatorListId = positiveIntegerString(detail.creator_list_id);
+    // specialid is public; collection_ uses the creator's list id instead.
+    return creatorId && creatorListId
+      ? { type: 'playlist', id: `collection_3_${creatorId}_${creatorListId}_0` }
+      : fallback;
+  } catch {
+    return fallback;
+  } finally {
+    timer?.dispose();
+  }
+}
+
 async function resolveMKugouSonglistLanding(
   url: KugouUrl,
   io: KugouShareIo | null,
@@ -384,7 +428,7 @@ async function resolveMKugouSonglistLanding(
   const response = await fetchKugouText(io, url, kugouTimeoutFor(deadline));
   if (!response) return null;
   const identity = extractLandingPlaylistIdentity(response.body);
-  return identity ? landingTarget(identity) : null;
+  return identity ? resolveLandingPlaylist(identity, io, deadline) : null;
 }
 
 /** 标准版专辑分享 chain 落地页（m.kugou.com/share/album.html?chain=<chain>）。 */
@@ -538,7 +582,7 @@ async function resolveKugouConceptT1(
   if (direct) return direct;
   if (parseMKugouSonglistLandingUrl(finalUrl)) {
     const identity = extractLandingPlaylistIdentity(response.body);
-    return identity ? landingTarget(identity) : null;
+    return identity ? resolveLandingPlaylist(identity, io, deadline) : null;
   }
   return null;
 }
@@ -556,7 +600,7 @@ async function resolveKugouUrl(
     parseMKugouSonglistOrSinger(url) ?? parseMKugouZlist(url) ?? parseKugouConceptActivity(url);
   if (resource) return resource;
 
-  // songlist 落地页：global_collection_id 为空，需抓页面取 specialid
+  // songlist 落地页：先取 specialid，再查询正式集合 ID。
   const landing = parseMKugouSonglistLandingUrl(url);
   if (landing) return resolveMKugouSonglistLanding(landing, io, deadline);
 

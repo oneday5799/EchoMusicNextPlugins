@@ -19,6 +19,7 @@ function ioWith(respond, requests = []) {
         return operation(respond(options));
       },
     },
+    kugou: { request: () => operation([]) },
   };
 }
 
@@ -114,6 +115,199 @@ test('Kugou standard recognizes www.kugou share pages and dataFromSmarty hash + 
       path,
     );
   }
+});
+
+const STANDARD_PLAYLIST_URL =
+  'https://m.kugou.com/songlist/gcid_3zb7tta9zqz087/?src_cid=3zb7tta9zqz087&uid=589524259&chl=message&iszlist=1';
+const STANDARD_PLAYLIST_TEXT =
+  '发现一个很不错的歌单哦《天依呀｜洛水天依 华夏风韵》你也来听听吧!（来自 @酷狗音乐 海量曲库，极致音质）' +
+  STANDARD_PLAYLIST_URL;
+const PLAYLIST_GLOBAL_ID = 'collection_3_589524259_26_0';
+const PLAYLIST_LANDING_HTML =
+  '<script>window.$output = ' +
+  JSON.stringify({
+    encode_gic: 'gcid_3zb7tta9zqz087',
+    info: {
+      listinfo: {
+        global_collection_id: '',
+        specialid: 8266680,
+        list_create_userid: 589524259,
+        count: 269,
+      },
+    },
+  }) +
+  ';</script>';
+
+function playlistIo(detail, requests = [], metadataCalls = []) {
+  const io = ioWith((options) => response(options.url, PLAYLIST_LANDING_HTML), requests);
+  io.kugou.request = (name, args) => {
+    metadataCalls.push({ name, args });
+    return operation(detail);
+  };
+  return io;
+}
+
+test('standard APP playlist resolves the public specialid into a routable collection id', async () => {
+  const requests = [];
+  const metadataCalls = [];
+  const io = playlistIo(
+    [
+      {
+        public_id: '8266680',
+        global_id: '',
+        creator_global_id: '',
+        creator_id: '589524259',
+        creator_list_id: '26',
+      },
+    ],
+    requests,
+    metadataCalls,
+  );
+  assert.deepEqual(await resolveKugouShare(STANDARD_PLAYLIST_TEXT, io), {
+    type: 'playlist',
+    id: PLAYLIST_GLOBAL_ID,
+  });
+  assert.equal(requests.length, 1);
+  assert.deepEqual(metadataCalls, [
+    { name: 'playlistDetails', args: { creatorId: '589524259', specialId: '8266680' } },
+  ]);
+});
+
+test('standard APP playlist prefers the confirmed global identity over creator-list fallback', async () => {
+  for (const detail of [
+    { global_id: ' ' + PLAYLIST_GLOBAL_ID + ' ', creator_global_id: 'collection_other' },
+    { global_id: '', creator_global_id: PLAYLIST_GLOBAL_ID },
+  ]) {
+    const io = playlistIo([{ public_id: '8266680', creator_id: '589524259', ...detail }]);
+    assert.deepEqual(await resolveKugouShare(STANDARD_PLAYLIST_URL, io), {
+      type: 'playlist',
+      id: PLAYLIST_GLOBAL_ID,
+    });
+  }
+});
+
+test('non-collection global ids do not hide a routable creator collection', async () => {
+  for (const detail of [
+    { global_id: 'gcid_3zb7tta9zqz087', creator_global_id: PLAYLIST_GLOBAL_ID },
+    { global_id: '8266680', creator_id: '589524259', creator_list_id: '26' },
+  ]) {
+    assert.deepEqual(
+      await resolveKugouShare(
+        STANDARD_PLAYLIST_URL,
+        playlistIo([{ public_id: '8266680', ...detail }]),
+      ),
+      { type: 'playlist', id: PLAYLIST_GLOBAL_ID },
+    );
+  }
+});
+
+test('slow playlist metadata is canceled within the remaining resolver budget', async () => {
+  const listeners = new Set();
+  let canceled = false;
+  let disposed = false;
+  let timeout;
+  let interval;
+  const pending = {
+    state: 1,
+    result: null,
+    completed: {
+      connect: (callback) => listeners.add(callback),
+      disconnect: (callback) => listeners.delete(callback),
+    },
+    cancel() {
+      canceled = true;
+      this.state = 4;
+      this.errorMessage = 'canceled';
+      for (const callback of [...listeners]) callback();
+    },
+  };
+  const io = playlistIo([]);
+  io.kugou.request = () => pending;
+  io.setTimer = (_id, intervalMs, repeat, callback) => {
+    assert.equal(repeat, false);
+    interval = intervalMs;
+    timeout = callback;
+    return {
+      dispose: () => {
+        disposed = true;
+      },
+    };
+  };
+  const resolution = resolveKugouShare(STANDARD_PLAYLIST_URL, io);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(typeof timeout, 'function', 'metadata requests must have a deadline');
+  assert.ok(interval > 0 && interval <= 8000);
+  timeout();
+  assert.deepEqual(await resolution, {
+    type: 'playlist',
+    id: '8266680',
+    query: { userid: '589524259', specialid: '8266680' },
+  });
+  assert.equal(canceled, true);
+  assert.equal(disposed, true);
+  assert.equal(listeners.size, 0);
+});
+
+test('t1 playlist redirects use the same collection lookup without refetching the landing page', async () => {
+  const requests = [];
+  const io = playlistIo([{ public_id: '8266680', global_id: PLAYLIST_GLOBAL_ID }], requests);
+  io.net.request = (options) => {
+    requests.push(options);
+    return operation(response(STANDARD_PLAYLIST_URL, PLAYLIST_LANDING_HTML));
+  };
+  assert.deepEqual(await resolveKugouShare(`https://t1.kugou.com/${T1}`, io), {
+    type: 'playlist',
+    id: PLAYLIST_GLOBAL_ID,
+  });
+  assert.equal(requests.length, 1);
+});
+
+test('playlist landing identifiers accept decimal strings but reject invalid specialids', async () => {
+  const io = playlistIo([{ public_id: '8266680', global_id: PLAYLIST_GLOBAL_ID }]);
+  io.net.request = (options) =>
+    operation(
+      response(
+        options.url,
+        '<script>window.$output = {"info":{"listinfo":{"specialid":"8266680","list_create_userid":"589524259"}}};</script>',
+      ),
+    );
+  assert.deepEqual(await resolveKugouShare(STANDARD_PLAYLIST_URL, io), {
+    type: 'playlist',
+    id: PLAYLIST_GLOBAL_ID,
+  });
+  for (const specialid of [0, -1, 1.5, 'invalid', '8266680x']) {
+    io.net.request = (options) =>
+      operation(
+        response(
+          options.url,
+          'window.$output = ' +
+            JSON.stringify({ info: { listinfo: { specialid, list_create_userid: 589524259 } } }) +
+            ';',
+        ),
+      );
+    assert.equal(await resolveKugouShare(STANDARD_PLAYLIST_URL, io), null, String(specialid));
+  }
+});
+
+test('playlist metadata failures or mismatched records retain the public-id fallback', async () => {
+  const fallback = {
+    type: 'playlist',
+    id: '8266680',
+    query: { userid: '589524259', specialid: '8266680' },
+  };
+  for (const detail of [
+    [],
+    [{ public_id: '999', global_id: 'collection_wrong' }],
+    [{ public_id: '8266680', creator_id: '999', creator_list_id: '26' }],
+    [{ public_id: '8266680', creator_id: '589524259', creator_list_id: 'invalid' }],
+  ]) {
+    assert.deepEqual(await resolveKugouShare(STANDARD_PLAYLIST_URL, playlistIo(detail)), fallback);
+  }
+  const io = playlistIo([]);
+  io.kugou.request = () => {
+    throw new Error('metadata offline');
+  };
+  assert.deepEqual(await resolveKugouShare(STANDARD_PLAYLIST_URL, io), fallback);
 });
 
 test('Kugou concept recognizes concept h5 hash + optional album ids', async () => {
