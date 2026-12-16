@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
 import test from 'node:test';
 import {
   ANNUAL_THRESHOLD_DAYS,
@@ -604,4 +605,22 @@ test('usable MV URLs keep http(s) only, primary first and deduped', () => {
     usableMvUrls({ url: 'https://a/1', backup_urls: { 0: 'https://b/2', length: 1 } }),
     ['https://a/1', 'https://b/2'],
   );
+});
+
+test('plugin QML stays on QtQuick.Controls.Basic like the host deployment', async () => {
+  // 宿主发布包只部署 Basic 样式（连同 Overlay），基础 QtQuick.Controls 插件不随包分发。
+  const directory = new URL('../plugins/miaomiao-tools/qml/', import.meta.url);
+  const names = (await readdir(directory)).filter((name) => name.endsWith('.qml'));
+  assert.ok(names.includes('MvQualityInjector.qml'));
+  let checked = 0;
+  for (const name of names) {
+    const source = await readFile(new URL(name, directory), 'utf8');
+    for (const match of source.matchAll(/^import\s+([^\s]+)/gm)) {
+      const moduleName = match[1];
+      if (!moduleName.startsWith('QtQuick.Controls')) continue;
+      assert.equal(moduleName, 'QtQuick.Controls.Basic', `${name} imports ${moduleName}`);
+      checked += 1;
+    }
+  }
+  assert.ok(checked > 0);
 });

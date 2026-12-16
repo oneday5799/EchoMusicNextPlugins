@@ -1,6 +1,8 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls
+// 宿主只随包分发 QtQuick.Controls.Basic，基础 QtQuick.Controls 插件会加载失败；
+// Basic 样式同样提供 Overlay 附着属性。
+import QtQuick.Controls.Basic
 import EchoMusic.PluginSdk
 
 // 「MV音频」行注入器：宿主音质弹层（PlaybackOptionsPopup）没有插件 UI 扩展点，
