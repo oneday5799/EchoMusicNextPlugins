@@ -10,10 +10,6 @@ export const MANROPE = ['Manrope', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI']
 /** 'Noto Serif SC','Songti SC',SimSun,serif（信笺模板） */
 export const SERIF = ['Noto Serif SC', 'Songti SC', 'SimSun'];
 
-/** 原版模板的默认画布尺寸（750×1000）；各模板可以有自己的尺寸。 */
-export const CARD_WIDTH = 750;
-export const CARD_HEIGHT = 1000;
-
 /**
  * 主封面统一的解码上限。QML 图片缓存按「URL + 解码尺寸」区分条目，换尺寸会重新加载（联网封面
  * 就是重新下载），所以预览、缩略图与导出舞台共用同一个尺寸：切模板、导出都直接命中缓存。

@@ -31,9 +31,9 @@ Item {
     readonly property bool ready: loader.status === Loader.Ready && loader.item !== null
     /** 有模板源但还没就绪；占位骨架据此显隐 */
     readonly property bool loading: slot.source.toString().length > 0 && !slot.ready
-    /** 卡片画布的逻辑尺寸；模板实例化之前按默认画布占位 */
-    readonly property real cardWidth: instance ? instance.width : 750
-    readonly property real cardHeight: instance ? instance.height : 1000
+    /** 卡片画布的逻辑尺寸；模板实例化之前按统一后的 720×1146 画布占位 */
+    readonly property real cardWidth: instance ? instance.width : 720
+    readonly property real cardHeight: instance ? instance.height : 1146
     readonly property real fitScale: Math.min(width / Math.max(1, cardWidth), height / Math.max(1, cardHeight))
 
     Loader {

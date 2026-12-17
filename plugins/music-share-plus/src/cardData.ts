@@ -16,9 +16,9 @@ export interface CardTemplate {
 
 /** 卡片模板（字母序即弹窗里的排列顺序，与原版目录扫描的顺序一致）。 */
 export const CARD_TEMPLATES: readonly CardTemplate[] = [
-  { id: 'aurora', name: '氛围', file: 'cards/AuroraCard.qml', width: 750, height: 1000 },
-  { id: 'banner', name: '横幅', file: 'cards/BannerCard.qml', width: 750, height: 1000 },
-  { id: 'glass', name: '毛玻璃', file: 'cards/GlassCard.qml', width: 750, height: 1000 },
+  { id: 'aurora', name: '氛围', file: 'cards/AuroraCard.qml', width: 720, height: 1146 },
+  { id: 'banner', name: '横幅', file: 'cards/BannerCard.qml', width: 720, height: 1146 },
+  { id: 'glass', name: '毛玻璃', file: 'cards/GlassCard.qml', width: 720, height: 1146 },
   {
     id: 'kugou-album',
     name: '实体专辑',
@@ -49,9 +49,9 @@ export const CARD_TEMPLATES: readonly CardTemplate[] = [
     width: 720,
     height: 1146,
   },
-  { id: 'letter', name: '信笺', file: 'cards/LetterCard.qml', width: 750, height: 1000 },
-  { id: 'tape', name: '磁带', file: 'cards/TapeCard.qml', width: 750, height: 1000 },
-  { id: 'vinyl', name: '黑胶', file: 'cards/VinylCard.qml', width: 750, height: 1000 },
+  { id: 'letter', name: '信笺', file: 'cards/LetterCard.qml', width: 720, height: 1146 },
+  { id: 'tape', name: '磁带', file: 'cards/TapeCard.qml', width: 720, height: 1146 },
+  { id: 'vinyl', name: '黑胶', file: 'cards/VinylCard.qml', width: 720, height: 1146 },
 ];
 
 export const DEFAULT_TEMPLATE_ID = 'aurora';

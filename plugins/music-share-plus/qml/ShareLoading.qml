@@ -23,8 +23,10 @@ Item {
     readonly property int cardCount: 12
     /** 单张占位卡片的宽度；高度按 cardRatio 推出 */
     readonly property int cardWidth: 100
-    /** 占位卡片的高宽比，与模板缩略图一致 */
-    readonly property real cardRatio: 1.4
+    /** 占位卡片的高宽比，与统一画布 720×1146 的模板缩略图精确一致 */
+    readonly property real cardRatio: 1146 / 720
+    /** 主预览占位块的宽高比，与统一画布 720×1146 一致 */
+    readonly property real previewRatio: 720 / 1146
     /** 缩略图网格的列间距 */
     readonly property int cardGap: 12
     /** 一列占用的横向步长：卡片宽 + 间距，用于估算当前宽度能排几列 */
@@ -58,8 +60,8 @@ Item {
 
                 Bone {
                     anchors.centerIn: parent
-                    width: Math.min(parent.width, Math.floor(parent.height * 0.75))
-                    height: Math.round(width / 0.75)
+                    width: Math.min(parent.width, Math.floor(parent.height * root.previewRatio))
+                    height: Math.round(width / root.previewRatio)
                     boneRadius: 16
                 }
             }
@@ -128,7 +130,7 @@ Item {
         }
         Bone {
             width: Math.min(parent.width, 452)
-            height: Math.round(width / 0.75)
+            height: Math.round(width / root.previewRatio)
             boneRadius: 16
         }
         Row {

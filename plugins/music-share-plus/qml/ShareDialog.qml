@@ -38,7 +38,7 @@ Item {
     /** 主卡先 ready；缩略图下一拍再启动，不与主内容争首帧。 */
     property bool thumbsReady: false
     readonly property var template: templateOf(currentId)
-    readonly property real cardAspect: template ? template.width / Math.max(1, template.height) : 0.75
+    readonly property real cardAspect: template ? template.width / Math.max(1, template.height) : 720 / 1146
 
     // ---- 导出状态 ----
     property bool busy: false
@@ -636,7 +636,7 @@ Item {
         property bool live: true
 
         readonly property bool current: root.currentId === tile.modelData.id
-        readonly property real bodyHeight: Math.round(root.tileSize * (tile.modelData.height || 1000) / (tile.modelData.width || 750))
+        readonly property real bodyHeight: Math.round(root.tileSize * (tile.modelData.height || 1146) / (tile.modelData.width || 720))
 
         implicitWidth: root.tileSize + root.tileBorder * 2
         implicitHeight: bodyHeight + root.tileBorder * 2

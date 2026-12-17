@@ -3,32 +3,34 @@ import QtQuick
 import "../shared"
 import "../shared/Theme.mjs" as Theme
 
-// 横幅：上半封面大图 + 下半白色信息区 + 署名行，750×1000
+// 横幅：上半封面大图 + 下半白色信息区 + 署名行，720×1146
 CardBase {
     id: card
 
-    width: 750
-    height: 1000
+    width: 720
+    height: 1146
     clip: true
 
     Rectangle {
         anchors.fill: parent
         color: '#ffffff'
     }
-    // .cover：750×640 铺满顶部
+    // .cover：宽铺满，高 712 占住顶部主视觉
     CardCover {
+        id: coverView
+
         x: 0
         y: 0
-        width: 750
-        height: 640
+        width: parent.width
+        height: 712
         source: card.coverUrl
     }
     // .fade：从透明渐入白色，盖住封面底边
     Rectangle {
         x: 0
-        y: 540
-        width: 750
-        height: 110
+        y: coverView.height - 120
+        width: parent.width
+        height: 172
         gradient: Gradient {
             GradientStop {
                 position: 0
@@ -41,11 +43,11 @@ CardBase {
         }
     }
 
-    // .info：top:628px；左右内边距 64px
+    // .info：封面底边下 28px；左右内边距 60px
     Column {
-        x: 64
-        y: 628
-        width: 622
+        x: 60
+        y: coverView.height + 28
+        width: parent.width - 120
 
         CardText {
             width: parent.width
@@ -72,59 +74,67 @@ CardBase {
             pixelSize: 23
             color: '#a2a5b0'
         }
-        // .sign：margin-top:52px；padding-top:32px；顶部 1px 分隔线；两端对齐
-        Item {
-            width: parent.width
-            height: 52 + 1 + 32 + signRow.height
+    }
 
-            Rectangle {
+    // .sign：锚在底栏上方 24px；padding-top:32px；顶部 1px 分隔线；两端对齐
+    Item {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: 60
+        anchors.rightMargin: 60
+        anchors.bottom: brandRow.top
+        anchors.bottomMargin: 24
+        height: 1 + 32 + signRow.height
+
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            y: 0
+            height: 1
+            color: '#ececf0'
+            antialiasing: true
+        }
+        Item {
+            id: signRow
+
+            anchors.left: parent.left
+            anchors.right: parent.right
+            y: 1 + 32
+            height: signText.rowHeight
+
+            CardText {
+                id: signText
+
                 anchors.left: parent.left
-                anchors.right: parent.right
-                y: 52
-                height: 1
-                color: '#ececf0'
+                text: Theme.SHARE_SOURCE
+                pixelSize: 20
+                color: '#b4b7c2'
+            }
+            // 三个子项 space-between：圆点落在两侧文字之间剩余空间的正中，而不是整行的正中
+            Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                x: signText.width + (signRow.width - signText.width - signDate.width - width) / 2
+                width: 10
+                height: 10
+                radius: 5
+                color: '#4a8cff'
                 antialiasing: true
             }
-            Item {
-                id: signRow
+            CardText {
+                id: signDate
 
-                anchors.left: parent.left
                 anchors.right: parent.right
-                y: 52 + 1 + 32
-                height: signText.rowHeight
-
-                CardText {
-                    id: signText
-
-                    anchors.left: parent.left
-                    text: Theme.SHARE_SOURCE
-                    pixelSize: 20
-                    color: '#b4b7c2'
-                }
-                // 三个子项 space-between：圆点落在两侧文字之间剩余空间的正中，而不是整行的正中
-                Rectangle {
-                    anchors.verticalCenter: parent.verticalCenter
-                    x: signText.width + (signRow.width - signText.width - signDate.width - width) / 2
-                    width: 10
-                    height: 10
-                    radius: 5
-                    color: '#4a8cff'
-                    antialiasing: true
-                }
-                CardText {
-                    id: signDate
-
-                    anchors.right: parent.right
-                    text: card.dateText
-                    pixelSize: 20
-                    color: '#b4b7c2'
-                }
+                text: card.dateText
+                pixelSize: 20
+                color: '#b4b7c2'
             }
         }
     }
 
-    // .brand：贴底的浅色底栏
+    // .brand：贴底的浅色底栏，通栏铺满
     BrandRow {
+        id: brandRow
+
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom

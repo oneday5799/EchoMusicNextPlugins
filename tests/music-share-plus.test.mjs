@@ -100,18 +100,18 @@ test('card templates expose all twelve ordered IDs, dimensions and existing QML 
   assert.deepEqual(
     CARD_TEMPLATES.map(({ id, file, width, height }) => [id, file, width, height]),
     [
-      ['aurora', 'cards/AuroraCard.qml', 750, 1000],
-      ['banner', 'cards/BannerCard.qml', 750, 1000],
-      ['glass', 'cards/GlassCard.qml', 750, 1000],
+      ['aurora', 'cards/AuroraCard.qml', 720, 1146],
+      ['banner', 'cards/BannerCard.qml', 720, 1146],
+      ['glass', 'cards/GlassCard.qml', 720, 1146],
       ['kugou-album', 'cards/KugouAlbumCard.qml', 720, 1146],
       ['kugou-camera', 'cards/KugouCameraCard.qml', 720, 1146],
       ['kugou-liquid', 'cards/KugouLiquidCard.qml', 720, 1146],
       ['kugou-nature', 'cards/KugouNatureCard.qml', 720, 1146],
       ['kugou-player', 'cards/KugouPlayerCard.qml', 720, 1146],
       ['kugou-simple', 'cards/KugouSimpleCard.qml', 720, 1146],
-      ['letter', 'cards/LetterCard.qml', 750, 1000],
-      ['tape', 'cards/TapeCard.qml', 750, 1000],
-      ['vinyl', 'cards/VinylCard.qml', 750, 1000],
+      ['letter', 'cards/LetterCard.qml', 720, 1146],
+      ['tape', 'cards/TapeCard.qml', 720, 1146],
+      ['vinyl', 'cards/VinylCard.qml', 720, 1146],
     ],
   );
   for (const template of CARD_TEMPLATES) {
@@ -1961,14 +1961,14 @@ test('exportRatio targets 2048 pixels in height and clamps enlargement to one th
   assert.equal(exportRatio(-1), 3);
 });
 
-// 每档分别列出 [逻辑宽, 逻辑高, 像素宽, 像素高]，不从待测实现生成期望值。
+// 每档列出 [DPR, 统一画布 720×1146 的 [逻辑宽, 逻辑高, 像素宽, 像素高]]，不从待测实现生成期望值。
 const CAPTURE_CASES = [
-  [1, [1536, 2048, 1536, 2048], [1287, 2048, 1287, 2048]],
-  [1.25, [1229, 1638, 1536, 2048], [1029, 1638, 1286, 2048]],
-  [1.5, [1024, 1365, 1536, 2048], [858, 1365, 1287, 2048]],
-  [1.875, [819, 1092, 1536, 2048], [686, 1092, 1286, 2048]],
-  [2, [768, 1024, 1536, 2048], [643, 1024, 1286, 2048]],
-  [2.5, [614, 819, 1535, 2048], [515, 819, 1288, 2048]],
+  [1, [1287, 2048, 1287, 2048]],
+  [1.25, [1029, 1638, 1286, 2048]],
+  [1.5, [858, 1365, 1287, 2048]],
+  [1.875, [686, 1092, 1286, 2048]],
+  [2, [643, 1024, 1286, 2048]],
+  [2.5, [515, 819, 1288, 2048]],
 ];
 
 function assertCaptureConsistency(plan, width, height, dpr) {
@@ -1988,13 +1988,13 @@ function assertCaptureConsistency(plan, width, height, dpr) {
   assert.ok(Math.abs(plan.scaleY * height - plan.logicalHeight) < 1e-9);
 }
 
-for (const [dpr, standard, kugou] of CAPTURE_CASES) {
+for (const [dpr, unified] of CAPTURE_CASES) {
   test(`capture layout and Canvas round trips stay pixel-exact for all templates at DPR ${dpr}`, () => {
     for (const { id, width, height } of CARD_TEMPLATES) {
       const plan = captureLayout(width, height, dpr);
       assert.deepEqual(
         [plan.logicalWidth, plan.logicalHeight, plan.pixelWidth, plan.pixelHeight],
-        height === 1000 ? standard : kugou,
+        unified,
         id,
       );
       assert.deepEqual(captureLayoutAt(width, height, exportRatio(height), dpr), plan, id);

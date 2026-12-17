@@ -4,16 +4,25 @@ import QtQuick.Shapes
 import "../shared"
 import "../shared/Theme.mjs" as Theme
 
-// 信笺：米白双线框 + 衬线排版 + 日期（参考酷狗歌词海报信笺款），750×1000
+// 信笺：米白双线框 + 衬线排版 + 日期（参考酷狗歌词海报信笺款），720×1146
 CardBase {
     id: card
 
-    width: 750
-    height: 1000
+    width: 720
+    height: 1146
     clip: true
 
     // 全卡衬线字体（'Noto Serif SC','Songti SC',SimSun,serif）
     readonly property string serif: Theme.pickFamily(Theme.SERIF, Qt.fontFamilies())
+
+    // 版心：左右各留 92px（原 750 宽的 56px 外边距 + 36px 内边距），内容宽随画布派生。
+    // 纵向比 750×1000 多出的 146px 分三处消化：正文起始位下移 52px、装饰段落上下留白 +92px、
+    // 底部自然空白保持原量；字号与行高一律不动。
+    readonly property real sidePad: 92
+    readonly property real contentWidth: width - 2 * sidePad
+    readonly property real columnY: Math.round(height * 0.133) // ≈152（原 100）
+    readonly property real blockGapTop: Math.round(height * 0.066) // ≈76（原 52）
+    readonly property real blockGapBottom: Math.round(height * 0.054) // ≈62（原 44）
 
     // 装饰音符「♪」：宋体没有这个字形，原版靠系统字体回退。Windows 上浏览器取到的是
     // Segoe UI Emoji 里的大音符（全角宽 26、26px 时行高 37、墨迹 14×24 立在基线上），
@@ -43,13 +52,13 @@ CardBase {
         color: '#f8f5ee'
     }
     // .frame：inset:34px；2px 边框，外侧隔 5px 再描 1px（outline-offset:5px）
-    // 框线都要开抗锯齿：导出倍率不是整数（750×1000 → 1536×2048），不开的话 Qt 会把线
+    // 框线都要开抗锯齿：导出倍率不是整数（720×1146 → 约 1287×2048），不开的话 Qt 会把线
     // 取整成整数设备像素，边缘的覆盖率与浏览器对不上
     Rectangle {
         x: 28
         y: 28
-        width: 694
-        height: 944
+        width: parent.width - 56
+        height: parent.height - 56
         color: 'transparent'
         border.width: 1
         border.color: '#cfc7b4'
@@ -58,23 +67,23 @@ CardBase {
     Rectangle {
         x: 34
         y: 34
-        width: 682
-        height: 932
+        width: parent.width - 68
+        height: parent.height - 68
         color: 'transparent'
         border.width: 2
         border.color: '#cfc7b4'
         antialiasing: true
     }
 
-    // 版面上半部分：padding 64px 56px → 内容区 (92, 100) 宽 566。
+    // 版面上半部分：内边距 92px → 内容区起点 (92, card.columnY)，宽 card.contentWidth。
     // 版心内水平居中的两行（NOW PLAYING、日期）宽度带半个像素，居中结果也带小数（186.75、214.5）；
     // 居中锚定会被 Qt 取整到整数像素，所以用显式坐标
     Column {
         id: layout
 
-        x: 92
-        y: 100
-        width: 566
+        x: card.sidePad
+        y: card.columnY
+        width: card.contentWidth
 
         CardText {
             x: (parent.width - width) / 2
@@ -94,16 +103,17 @@ CardBase {
             letterSpacing: 2
             color: '#c1b9a3'
         }
-        // .orn：margin: 52px 0 44px；font-size:26px；letter-spacing:14px；文本「♪ ♪ ♪」。
+        // .orn：原版 margin: 52px 0 44px，随画布拉长到 blockGapTop/blockGapBottom；
+        // font-size:26px；letter-spacing:14px；文本「♪ ♪ ♪」。
         // 每个字符后跟 14px 字距，空格宽 13：音符中心相距 67，末尾还多出 14px 字距，整行内容宽 174
         Item {
             anchors.horizontalCenter: parent.horizontalCenter
             width: 174
-            height: 52 + 37 + 44
+            height: card.blockGapTop + 37 + card.blockGapBottom
 
-            Note { x: 0; y: 52 }
-            Note { x: 67; y: 52 }
-            Note { x: 134; y: 52 }
+            Note { x: 0; y: card.blockGapTop }
+            Note { x: 67; y: card.blockGapTop }
+            Note { x: 134; y: card.blockGapTop }
         }
         CardText {
             anchors.horizontalCenter: parent.horizontalCenter
@@ -117,8 +127,8 @@ CardBase {
         }
         CardText {
             anchors.horizontalCenter: parent.horizontalCenter
-            // margin-top: 26px
-            topPadding: 26
+            // margin-top: 26px，随画布派生
+            topPadding: Math.round(card.height * 0.03)
             width: parent.width
             text: card.artist
             families: Theme.SERIF
@@ -127,15 +137,15 @@ CardBase {
             color: '#8d8571'
             alignment: Qt.AlignHCenter
         }
-        // .divider：64×2 的细线，正中压一枚「◆」；margin: 52px 0 44px
+        // .divider：64×2 的细线，正中压一枚「◆」；上下留白同 .orn，随画布拉长
         Item {
             anchors.horizontalCenter: parent.horizontalCenter
             width: 64
-            height: 52 + 2 + 44
+            height: card.blockGapTop + 2 + card.blockGapBottom
 
             Rectangle {
                 anchors.horizontalCenter: parent.horizontalCenter
-                y: 52
+                y: card.blockGapTop
                 width: 64
                 height: 2
                 color: '#d8d1bf'
@@ -144,7 +154,7 @@ CardBase {
             Rectangle {
                 // 「◆」两侧各留 10px 空白，用底色把细线断开
                 anchors.horizontalCenter: parent.horizontalCenter
-                y: 53 - height / 2
+                y: card.blockGapTop + 1 - height / 2
                 width: diamond.implicitWidth + 20
                 height: diamond.rowHeight
                 color: '#f8f5ee'
@@ -232,7 +242,7 @@ CardBase {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 76
-        width: 566
+        width: card.contentWidth
         qrUrl: card.qrUrl
         compact: card.thumbnail
         families: Theme.SERIF

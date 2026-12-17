@@ -3,16 +3,18 @@ import QtQuick
 import QtQuick.Shapes
 import "../shared"
 
-// 黑胶：封面矩形 + 右侧黑胶唱片露出 + 标题倒影（参考酷狗 ShareMusicCardAlbumView），750×1000
+// 黑胶：封面矩形 + 右侧黑胶唱片露出 + 标题倒影（参考酷狗 ShareMusicCardAlbumView），720×1146
 CardBase {
     id: card
 
-    width: 750
-    height: 1000
+    width: 720
+    height: 1146
     clip: true
 
-    // 背景：radial-gradient(120% 90% at 20% 0%, …)。
-    // 横向半径 120%×750 与纵向半径 90%×1000 都是 900，所以就是圆心 (150, 0)、半径 900 的正圆。
+    // 背景：radial-gradient(120% 90% at 20% 0%, …)。Qt 的 Shape RadialGradient 只支持正圆，
+    // 这里取横向 120%×宽（=864）：圆心在 (20%×宽, 0)，所以同一条水平线上「半径/宽度」的比例
+    // 与 CSS 的椭圆完全一致，封面与唱片所在的上方区域观感不变；纵向 90%×高（≈1031）比它大，
+    // 改用 864 只是让底部提前停在渐变收尾色 #0c0d11 上——原设计里底部两角本来就在半径之外。
     Shape {
         anchors.fill: parent
         preferredRendererType: Shape.CurveRenderer
@@ -22,25 +24,25 @@ CardBase {
             startX: 0
             startY: 0
             PathLine {
-                x: 750
+                x: card.width
                 y: 0
             }
             PathLine {
-                x: 750
-                y: 1000
+                x: card.width
+                y: card.height
             }
             PathLine {
                 x: 0
-                y: 1000
+                y: card.height
             }
             PathLine {
                 x: 0
                 y: 0
             }
             fillGradient: RadialGradient {
-                centerX: 150
+                centerX: Math.round(card.width * 0.2)
                 centerY: 0
-                centerRadius: 900
+                centerRadius: Math.round(card.width * 1.2)
                 GradientStop {
                     position: 0
                     color: '#23252e'
@@ -57,11 +59,14 @@ CardBase {
         }
     }
 
-    // .disc-wrap：left:60 right:52 top:96 height:470
+    // .disc-wrap：left:40 right:40 top:130 height:470
+    // 唱片贴右、封面贴左，于是封面右边之外还剩 card.width - 80 - 440 = 200px 的唱片弧线
+    // （750 时代是 198px，基本一致）。留白从 60/52 改成对称的 40/40：画布窄了 30px，
+    // 若沿用 60 就只剩 168px，唱片会被封面吃掉更多——这张卡横向是受限的一方，所以直径不动。
     Item {
-        x: 60
-        y: 96
-        width: 638
+        x: 40
+        y: 130
+        width: card.width - 80
         height: 470
 
         // .disc：right:0 top:16；440×440 的唱片
@@ -161,11 +166,14 @@ CardBase {
         }
     }
 
-    // .info：left:64 right:64 top:640
+    // .info：left:62 right:62 top:730。纵向不做等比拉伸，750×1000 里多出来的 146px 全给留白：
+    // 顶边距 96→130、disc-wrap→info 74→130、info→底栏 53→约 109（底栏顶边 = card.height - 104）。
     Item {
-        x: 64
-        y: 640
-        width: 622
+        id: info
+
+        x: 62
+        y: 730
+        width: card.width - 124
 
         CardText {
             id: nameLine
@@ -229,7 +237,7 @@ CardBase {
 
                 anchors.centerIn: parent
                 // max-width: 100%，超出省略
-                width: Math.min(implicitWidth, 622 - 46)
+                width: Math.min(implicitWidth, info.width - 46)
                 text: '专辑 · ' + card.album
                 pixelSize: 21
                 color: '#b8ffffff'

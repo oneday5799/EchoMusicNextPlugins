@@ -3,12 +3,12 @@ import QtQuick
 import QtQuick.Shapes
 import "../shared"
 
-// 磁带：复古磁带壳造型 + 封面标签 + 带轮窗口 + 螺丝装饰，750×1000
+// 磁带：复古磁带壳造型 + 封面标签 + 带轮窗口 + 螺丝装饰，720×1146
 CardBase {
     id: card
 
-    width: 750
-    height: 1000
+    width: 720
+    height: 1146
     clip: true
 
     Rectangle {
@@ -60,11 +60,15 @@ CardBase {
         }
     }
 
-    // .shell：left:58 right:58 top:110 height:470；padding:26px
+    // .shell：左右各留 56（= card.width - 112），顶边距 168；壳高 470 是实物比例，不动。
+    // 画布从 750×1000 换成 720×1146 时横向 ×0.96、纵向不做等比拉伸，
+    // 多出的 146px 全给三段留白：顶边距 110→168、壳→文字 56→130、文字→底栏 ≈156→≈170。
     Item {
-        x: 58
-        y: 110
-        width: 634
+        id: shell
+
+        x: 56
+        y: 168
+        width: card.width - 112
         height: 470
 
         // box-shadow: 0 26px 70px rgba(70,60,35,.4)
@@ -99,9 +103,11 @@ CardBase {
 
         // .label：高 196，米白标签纸；padding:20px；间距 20px
         Item {
+            id: labelPaper
+
             x: 26
             y: 26
-            width: 582
+            width: parent.width - 52
             height: 196
 
             Rectangle {
@@ -119,7 +125,7 @@ CardBase {
             }
             Item {
                 x: 20
-                y: 20
+                y: (parent.height - height) / 2
                 width: 156
                 height: 156
 
@@ -141,7 +147,7 @@ CardBase {
             Column {
                 y: (parent.height - height) / 2
                 x: 20 + 156 + 20
-                width: 582 - 40 - 156 - 20
+                width: parent.width - 40 - 156 - 20
                 spacing: 12
 
                 CardText {
@@ -170,8 +176,8 @@ CardBase {
         // .window：margin-top:24px；高 150 的胶囊窗口；padding:0 46px；两端各一个带轮
         Item {
             x: 26
-            y: 246
-            width: 582
+            y: labelPaper.y + labelPaper.height + 24
+            width: parent.width - 52
             height: 150
 
             Rectangle {
@@ -218,7 +224,7 @@ CardBase {
                 required property int index
 
                 // radial-gradient(circle at 35% 35%, #8b8f99, #4c4f58)：高光偏左上的小圆珠
-                x: 26 + index * (582 - 12) / 3
+                x: 26 + index * (parent.width - 52 - 12) / 3
                 y: parent.height - 16 - 12
                 width: 12
                 height: 12
@@ -259,13 +265,14 @@ CardBase {
         }
     }
 
-    // .info：left:64 right:64 top:636；文字居中
+    // .info：左右各留 56，顶边从壳底往下 130；文字居中。
+    // 两行都以 nameLine.y 为基准，不再重复写死绝对坐标。
     CardText {
         id: nameLine
 
-        x: 64
-        y: 636
-        width: 622
+        x: 56
+        y: shell.y + shell.height + 130
+        width: card.width - 112
         text: card.name
         pixelSize: 40
         weight: 800
@@ -273,9 +280,9 @@ CardBase {
         alignment: Qt.AlignHCenter
     }
     CardText {
-        x: 64
-        y: 636 + nameLine.height + 16
-        width: 622
+        x: 56
+        y: nameLine.y + nameLine.height + 16
+        width: card.width - 112
         text: card.artist
         pixelSize: 25
         color: '#8b8474'

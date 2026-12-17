@@ -5,13 +5,27 @@ import QtQuick.Shapes
 import "../shared"
 import "../shared/Theme.mjs" as Theme
 
-// 毛玻璃播放器：封面模糊背景 + 玻璃面板 + 进度条 + 播放控制，750×1000
+// 毛玻璃播放器：封面模糊背景 + 玻璃面板 + 进度条 + 播放控制，720×1146
 CardBase {
     id: card
 
-    width: 750
-    height: 1000
+    width: 720
+    height: 1146
     clip: true
+
+    // 版面常量（750×1000 → 720×1146 重排）：横向按 ×0.96 换算，原 58px 外边距取整为 56，
+    // 面板宽 634→608。纵向不做等比拉伸，多出的 146px 分给面板高度（606→700，封面 384→440）、
+    // 面板下方两处间距（28/25→34/34）以及「控制行 → 底栏」净空（原本只剩 18px）。
+    // 字号（40/25/22）、图标尺寸（54/76/54）、控制间距 92、轨道 6、圆点 20、
+    // 模糊半径 70、描边 1.5 一律保持原值。
+    readonly property real sideMargin: 56
+    readonly property real panelY: 92
+    readonly property real panelHeight: 700
+    /** 面板圆角：CardShadow 与玻璃着色器必须共用，否则投影与面板轮廓错开 */
+    readonly property real panelRadius: 46
+    /** 封面圆角：同样被投影与裁圆两处共用 */
+    readonly property real coverRadius: 30
+    readonly property real sectionGap: 34
 
     // 播放控制图标：24×24 视窗里的 SVG 路径，白色填充并带投影
     // （原版是内联 SVG + filter: drop-shadow(0 3px 8px rgba(0,0,0,.35))）。
@@ -72,12 +86,13 @@ CardBase {
             anchors.fill: parent
             color: '#0f1218'
         }
-        // .bg：inset:-80px，封面模糊压暗
+        // .bg：inset:-80px，封面模糊压暗。四周各多铺 80px 是 70px 模糊的边缘补偿，
+        // 尺寸从画布派生，不再写死 910×1160
         BlurCover {
             x: -80
             y: -80
-            width: 910
-            height: 1160
+            width: parent.width + 160
+            height: parent.height + 160
             source: card.coverUrl
             blurRadius: 70
             detail: card.thumbnail ? 0.25 : 1
@@ -125,18 +140,18 @@ CardBase {
         }
     }
 
-    // .panel：left:58 right:58 top:88 height:606
+    // .panel：左右各 card.sideMargin，顶部 card.panelY，高 card.panelHeight
     Item {
         id: panel
 
-        x: 58
-        y: 88
-        width: 634
-        height: 606
+        x: card.sideMargin
+        y: card.panelY
+        width: parent.width - 2 * card.sideMargin
+        height: card.panelHeight
 
         // box-shadow: 0 34px 90px rgba(0,0,0,.4)
         CardShadow {
-            cornerRadius: 46
+            cornerRadius: card.panelRadius
             offset: Qt.vector2d(0, 34)
             blur: 90
             color: '#66000000'
@@ -149,7 +164,7 @@ CardBase {
             property vector2d sourceOffset: Qt.vector2d(panel.x / backdrop.width, panel.y / backdrop.height)
             property vector2d sourceScale: Qt.vector2d(panel.width / backdrop.width, panel.height / backdrop.height)
             property size itemSize: Qt.size(width, height)
-            property real cornerRadius: 46
+            property real cornerRadius: card.panelRadius
             property real borderWidth: 1.5
             property color borderColor: '#47ffffff'
             property color tintColor: '#21ffffff'
@@ -159,27 +174,27 @@ CardBase {
             fragmentShader: Qt.resolvedUrl('../shaders/glass-panel.frag.qsb')
         }
 
-        // 内容：padding:44px，垂直排列并水平居中
+        // 内容：padding:44px（顶部随画布拉长到 56px），垂直排列并水平居中
         Column {
             anchors.top: parent.top
-            anchors.topMargin: 44
+            anchors.topMargin: 56
             anchors.horizontalCenter: parent.horizontalCenter
 
             Item {
                 anchors.horizontalCenter: parent.horizontalCenter
-                width: 384
-                height: 384
+                width: 440
+                height: 440
 
                 // box-shadow: 0 20px 55px rgba(0,0,0,.45)
                 CardShadow {
-                    cornerRadius: 26
+                    cornerRadius: card.coverRadius
                     offset: Qt.vector2d(0, 20)
                     blur: 55
                     color: '#73000000'
                 }
                 CardCover {
                     anchors.fill: parent
-                    radius: 26
+                    radius: card.coverRadius
                     source: card.coverUrl
                 }
             }
@@ -187,7 +202,9 @@ CardBase {
                 anchors.horizontalCenter: parent.horizontalCenter
                 // margin-top: 36px
                 topPadding: 36
-                width: 546
+                // 版心宽 = 面板宽减去左右各 44px 内边距（不用 parent.width，
+                // Column 的隐式宽度由子项宽度推出，会成绑定环）
+                width: panel.width - 88
                 text: card.name
                 pixelSize: 40
                 weight: 700
@@ -198,7 +215,7 @@ CardBase {
                 anchors.horizontalCenter: parent.horizontalCenter
                 // margin-top: 12px
                 topPadding: 12
-                width: 546
+                width: panel.width - 88
                 text: card.artist
                 pixelSize: 25
                 color: '#a8ffffff'
@@ -207,11 +224,13 @@ CardBase {
         }
     }
 
-    // .progress：left:58 right:58 top:722
+    // .progress：与面板同宽同左边，贴在面板底边下方 card.sectionGap
     Item {
-        x: 58
-        y: 722
-        width: 634
+        id: progressBlock
+
+        x: panel.x
+        y: panel.y + panel.height + card.sectionGap
+        width: panel.width
         height: 6 + 18 + timeRow.height
 
         Rectangle {
@@ -276,10 +295,10 @@ CardBase {
         }
     }
 
-    // .controls：top:802px，三个图标水平居中，间距 92px
+    // .controls：进度块下方 card.sectionGap，三个图标水平居中，间距 92px
     Row {
         anchors.horizontalCenter: parent.horizontalCenter
-        y: 802
+        y: progressBlock.y + progressBlock.height + card.sectionGap
         spacing: 92
 
         Glyph {
