@@ -6,11 +6,11 @@
 
 本仓库是 `hoowhoami/EchoMusicNextPlugins` 的 fork，内容分三类，改动规则不同：
 
-| 类别         | 内容                                                                                        | 规则                                                                                          |
-| ------------ | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| 上游共享文件 | `packages/`、`scripts/`、`tools/`、`.github/`、上游 `docs/` 与 `tests/`、README、各配置文件 | 与 `upstream/main` 保持一致，只允许「fork 对共享文件的增量」所列改动                          |
-| 上游官方插件 | `dynamic-themes`、`folia-lyrics-skin`、`spectrum-visualizer`、`webdav-backup`               | 源码与 manifest 跟随上游；列在 `echo-plugin.build.json`，由上游 CI 发布，本仓库不构建、不发布 |
-| 自研内容     | 自研插件、配套测试与 `tests/helpers/`、`contrib/`、`docs/host-*.md`、`AGENTS.md`            | 只存在于 test（main 上自研插件只留 `manifest.json` 与 `icon.svg`）                            |
+| 类别         | 内容                                                                                          | 规则                                                                                          |
+| ------------ | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| 上游共享文件 | `packages/`、`scripts/`、`tools/`、`.github/`、上游 `docs/` 与 `tests/`、README、各配置文件   | 与 `upstream/main` 保持一致，只允许「fork 对共享文件的增量」所列改动                          |
+| 上游官方插件 | `dynamic-themes`、`folia-lyrics-skin`、`liquid-glass`、`spectrum-visualizer`、`webdav-backup` | 源码与 manifest 跟随上游；列在 `echo-plugin.build.json`，由上游 CI 发布，本仓库不构建、不发布 |
+| 自研内容     | 自研插件、配套测试与 `tests/helpers/`、`contrib/`、`docs/host-*.md`、`AGENTS.md`              | 只存在于 test（main 上自研插件只留 `manifest.json` 与 `icon.svg`）                            |
 
 `test` = `upstream/main` + 自研内容 + 有限的共享文件增量。**禁止用本地旧目录整体覆盖共享文件**：
 2026-11-28 的 `7fbfd3b` 曾把旧版工具链、文档和测试带回 test；2026-12-12 已从 `upstream/main`（`a0a0004`）
@@ -45,7 +45,7 @@
 - `echo-plugins.json`（schema2）只收录稳定定位：`id`、`repo`（作者 GitHub）、可选 `path`/`ref`；
   省略 `repo` 表示同仓，安装时从作者默认分支取 manifest，再按 manifest 的 Release URL 下载包。
   自研插件以 `"repo": "https://github.com/oneday5799/EchoMusicNextPlugins"` 登记，**不进
-  `echo-plugin.build.json`**（那是上游 4 个插件的构建清单，`tests/publications.test.mjs`、`prepare:source`、
+  `echo-plugin.build.json`**（那是上游 5 个插件的构建清单，`tests/publications.test.mjs`、`prepare:source`、
   `publish:ci` 只认它）；test 与 main 的登记保持一致。
 
 ## 在 test 上开发插件
@@ -104,7 +104,7 @@
    # 均应返回 200；完整校验：npm run check:published（--scope third-party|official|all）
    ```
 
-   自研插件属于第三方范围，日常用 `--scope third-party`；`official` 校验的是上游 4 个插件。
+   自研插件属于第三方范围，日常用 `--scope third-party`；`official` 校验的是上游 5 个插件。
 
 7. **插件版本更新 = 在 main 新增一个自包含提交**（不新增 `echo-plugins.json` 条目）：
    先上传新版本 Release，再检出新版 `manifest.json` / `icon.svg`，提交
