@@ -130,7 +130,9 @@
     "appIcons",
     "clipboardRead",
     "backdropRead",
-    "sharing"
+    "sharing",
+    "pluginsRead",
+    "pluginsControl"
   ],
   "contexts": ["main"],
   "features": [
@@ -180,6 +182,7 @@
     "files.media",
     "net.downloads",
     "lyrics.resolvers",
+    "lyrics.candidates",
     "lyrics.write",
     "playback.audioSource",
     "playback.favorites",
@@ -192,6 +195,7 @@
     "playback.lyrics",
     "playback.lyrics.snap",
     "playback.climax",
+    "playback.dynamicCover",
     "appearance.read",
     "commands",
     "events",
@@ -227,6 +231,7 @@
     "plugins.services",
     "plugins.catalog",
     "plugins.commands",
+    "plugins.management",
     "audio.spectrum",
     "audio.spectrum.frames",
     "ui.surfaces",
@@ -1684,6 +1689,12 @@
         },
         {
           "constant": true,
+          "name": "pluginManagement",
+          "type": "EchoMusic::EchoPluginManagement*",
+          "writable": false
+        },
+        {
+          "constant": true,
           "name": "plugins",
           "type": "EchoMusic::EchoPluginRegistry*",
           "writable": false
@@ -2723,6 +2734,12 @@
           "signal": true
         },
         {
+          "name": "registerCandidateProvider",
+          "parameters": ["QString", "QJSValue"],
+          "returnType": "EchoMusic::EchoPluginRegistration*",
+          "signal": false
+        },
+        {
           "name": "registerResolver",
           "parameters": ["QString", "QJSValue"],
           "returnType": "EchoMusic::EchoPluginRegistration*",
@@ -2791,6 +2808,30 @@
           "writable": false
         }
       ]
+    },
+    "EchoPluginManagement": {
+      "enums": [],
+      "methods": [
+        {
+          "name": "list",
+          "parameters": [],
+          "returnType": "EchoMusic::EchoPluginOperation*",
+          "signal": false
+        },
+        {
+          "name": "observe",
+          "parameters": ["QString", "QJSValue"],
+          "returnType": "EchoMusic::EchoPluginOperation*",
+          "signal": false
+        },
+        {
+          "name": "setEnabled",
+          "parameters": ["QString", "QVariant"],
+          "returnType": "EchoMusic::EchoPluginOperation*",
+          "signal": false
+        }
+      ],
+      "properties": []
     },
     "EchoPluginMediaLease": {
       "enums": [],

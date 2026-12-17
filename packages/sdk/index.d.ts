@@ -131,6 +131,36 @@ declare module 'echo:plugin-sdk' {
     title?: string;
     description?: string;
   }
+  export interface InstalledPlugin {
+    readonly installationId: string;
+    readonly id: string;
+    readonly name: string;
+    readonly version: string;
+    /** Saved preference, independent of the current runtime state. */
+    readonly enabled: boolean;
+    readonly state:
+      | 'Discovered'
+      | 'Disabled'
+      | 'Activating'
+      | 'Active'
+      | 'Deactivating'
+      | 'Failed'
+      | 'Invalid'
+      | 'Incompatible'
+      | 'Blocked';
+    /** Target eligibility. A write also checks authorization and dependency conflicts. */
+    readonly canToggle: boolean;
+    readonly reason: '' | 'SelfTarget' | 'Incompatible' | 'SafeMode' | 'Busy' | 'CallerDependency';
+  }
+  export interface EchoPluginManagement {
+    list(): EchoPluginOperation<readonly InstalledPlugin[]>;
+    observe(
+      id: string,
+      callback: (plugins: readonly InstalledPlugin[]) => void,
+    ): EchoPluginOperation<EchoPluginRegistration>;
+    /** Requires granted pluginsRead. Success confirms persistence. Observe activation separately. */
+    setEnabled(installationId: string, enabled: boolean): EchoPluginOperation<InstalledPlugin>;
+  }
   export interface EchoPluginRegistry {
     readonly snapshot: PluginDirectorySnapshot;
     readonly availabilityChanged: QtSignal;
@@ -748,6 +778,13 @@ declare module 'echo:plugin-sdk' {
     readonly presented: boolean;
     readonly presentedChanged: QtSignal;
   }
+  /** EchoMusic.PluginSdk QML component. Requires playback.dynamicCover.
+   * Shows the current poster until a silent video frame is available. */
+  export interface EchoPluginDynamicCover extends QtQuickItem {
+    view: EchoPluginViewContext;
+    radius: number;
+    readonly ready: boolean;
+  }
   export interface EchoPluginViewContext {
     readonly active: boolean;
     readonly surface: string;
@@ -787,6 +824,8 @@ declare module 'echo:plugin-sdk' {
     | 'backdropRead'
     | 'sharing'
     | 'navigation'
+    | 'pluginsRead'
+    | 'pluginsControl'
     | 'hostSettings'
     | 'cover'
     | 'appearance'
@@ -1195,6 +1234,26 @@ declare module 'echo:plugin-sdk' {
     ) =>
       LyricDocument | null | undefined | false | Promise<LyricDocument | null | undefined | false>;
   }
+  /** Stable within this provider and track. Keep file references private. */
+  export interface LyricCandidate {
+    readonly id: string;
+    readonly title: string;
+    readonly wordTimed?: boolean;
+    readonly scrollable?: boolean;
+    readonly content?: never;
+  }
+  export interface LyricCandidateProviderDefinition {
+    source: string;
+    order?: number;
+    /** Defaults to false. When enabled the first row participates in automatic resolution. */
+    automatic?: boolean;
+    list: (
+      context: LyricResolverContext,
+    ) => readonly LyricCandidate[] | Promise<readonly LyricCandidate[]>;
+    load: (
+      context: LyricResolverContext & { readonly candidateId: string },
+    ) => LyricDocument | null | Promise<LyricDocument | null>;
+  }
   export interface LyricSourceSnapshot extends LyricsSnapshot {
     readonly sourceId: string;
     readonly source: string;
@@ -1220,6 +1279,11 @@ declare module 'echo:plugin-sdk' {
     registerResolver(
       id: string,
       definition: LyricResolverDefinition,
+    ): EchoPluginRegistration | null;
+    /** Requires lyrics.candidates. Registers in the main activation scope. */
+    registerCandidateProvider(
+      id: string,
+      definition: LyricCandidateProviderDefinition,
     ): EchoPluginRegistration | null;
     /** Within a document, lines and nested values are shared read-only data.
      * Copy before transforming; document changes publish a new lines array. */
@@ -2161,6 +2225,8 @@ declare module 'echo:plugin-sdk' {
    */
   export interface LiquidGlass extends QtQuickItem {
     graphics: EchoPluginGraphics | null;
+    /** One capsule behind the whole group. Overrides radius and pointer tracking. */
+    buttonGroup: boolean;
     radius: number;
     thickness: number;
     refraction: number;
@@ -6249,6 +6315,7 @@ declare module 'echo:plugin-sdk' {
     readonly files: EchoPluginFiles;
     readonly downloads: EchoPluginDownloads;
     readonly plugins: EchoPluginRegistry;
+    readonly pluginManagement: EchoPluginManagement;
     readonly font: QtFont;
     readonly accent: QtColor;
     readonly dark: boolean;
