@@ -26,9 +26,111 @@ import {
   shouldSkipClimax,
 } from '../plugins/miaomiao-tools/src/speedrun.ts';
 import { collectMvHashes, pickMvVideo, usableMvUrls } from '../plugins/miaomiao-tools/src/mv.ts';
+import {
+  mergeQuickRow,
+  normalizeQuickRows,
+  quickErrorMessage,
+  quickRowViews,
+} from '../plugins/miaomiao-tools/src/quickswitch.ts';
 
 const NOW = Date.parse('2026-11-28T12:00:00');
 const days = (value) => value * 86400000;
+
+// ── QML 源码抽取工具 ──
+// 这些插件的 QML 不参与编译、也不会被任何测试执行；下面几个抽取器把「写在 QML 里的
+// 决策函数」搬到 Node 里真跑一遍，这样行同步之类的逻辑拿到的是行为锁而不是正则文本锁。
+
+/** 从 from 起按大括号配平截出一段源码（含首尾）。 */
+function qmlBraced(source, from) {
+  const open = source.indexOf('{', from);
+  assert.notEqual(open, -1, `从 ${from} 起找不到 "{"`);
+  let depth = 0;
+  for (let index = open; index < source.length; index += 1) {
+    if (source[index] === '{') depth += 1;
+    else if (source[index] === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(from, index + 1);
+    }
+  }
+  return assert.fail('大括号未配平');
+}
+
+/** 收集 QML 里某些共享控件的实例块（只在行首缩进处匹配声明，避开 tone: EchoTag.Custom）。 */
+function qmlControlBlocks(source, names) {
+  const pattern = new RegExp(`(^|\\n)([ \\t]*)(${names.join('|')})[ \\t]*\\{`, 'g');
+  const blocks = [];
+  for (let match = pattern.exec(source); match; match = pattern.exec(source)) {
+    const at = match.index + match[0].indexOf(match[3]);
+    const text = qmlBraced(source, at);
+    blocks.push({
+      name: match[3],
+      objectName: /objectName:\s*"([^"]*)"/.exec(text)?.[1] ?? '(无 objectName)',
+      text,
+    });
+  }
+  return blocks;
+}
+
+/** 抽出 QML 里的函数源码，顺手去掉 QML 类型标注，使其能作为合法 JS 执行。 */
+function qmlFunction(source, name) {
+  const match = new RegExp(`(^|\\n)\\s*function\\s+${name}\\s*\\(`).exec(source);
+  assert.ok(match, `QML 里找不到函数 ${name}`);
+  const text = qmlBraced(source, match.index + match[0].indexOf('function'));
+  const brace = text.indexOf('{');
+  const signature = text.slice(0, brace);
+  const params = signature
+    .slice(signature.indexOf('(') + 1, signature.lastIndexOf(')'))
+    .split(',')
+    .map((part) => part.split(':')[0].trim())
+    .filter(Boolean)
+    .join(', ');
+  return `function ${name}(${params}) ${text.slice(brace)}`;
+}
+
+/** 假的 ListModel：只实现同步用到的接口，并记录每种操作的调用顺序。 */
+function fakeListModel(entries = []) {
+  let seq = 0;
+  const rows = entries.map((entry) => tag(entry));
+  const ops = [];
+  function tag(row) {
+    const copy = { ...row };
+    Object.defineProperty(copy, '__seq', { value: (seq += 1) });
+    return copy;
+  }
+  return {
+    rows,
+    ops,
+    get count() {
+      return rows.length;
+    },
+    get(index) {
+      return rows[index];
+    },
+    setProperty(index, key, value) {
+      ops.push(['setProperty', index, key, value]);
+      rows[index][key] = value;
+    },
+    insert(index, value) {
+      ops.push(['insert', index, value.installId]);
+      rows.splice(index, 0, tag(value));
+    },
+    remove(index) {
+      ops.push(['remove', index, rows[index]?.installId]);
+      rows.splice(index, 1);
+    },
+    /** 当前行序（按 installId）。 */
+    ids() {
+      return rows.map((row) => row.installId);
+    },
+    /** 某个 installId 现在对应的行对象序号；行对象被销毁重建时它会变。 */
+    identity(id) {
+      return rows.find((row) => row.installId === id)?.__seq;
+    },
+    calls(kind) {
+      return ops.filter((op) => op[0] === kind);
+    },
+  };
+}
 
 test('settings default to all-off and normalize corrupt private values', () => {
   assert.deepEqual(normalizeSettings(null), DEFAULT_SETTINGS);
@@ -41,12 +143,15 @@ test('settings default to all-off and normalize corrupt private values', () => {
     nextPreview: 1,
     completionExp: true,
     quickToBottom: true,
+    quickSwitch: 'yes',
     vipTier: 'annual-super',
   });
   assert.equal(normalized.singleClick, false);
   assert.equal(normalized.nextPreview, false);
   assert.equal(normalized.completionExp, true);
   assert.equal(normalized.quickToBottom, true);
+  assert.equal(normalized.quickSwitch, false);
+  assert.equal(normalizeSettings({ quickSwitch: true }).quickSwitch, true);
   assert.equal(normalized.vipTier, 'annual-super');
   assert.equal(normalizeSettings({ vipTier: 'bogus' }).vipTier, 'auto');
   // 旧版本持久化的档位名迁移到四档模型。
@@ -119,13 +224,37 @@ test('FM prefers queued-next, then following queue rows, then side tracks', () =
 });
 
 test('preview fires once inside the final five seconds', () => {
-  assert.equal(shouldPreview(60000, 60000, false), false);
-  assert.equal(shouldPreview(56000, 60000, false), true);
-  assert.equal(shouldPreview(55000, 60000, false), true);
-  assert.equal(shouldPreview(58000, 60000, false), true);
-  assert.equal(shouldPreview(58000, 60000, true), false);
-  assert.equal(shouldPreview(1000, 4000, false), false);
-  assert.equal(shouldPreview(Number.NaN, 60000, false), false);
+  assert.equal(shouldPreview(60000, 60000), false);
+  assert.equal(shouldPreview(56000, 60000), true);
+  assert.equal(shouldPreview(55000, 60000), true);
+  assert.equal(shouldPreview(58000, 60000), true);
+  assert.equal(shouldPreview(1000, 4000), false);
+  assert.equal(shouldPreview(Number.NaN, 60000), false);
+  // 第三个位置参数是提前量，不再是调用方永远传 false 的 shown 形参：
+  // 「同一首歌只提示一次」由 entry.ts 的 activeTrack.previewShown 负责，见激活用例。
+  assert.equal(shouldPreview(54000, 60000, 7000), true);
+  assert.equal(shouldPreview(54000, 60000), false);
+});
+
+// 纯决策模块里的类型转换助手只留 settings.ts 一份，避免同名不同味的实现漂移。
+test('string and number coercions live only in settings.ts', async () => {
+  const read = (name) =>
+    readFile(new URL(`../plugins/miaomiao-tools/${name}`, import.meta.url), 'utf8');
+  for (const file of ['src/quickswitch.ts', 'src/mv.ts', 'src/speedrun.ts']) {
+    const source = await read(file);
+    assert.equal(
+      /const\s+(text|toNumber|finiteNumber)\s*=/.test(source),
+      false,
+      `${file} 不该自带本地转换助手`,
+    );
+  }
+  const settings = await read('src/settings.ts');
+  assert.match(settings, /export const text = /);
+  assert.match(settings, /export const trimText = /);
+  assert.match(settings, /export const finiteNumber = /);
+  // 去掉空白语义的调用点必须显式改写，而不是悄悄换味。
+  assert.match(await read('src/quickswitch.ts'), /trimText\(row\.installationId\)/);
+  assert.match(await read('src/mv.ts'), /finiteNumber\(source\.width\)/);
 });
 
 test('messages keep the requested wording', () => {
@@ -607,11 +736,161 @@ test('usable MV URLs keep http(s) only, primary first and deduped', () => {
   );
 });
 
+const quickCatalogRow = (installationId, overrides = {}) => ({
+  installationId,
+  id: 'com.example.' + installationId,
+  name: 'Plugin ' + installationId,
+  version: '1.2.0',
+  enabled: true,
+  state: 'Active',
+  canToggle: true,
+  reason: '',
+  ...overrides,
+});
+
+test('quick-switch catalog keeps contract fields and drops unusable rows', () => {
+  const rows = normalizeQuickRows([
+    quickCatalogRow('inst-a', { path: '/secret/dir', entry: 'entry.mjs' }),
+    quickCatalogRow('', { name: 'missing installationId' }),
+    null,
+    'nope',
+    quickCatalogRow('inst-b', { state: 'Failed', enabled: false }),
+    // 同一安装实例重复出现时以最后一份为准（宿主已合并，这里只是防御）。
+    quickCatalogRow('inst-a', { version: '1.3.0' }),
+  ]);
+  assert.deepEqual(rows, [
+    {
+      installationId: 'inst-a',
+      id: 'com.example.inst-a',
+      name: 'Plugin inst-a',
+      version: '1.3.0',
+      enabled: true,
+      state: 'Active',
+      canToggle: true,
+      reason: '',
+    },
+    {
+      installationId: 'inst-b',
+      id: 'com.example.inst-b',
+      name: 'Plugin inst-b',
+      version: '1.2.0',
+      enabled: false,
+      state: 'Failed',
+      canToggle: true,
+      reason: '',
+    },
+  ]);
+
+  // 宿主序列对象与缺名条目也能读；名称缺失时退到插件 ID，再退到安装实例 ID。
+  assert.deepEqual(
+    normalizeQuickRows({
+      0: { installationId: 'inst-c', name: '  ', id: 'plug.c', enabled: 'yes' },
+      length: 1,
+    }).map((row) => [row.name, row.enabled]),
+    [['plug.c', false]],
+  );
+  assert.deepEqual(normalizeQuickRows({ installationId: 'x' }), []);
+  assert.deepEqual(normalizeQuickRows(null), []);
+  assert.deepEqual(normalizeQuickRows(undefined), []);
+  assert.deepEqual(normalizeQuickRows('nope'), []);
+});
+
+test('quick-switch merge replaces in place and appends unseen installs', () => {
+  const base = normalizeQuickRows([quickCatalogRow('a'), quickCatalogRow('b')]);
+  const merged = mergeQuickRow(base, quickCatalogRow('a', { enabled: false, state: 'Disabled' }));
+  assert.deepEqual(
+    merged.map((row) => [row.installationId, row.enabled]),
+    [
+      ['a', false],
+      ['b', true],
+    ],
+  );
+  const appended = mergeQuickRow(merged, quickCatalogRow('c'));
+  assert.deepEqual(
+    appended.map((row) => row.installationId),
+    ['a', 'b', 'c'],
+  );
+  // 无效写入不改目录，且返回新数组。
+  assert.notEqual(mergeQuickRow(base, null), base);
+  assert.deepEqual(mergeQuickRow(base, null), base);
+  assert.deepEqual(mergeQuickRow(base, { installationId: '' }), base);
+});
+
+test('quick-switch views bind the switch to enabled and the badge to state', () => {
+  const views = quickRowViews(
+    normalizeQuickRows([
+      quickCatalogRow('running'),
+      quickCatalogRow('loading', { state: 'Activating' }),
+      quickCatalogRow('broken', { state: 'Failed' }),
+      quickCatalogRow('off', { enabled: false, state: 'Disabled' }),
+      quickCatalogRow('self', { reason: 'SelfTarget', canToggle: false }),
+      quickCatalogRow('busy', { reason: 'Busy', canToggle: false, state: 'Blocked' }),
+    ]),
+  );
+  assert.deepEqual(
+    views.map((view) => [view.installationId, view.enabled, view.active, view.toggleable]),
+    [
+      ['running', true, true, true],
+      ['loading', true, false, true],
+      ['broken', true, false, true],
+      ['off', false, false, true],
+      ['self', true, true, false],
+      ['busy', true, false, false],
+    ],
+  );
+  const label = Object.fromEntries(views.map((view) => [view.installationId, view.hint]));
+  assert.equal(label.running, '运行中');
+  assert.equal(label.loading, '加载中');
+  assert.equal(label.broken, '加载失败');
+  assert.equal(label.off, '已停用');
+  // 针对这一行的持久原因覆盖运行状态；Busy 是宿主的全局瞬时锁，不该盖掉这一行自己的状态。
+  assert.equal(label.self, '这是本插件，请在宿主管理页操作');
+  assert.equal(label.busy, '依赖阻塞');
+});
+
+test('quick-switch marks only the in-flight row as saving', () => {
+  const rows = normalizeQuickRows([
+    quickCatalogRow('a'),
+    quickCatalogRow('b', { reason: 'Busy', canToggle: false, state: 'Activating' }),
+    quickCatalogRow('c'),
+  ]);
+  assert.deepEqual(
+    quickRowViews(rows, 'b').map((view) => view.hint),
+    ['运行中', '正在保存…', '运行中'],
+  );
+  // 没有在途写入时没人被标成保存中，Busy 也不盖掉这一行的运行状态。
+  assert.deepEqual(
+    quickRowViews(rows).map((view) => view.hint),
+    ['运行中', '加载中', '运行中'],
+  );
+  // 未知安装实例不牵连其它行。
+  assert.deepEqual(
+    quickRowViews(rows, 'missing').map((view) => view.hint),
+    ['运行中', '加载中', '运行中'],
+  );
+});
+
+test('quick-switch errors explain host refusals without leaking raw codes', () => {
+  assert.match(quickErrorMessage('CallerDependency'), /宿主管理页/);
+  assert.match(quickErrorMessage('CallerConflict'), /宿主管理页/);
+  assert.match(quickErrorMessage('SelfTarget'), /本插件/);
+  assert.match(quickErrorMessage('NotFound'), /重新打开/);
+  assert.match(quickErrorMessage('TargetChanged'), /重新打开/);
+  assert.match(quickErrorMessage('PermissionDenied'), /授权/);
+  assert.match(quickErrorMessage('CapabilityDenied'), /授权/);
+  assert.match(quickErrorMessage('Busy'), /稍后/);
+  assert.match(quickErrorMessage('StorageError'), /保存/);
+  assert.equal(quickErrorMessage(''), '切换失败');
+  assert.equal(quickErrorMessage('Whatever'), '切换失败');
+  assert.equal(quickErrorMessage(undefined), '切换失败');
+});
+
 test('plugin QML stays on QtQuick.Controls.Basic like the host deployment', async () => {
   // 宿主发布包只部署 Basic 样式（连同 Overlay），基础 QtQuick.Controls 插件不随包分发。
   const directory = new URL('../plugins/miaomiao-tools/qml/', import.meta.url);
   const names = (await readdir(directory)).filter((name) => name.endsWith('.qml'));
   assert.ok(names.includes('MvQualityInjector.qml'));
+  assert.ok(names.includes('QuickSwitchDialog.qml'));
   let checked = 0;
   for (const name of names) {
     const source = await readFile(new URL(name, directory), 'utf8');
@@ -623,4 +902,276 @@ test('plugin QML stays on QtQuick.Controls.Basic like the host deployment', asyn
     }
   }
   assert.ok(checked > 0);
+});
+
+test('quick-switch dialog body renders published rows and toggles by command', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/QuickSwitchDialog.qml', import.meta.url),
+    'utf8',
+  );
+  // 宿主弹窗正文必须声明这两个必需属性。
+  assert.match(source, /required property EchoPluginContext plugin/);
+  assert.match(source, /required property EchoPluginDialog dialog/);
+  // 数据只来自 ui.state，启停只走命令：正文不直接碰 ctx.pluginManagement。
+  assert.match(source, /plugin\.ui\.state/);
+  assert.match(source, /quickSwitchRows/);
+  assert.match(source, /quickSwitchPending/);
+  assert.match(source, /"miaomiao\.quickToggle"/);
+  assert.match(source, /installationId: /);
+  assert.ok(source.includes('EchoSwitch'), 'rows use the host switch control');
+});
+
+test('quick-switch rows are patched in place instead of rebuilt', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/QuickSwitchDialog.qml', import.meta.url),
+    'utf8',
+  );
+  // ui.state 每发布一次就会换一个新的数组对象；拿它当模型会让 Repeater 销毁重建
+  // 全部委托（面板整体闪一下、滚动位置丢失），所以模型必须是身份稳定的 ListModel。
+  assert.match(source, /ListModel \{\s+id: rowsModel\s+\}/);
+  assert.match(source, /model: rowsModel/);
+  assert.doesNotMatch(
+    source,
+    /model: quickRoot\.rows/,
+    'array model identity churn rebuilds every row',
+  );
+  // 同步逻辑必须写成「显式接收模型」的纯函数，下面的真行为测试才能把它抽出来在 Node 里跑。
+  const applyRows = qmlFunction(source, 'applyRows');
+  // 同步只做「值真的变了才写回角色」，行序变化才增删。
+  assert.match(applyRows, /model\.setProperty\(/, 'changed rows must patch roles');
+  assert.match(applyRows, /model\.insert\(/, 'new rows must be inserted at their position');
+  assert.match(applyRows, /model\.remove\(/, 'gone rows must be removed');
+  assert.match(
+    source,
+    /applyRows\(rowsModel, quickRoot\.rows\)/,
+    'bindings must feed the ListModel through applyRows',
+  );
+  assert.ok(!/\.clear\(\)/.test(source), 'clearing the model rebuilds the whole panel');
+  // 空态/分隔线跟着行数走，不能依赖每次重建都会换掉的数组长度。
+  assert.match(source, /visible: rowsModel\.count === 0/);
+});
+
+test('settings panel carries the quick-switch card', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/Settings.qml', import.meta.url),
+    'utf8',
+  );
+  assert.match(source, /objectName: "miaomiaoQuickSwitchSwitch"/);
+  assert.match(source, /checked: settingsRoot\.quickSwitch/);
+  assert.match(source, /quickSwitch: checked/);
+  assert.match(source, /settingsRoot\.s\.quickSwitch === true/);
+  assert.match(source, /七个独立开关/);
+});
+
+test('manifest declares the host capabilities the quick-switch entry needs', async () => {
+  const manifest = JSON.parse(
+    await readFile(new URL('../plugins/miaomiao-tools/manifest.json', import.meta.url), 'utf8'),
+  );
+  assert.equal(manifest.id, 'miaomiao-tools');
+  // 不钉具体版本号：bump 与发布由维护者在发布时决定，钉死会让每次发版都必须改这条测试。
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/, 'manifest.version 必须是三段语义化版本号');
+  assert.equal(manifest.requires.hostVersion, '>=0.1.15', 'pluginManagement landed in 0.1.15');
+  // entry.ts 真正调用到的宿主 feature：少声明一项，宿主就会在 supports() 处静默拒绝该调用。
+  const usedFeatures = [
+    ['lifecycle', 'activate/deactivate/ctx.active/onDispose'],
+    ['operations', 'awaitOperation'],
+    ['commands', 'ctx.registerCommand'],
+    ['events', 'ctx.player.on / signal connect'],
+    ['storage', 'ctx.io.readValue / writeValue'],
+    ['playback.queue', 'ctx.player.queue.row'],
+    ['playback.queues', 'ctx.playlist.snapshot'],
+    ['playback.controls', 'ctx.player.seek / next / play / playIndex / control'],
+    ['playback.climax', 'ctx.player.climax'],
+    ['playback.audioSource', 'ctx.player.audioSource.registerResolver'],
+    ['kugou.api', 'ctx.kugou.request / account / accountChanged'],
+    ['ui.settings', 'ctx.ui.registerSettings'],
+    ['ui.state', 'ctx.ui.setState'],
+    ['ui.toast', 'ctx.toast.info / success / warning'],
+    ['ui.parts', 'ctx.ui.parts.observe'],
+    ['ui.composition', 'ctx.ui.parts.contribute'],
+    ['ui.titlebar', 'ctx.ui.registerTitlebarActionDefinition'],
+    ['ui.dialogs', 'ctx.ui.showDialog'],
+    ['ui.dialogs.loading', 'dialog loading 标志'],
+    ['plugins.management', 'ctx.pluginManagement.observe / setEnabled'],
+  ];
+  for (const [feature, usedBy] of usedFeatures) {
+    assert.ok(
+      manifest.requires.features.includes(feature),
+      `manifest missing ${feature} (${usedBy})`,
+    );
+  }
+  for (const capability of ['pluginsRead', 'pluginsControl']) {
+    assert.ok(manifest.capabilities.includes(capability), `manifest missing ${capability}`);
+  }
+});
+
+// ── 浮层配色（docs/appearance.md：共享控件放进弹窗要逐个绑 colors: Theme.floating）──
+
+const OVERLAY_CONTROLS = ['EchoSwitch', 'EchoSelect', 'EchoSlider', 'EchoTextField', 'EchoTag'];
+
+test('浮层里的每个共享控件都绑定 Theme.floating 配色', async () => {
+  const targets = [
+    // 快捷开关弹窗正文 + 设置面板：宿主把这两处都放在浮层里渲染。
+    { name: 'QuickSwitchDialog.qml', counts: { EchoSwitch: 1 } },
+    { name: 'Settings.qml', counts: { EchoSwitch: 7, EchoSelect: 1 } },
+  ];
+  for (const target of targets) {
+    const source = await readFile(
+      new URL('../plugins/miaomiao-tools/qml/' + target.name, import.meta.url),
+      'utf8',
+    );
+    const blocks = qmlControlBlocks(source, OVERLAY_CONTROLS);
+    // colors: Theme.floating 依赖 Theme 单例导入；少了它测试若只看绑定文本会一路绿到运行期。
+    assert.match(
+      source,
+      /^import EchoMusic\.Theme\s*$/m,
+      `${target.name} 缺 import EchoMusic.Theme，Theme.floating 会在运行期才炸`,
+    );
+    const counts = {};
+    for (const block of blocks) counts[block.name] = (counts[block.name] ?? 0) + 1;
+    assert.deepEqual(counts, target.counts, `${target.name} 的浮层共享控件实例数变了`);
+    for (const block of blocks)
+      assert.match(
+        block.text,
+        /colors:\s*Theme\.floating\s*$/m,
+        `${target.name} 的 ${block.name}（${block.objectName}）没有绑定 colors: Theme.floating`,
+      );
+  }
+});
+
+test('页面/部件面的贡献项保持宿主配色，不被误绑 Theme.floating', async () => {
+  const speedRun = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/SpeedRun.qml', import.meta.url),
+    'utf8',
+  );
+  // 挂在宿主播放页工具栏上：配色来自宿主部件调色板。
+  assert.match(speedRun, /colors:\s*EchoUiPartPalette\s*\{/);
+  assert.doesNotMatch(speedRun, /colors:\s*Theme\.floating/);
+
+  const quickToBottom = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/QuickToBottom.qml', import.meta.url),
+    'utf8',
+  );
+  // 与宿主「回到顶部」同款按钮，透传宿主按钮自身的 colors。
+  assert.doesNotMatch(quickToBottom, /colors:\s*Theme\.floating/);
+});
+
+// ── 行同步的真行为锁：把 QML 里的 applyRows 抽出来在 Node 里跑 ──
+
+test('applyRows 就地同步 ListModel：收敛、最小增删、行对象身份保留', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/QuickSwitchDialog.qml', import.meta.url),
+    'utf8',
+  );
+  const body = ['listOf', 'rowItem', 'applyRows']
+    .map((name) => qmlFunction(source, name))
+    .join('\n;\n');
+  // 单参数形式：new Function(源码, ...) 的多参数形式会把首参当形参名。
+  const applyRows = new Function(body + '\nreturn applyRows;')();
+  const published = (installationId, overrides = {}) => ({
+    installationId,
+    name: 'Plugin ' + installationId,
+    version: '1.0.0',
+    enabled: true,
+    toggleable: true,
+    hint: '运行中',
+    ...overrides,
+  });
+
+  // 空模型 → 3 行：三次定位插入，零删除、零角色写回。
+  const model = fakeListModel();
+  applyRows(model, [published('a'), published('b'), published('c')]);
+  assert.deepEqual(model.ids(), ['a', 'b', 'c']);
+  assert.equal(model.calls('insert').length, 3);
+  assert.equal(model.calls('remove').length, 0);
+  assert.equal(model.calls('setProperty').length, 0);
+
+  // 只改某行的 hint/enabled：不增不删，且只写变化行的变化角色。
+  const marks = ['a', 'b', 'c'].map((id) => model.identity(id));
+  const before = model.ops.length;
+  applyRows(model, [
+    published('a'),
+    published('b', { hint: '加载失败' }),
+    published('c', { enabled: false }),
+  ]);
+  assert.deepEqual(
+    model.ops.slice(before),
+    [
+      ['setProperty', 1, 'rowHint', '加载失败'],
+      ['setProperty', 2, 'rowEnabled', false],
+    ],
+    '内容未变的行必须一个角色都不写',
+  );
+  assert.equal(model.calls('insert').length, 3, '值变化不得触发增删');
+  assert.equal(model.calls('remove').length, 0);
+  assert.deepEqual(
+    ['a', 'b', 'c'].map((id) => model.identity(id)),
+    marks,
+  );
+
+  // 顺序置换 [A,B,C] → [C,A,B]：必须收敛，且没换位的行对象不被销毁。
+  const seqA = model.identity('a');
+  const seqB = model.identity('b');
+  applyRows(model, [published('c'), published('a'), published('b')]);
+  assert.deepEqual(model.ids(), ['c', 'a', 'b'], '定位插入必须让模型逐位收敛到发布顺序');
+  assert.equal(model.identity('a'), seqA, '原位保留的行不能被销毁重建');
+  assert.equal(model.identity('b'), seqB);
+  assert.equal(model.calls('insert').length, 4, '置换只补一行，不得整表重建');
+  assert.equal(model.calls('remove').length, 1);
+
+  // 尾部增删（前缀对齐时）：只补尾行 / 只删尾行，已有行对象一律不动。
+  const tail = fakeListModel();
+  applyRows(tail, [published('a'), published('b'), published('c')]);
+  const tailMarks = ['a', 'b', 'c'].map((id) => tail.identity(id));
+  applyRows(tail, [published('a'), published('b'), published('c'), published('d')]);
+  assert.deepEqual(tail.ids(), ['a', 'b', 'c', 'd']);
+  assert.equal(tail.calls('insert').length, 4);
+  assert.equal(tail.calls('remove').length, 0);
+  applyRows(tail, [published('a'), published('b')]);
+  assert.deepEqual(tail.ids(), ['a', 'b']);
+  assert.equal(tail.calls('insert').length, 4, '尾部缩短只删不插');
+  assert.equal(tail.calls('remove').length, 2);
+  assert.deepEqual(
+    ['a', 'b'].map((id) => tail.identity(id)),
+    tailMarks.slice(0, 2),
+    '尾部增删不得动到留在原位的行',
+  );
+
+  // 中间删除 [A,B,C] → [A,C] 同样收敛。
+  const middle = fakeListModel();
+  applyRows(middle, [published('a'), published('b'), published('c')]);
+  const middleA = middle.identity('a');
+  applyRows(middle, [published('a'), published('c')]);
+  assert.deepEqual(middle.ids(), ['a', 'c']);
+  assert.equal(middle.identity('a'), middleA);
+
+  // 置换叠加缩容 [C,A,B] → [A,B]：仍然逐位收敛，增删与行数同阶。
+  // 这里刻意不断言行对象身份：长度变化时先定位插入再尾删，被保留 installId 的行也可能以新对象
+  // 重建（真机表现为那一行的委托重建）。若将来改用 move() 复用行对象，本用例照样通过。
+  const composite = fakeListModel();
+  applyRows(composite, [published('c'), published('a'), published('b')]);
+  const compositeInserts = composite.calls('insert').length;
+  applyRows(composite, [published('a'), published('b')]);
+  assert.deepEqual(composite.ids(), ['a', 'b'], '置换叠加缩容必须收敛到发布顺序');
+  assert.equal(composite.calls('clear').length, 0, '整表清空会重建全部委托');
+  assert.ok(
+    composite.calls('insert').length - compositeInserts <= 2 &&
+      composite.calls('remove').length <= 3,
+    '复合迁移的增删必须与行数同阶，不得整表重建',
+  );
+
+  // 缺 installationId 的行不可寻址，丢掉；宿主序列对象与空发布都不能抛错。
+  const partial = fakeListModel();
+  applyRows(partial, [published('a'), { name: '没有安装实例' }, null]);
+  assert.deepEqual(partial.ids(), ['a']);
+  assert.equal(partial.calls('insert').length, 1);
+  applyRows(partial, { 0: published('z'), length: 1 });
+  assert.deepEqual(partial.ids(), ['z']);
+  applyRows(partial, undefined);
+  assert.deepEqual(partial.ids(), []);
+  // 空模型遇上 null 发布：不抛错、也不产生任何写操作。
+  const empty = fakeListModel();
+  assert.doesNotThrow(() => applyRows(empty, null));
+  assert.deepEqual(empty.ids(), []);
+  assert.equal(empty.ops.length, 0, '空发布不得对空模型发出增删');
 });

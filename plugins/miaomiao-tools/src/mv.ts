@@ -3,6 +3,8 @@
  * 选择规则与宿主 MvAudioSourcePlan 对齐（工程简化版，供单测与 entry 使用）。
  */
 
+import { finiteNumber } from './settings.ts';
+
 /** songMv 响应里的单个片源（MV 视频编码档）。 */
 export interface MvSource {
   readonly hash?: unknown;
@@ -29,18 +31,9 @@ export interface MvUrl {
   readonly backup_urls?: unknown;
 }
 
-const toNumber = (value: unknown): number => {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value.trim());
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  return 0;
-};
-
 const resolutionOf = (source: MvSource): number => {
-  const width = toNumber(source.width);
-  const height = toNumber(source.height);
+  const width = finiteNumber(source.width) ?? 0;
+  const height = finiteNumber(source.height) ?? 0;
   if (width > 0 && height > 0) return Math.min(width, height);
   if (height > 0) return height;
   const heights: Record<string, number> = { fhd: 1080, hd: 720, qhd: 540, sd: 432, ld: 270 };
@@ -48,7 +41,7 @@ const resolutionOf = (source: MvSource): number => {
 };
 
 const sizeOf = (source: MvSource): number => {
-  const size = toNumber(source.size_bytes);
+  const size = finiteNumber(source.size_bytes) ?? 0;
   return size > 0 ? size : Number.MAX_SAFE_INTEGER;
 };
 
@@ -65,9 +58,9 @@ export const pickMvVideo = (videos: readonly MvVideo[] | null | undefined): MvVi
   let bestRank = Number.NEGATIVE_INFINITY;
   for (const video of videos) {
     if (!video || video.audio_fallback_eligible !== true) continue;
-    if (!(toNumber(video.duration_ms) > 0)) continue;
+    if (!((finiteNumber(video.duration_ms) ?? 0) > 0)) continue;
     if (!Array.isArray(video.sources) || video.sources.length === 0) continue;
-    const rank = toNumber(video.recommendation_code);
+    const rank = finiteNumber(video.recommendation_code) ?? 0;
     if (!best || rank > bestRank) {
       best = video;
       bestRank = rank;

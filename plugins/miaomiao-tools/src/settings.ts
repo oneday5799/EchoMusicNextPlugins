@@ -1,5 +1,3 @@
-import type { JsonValue } from 'echo:plugin-sdk';
-
 /** 提前量：歌曲结束前多少毫秒弹出切歌预告。 */
 export const PREVIEW_LEAD_MS = 5000;
 /** 旧宿主没有年费字段时，用到期时间距今的天数兜底推断年费档。 */
@@ -42,6 +40,7 @@ export const DEFAULT_SETTINGS = {
   quickToBottom: false,
   speedrun: false,
   mvAudio: false,
+  quickSwitch: false,
   vipTier: 'auto' as VipTierSetting,
 };
 
@@ -52,8 +51,9 @@ export type Settings = {
   quickToBottom: boolean;
   speedrun: boolean;
   mvAudio: boolean;
+  quickSwitch: boolean;
   vipTier: VipTierSetting;
-} & Record<string, JsonValue>;
+};
 
 const isTierSetting = (value: unknown): value is VipTierSetting =>
   typeof value === 'string' && (VIP_TIER_SETTINGS as readonly string[]).includes(value);
@@ -73,6 +73,7 @@ export const normalizeSettings = (value: unknown): Settings => {
     quickToBottom: source.quickToBottom === true,
     speedrun: source.speedrun === true,
     mvAudio: source.mvAudio === true,
+    quickSwitch: source.quickSwitch === true,
     vipTier: normalizeTier(source.vipTier),
   };
 };
@@ -106,7 +107,11 @@ export interface QueueRow {
   queuedNext?: unknown;
 }
 
-const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+/** 只认字符串；非字符串（含 null/数字/对象）一律当成空串。展示文案用它。 */
+export const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+/** 标识类字段（安装 id、状态码）顺带去首尾空白；展示文案不要用，以免改动用户可见文本。 */
+export const trimText = (value: unknown): string => text(value).trim();
 
 const rowHint = (row: QueueRow | null | undefined): NextTrackHint | null => {
   if (!row || typeof row !== 'object') return null;
@@ -187,14 +192,12 @@ export function pickFmNext(
   return null;
 }
 
-/** 是否应在本次 timeupdate 弹出预告；同一首歌只弹一次由调用方去重。 */
+/** 是否应在本次 timeupdate 弹出预告；「同一首歌只弹一次」由调用方用曲目状态去重。 */
 export function shouldPreview(
   positionMs: number,
   durationMs: number,
-  shown: boolean,
   leadMs = PREVIEW_LEAD_MS,
 ): boolean {
-  if (shown) return false;
   if (!Number.isFinite(positionMs) || !Number.isFinite(durationMs)) return false;
   if (durationMs <= leadMs) return false;
   return positionMs >= durationMs - leadMs && positionMs < durationMs;
@@ -220,7 +223,8 @@ export interface VipCache {
   listeningSpeed: number | null;
 }
 
-const finiteNumber = (value: unknown): number | null => {
+/** 只接受能转成有限数字的 number/数字字符串，其余（含 null、空串、NaN）返回 null。 */
+export const finiteNumber = (value: unknown): number | null => {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (typeof value === 'string' && value.trim() !== '') {
     const parsed = Number(value);

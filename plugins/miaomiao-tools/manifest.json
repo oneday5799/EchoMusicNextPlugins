@@ -11,7 +11,7 @@
   "kind": "qml-js",
   "entry": "entry.mjs",
   "requires": {
-    "hostVersion": ">=0.1.13",
+    "hostVersion": ">=0.1.15",
     "sdkVersion": ">=1.0.0 <2.0.0",
     "features": [
       "lifecycle",
@@ -21,17 +21,22 @@
       "storage",
       "playback.queue",
       "playback.queues",
+      "playback.controls",
       "playback.climax",
       "ui.settings",
       "ui.state",
       "ui.toast",
       "ui.parts",
       "ui.composition",
+      "ui.titlebar",
+      "ui.dialogs",
+      "ui.dialogs.loading",
+      "plugins.management",
       "kugou.api",
       "playback.audioSource"
     ]
   },
-  "capabilities": ["kugouApi", "audioSource"],
+  "capabilities": ["kugouApi", "audioSource", "pluginsRead", "pluginsControl"],
   "contexts": ["main"],
   "tags": ["播放", "工具", "体验"]
 }

@@ -19,7 +19,10 @@ Item {
     required property EchoPluginContext plugin
     required property EchoUiPartRef part
 
-    readonly property bool featureOn: owner.plugin.ui.state.mvAudio === true
+    // 首帧 plugin.ui.state 可能还没发布：集中兜底一次，不在每个取值点重复判空。
+    // 刻意不叫 state：Item 自带 state 字符串属性，同名会覆盖宿主的状态机入口。
+    readonly property var published: owner.plugin.ui.state || ({})
+    readonly property bool featureOn: owner.published.mvAudio === true
     // Window / Overlay 附着属性只能在 Item 派生类型上求值；非 Item（Timer）与函数统一从这里取。
     readonly property bool windowAlive: Window.window !== null
     readonly property var overlayItem: Overlay.overlay

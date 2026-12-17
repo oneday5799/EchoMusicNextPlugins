@@ -12,7 +12,8 @@ Item {
     required property EchoPluginContext plugin
     required property EchoUiPartRef part
 
-    readonly property var settings: plugin.ui.state
+    // 首帧 plugin.ui.state 可能还没发布：集中兜底一次，不在每个取值点重复判空。
+    readonly property var settings: plugin.ui.state || ({})
     readonly property bool switchOn: settings.quickToBottom === true
     readonly property real position: Number(part.state.position ?? 0)
     readonly property bool atBottom: part.state.atBottom === true

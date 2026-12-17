@@ -2,7 +2,9 @@ import {
   awaitOperation,
   type AudioSourceContext,
   type AudioSourceValue,
+  type EchoPluginAction,
   type EchoPluginContext,
+  type EchoPluginDialog,
   type EchoPluginOperation,
   type EchoPluginRegistration,
   type EchoUiContribution,
@@ -39,6 +41,13 @@ import {
   shouldSkipClimax,
 } from './speedrun';
 import { collectMvHashes, pickMvVideo, usableMvUrls, type MvVideo } from './mv';
+import {
+  mergeQuickRow,
+  normalizeQuickRows,
+  quickErrorMessage,
+  quickRowViews,
+  type QuickRow,
+} from './quickswitch';
 
 const STORAGE_KEY = 'settings';
 const VIP_STORAGE_KEY = 'vip-cache';
@@ -97,6 +106,17 @@ interface MvBinding {
 
 let mvBinding: MvBinding | null = null;
 
+/**
+ * 「快捷开关」弹窗的会话内状态：目录只随订阅存在，关窗即丢；
+ * `quickOpening` 覆盖「弹窗正文正在异步构造」这段窗口，避免连点叠加弹窗。
+ */
+let quickRows: QuickRow[] = [];
+let quickWatch: EchoPluginRegistration | null = null;
+let quickDialog: EchoPluginDialog | null = null;
+let quickOpening = false;
+/** 正在写入的安装实例；宿主保存期间禁止再次提交。 */
+let quickPending = '';
+
 interface RegistrationSlot<T extends { dispose(): void }> {
   current: T | null;
   epoch: number;
@@ -117,6 +137,7 @@ const previewSlot = registrationSlot<EchoPluginRegistration>();
 const trackSlot = registrationSlot<EchoPluginRegistration>();
 const climaxSlot = registrationSlot<EchoPluginRegistration>();
 const endedSlot = registrationSlot<EchoPluginRegistration>();
+const quickSwitchSlot = registrationSlot<EchoPluginAction>();
 
 let accountChangedHandler: (() => void) | null = null;
 let sessionInvalidatedHandler: (() => void) | null = null;
@@ -325,7 +346,7 @@ const showPreview = (ctx: EchoPluginContext): void => {
   const durationMs = Number(snapshot?.durationMs);
   if (Number.isFinite(durationMs) && durationMs > 0) activeTrack.durationMs = durationMs;
   const position = Number(snapshot?.positionMs ?? ctx.player.positionMs);
-  if (!shouldPreview(position, activeTrack.durationMs, false)) return;
+  if (!shouldPreview(position, activeTrack.durationMs)) return;
   const hint = nextTrackHint(ctx);
   // 队列/FM 数据尚未就绪时留到下一次 timeupdate 再试，而不是提前放弃。
   if (!hint) return;
@@ -355,7 +376,8 @@ function statePayload(ctx: EchoPluginContext): Record<string, JsonValue> {
     vipSpeed: effectiveSpeed.multiplier,
     vipSpeedKnown: effectiveSpeed.known,
     vipTierResolved: effectiveSpeed.tier,
-    vipSpeedSource: effectiveSpeed.source,
+    quickSwitchRows: quickRowViews(quickRows, quickPending) as unknown as JsonValue[],
+    quickSwitchPending: quickPending,
   };
 }
 
@@ -668,6 +690,121 @@ function syncVipListeners(ctx: EchoPluginContext): void {
   }
 }
 
+// ── 快捷开关：标题栏入口 + 弹窗内启停已安装插件 ──
+
+/**
+ * 释放弹窗带来的副作用。只有句柄仍是当前弹窗时才处理：`close()` 会同步回调
+ * `closed`，主动关闭路径已经先清理过一次，重入必须直接返回。
+ */
+function releaseQuickSwitch(ctx: EchoPluginContext | undefined, handle: EchoPluginDialog | null) {
+  if (handle && quickDialog !== handle) return;
+  const had = Boolean(quickDialog || quickWatch || quickRows.length || quickPending);
+  quickDialog = null;
+  if (quickWatch) {
+    const watch = quickWatch;
+    quickWatch = null;
+    watch.dispose();
+  }
+  quickRows = [];
+  quickPending = '';
+  if (had && ctx && !disposed && ctx.active) ctx.ui.setState(statePayload(ctx));
+}
+
+/** 主动收场（关开关、重置、停用）：先清理引用再让宿主收窗。 */
+function closeQuickSwitch(ctx?: EchoPluginContext): void {
+  const handle = quickDialog;
+  releaseQuickSwitch(ctx, handle);
+  if (handle) handle.close();
+}
+
+async function openQuickSwitchDialog(ctx: EchoPluginContext): Promise<void> {
+  if (disposed || !ctx.active || !desired.quickSwitch) return;
+  if (quickOpening || quickDialog) return;
+  const session = sessionEpoch;
+  quickOpening = true;
+  try {
+    const handle = await awaitOperation(
+      ctx.ui.showDialog({
+        component: 'qml/QuickSwitchDialog.qml',
+        width: 420,
+        title: '快捷开关',
+        modal: true,
+        closeOnMask: true,
+        loading: true,
+      }),
+    );
+    // 加载期间插件可能被停用/换会话，或用户关掉了开关：不把弹窗留给旧会话。
+    if (disposed || session !== sessionEpoch || !ctx.active || !desired.quickSwitch) {
+      handle.close();
+      return;
+    }
+    quickDialog = handle;
+    handle.closed.connect(() => releaseQuickSwitch(ctx, handle));
+    const watch = await awaitOperation(
+      ctx.pluginManagement.observe('quick-switch', (rows) => {
+        // 宿主会合并同一轮事件并跳过相同内容；这里只认当前弹窗的推送。
+        if (disposed || session !== sessionEpoch || quickDialog !== handle) return;
+        quickRows = normalizeQuickRows(rows);
+        ctx.ui.setState(statePayload(ctx));
+      }),
+    );
+    if (disposed || session !== sessionEpoch || quickDialog !== handle) {
+      watch.dispose();
+      handle.close();
+      return;
+    }
+    quickWatch = watch;
+    // 换账号或撤销读取授权会由宿主销毁订阅句柄；此时列表已不可信，收窗而不是留着陈旧行。
+    watch.activeChanged.connect(() => {
+      if (disposed || session !== sessionEpoch || quickDialog !== handle || watch.active) return;
+      closeQuickSwitch(ctx);
+      void ctx.toast.warning('插件目录授权已失效，请重新打开快捷开关', { durationMs: 3000 });
+    });
+    handle.loading = false;
+    ctx.ui.setState(statePayload(ctx));
+  } catch (error) {
+    const code = (error as Error & { code?: string })?.code;
+    // 正文加载期间用户按遮罩/Esc 关掉弹窗（Canceled）不算故障。
+    closeQuickSwitch(ctx);
+    if (!disposed && code !== 'Canceled') {
+      void ctx.toast.warning('快捷开关打开失败：' + quickErrorMessage(code), { durationMs: 3000 });
+    }
+  } finally {
+    quickOpening = false;
+  }
+}
+
+/**
+ * 切换一个安装实例：写入的是宿主保存的启用偏好，运行结果由目录订阅另行推送，
+ * 所以回执只做即时合并，不做乐观更新。一次只允许一个在途写入。
+ */
+async function toggleQuickPlugin(ctx: EchoPluginContext, installationId: string): Promise<void> {
+  if (disposed || !ctx.active || !desired.quickSwitch || quickPending) return;
+  const row = quickRows.find((item) => item.installationId === installationId);
+  // 宿主判定不可切换（自身、依赖链、安全模式……）或目录里没有这一行：不发起写入。
+  if (!row || !row.canToggle) return;
+  const session = sessionEpoch;
+  const handle = quickDialog;
+  quickPending = installationId;
+  ctx.ui.setState(statePayload(ctx));
+  try {
+    const receipt = await awaitOperation(
+      ctx.pluginManagement.setEnabled(installationId, !row.enabled),
+    );
+    if (disposed || session !== sessionEpoch || quickDialog !== handle) return;
+    quickRows = mergeQuickRow(quickRows, receipt);
+  } catch (error) {
+    if (disposed || session !== sessionEpoch || quickDialog !== handle) return;
+    const code = (error as Error & { code?: string })?.code;
+    void ctx.toast.warning(quickErrorMessage(code), { durationMs: 3000 });
+  } finally {
+    if (handle && quickDialog === handle && quickPending === installationId) {
+      quickPending = '';
+      if (!disposed && ctx.active) ctx.ui.setState(statePayload(ctx));
+    }
+  }
+}
+
 function releaseRegistrationSlots(ctx?: EchoPluginContext): void {
   disposeSlot(singleClickSlot);
   disposeSlot(quickToBottomSlot);
@@ -679,6 +816,8 @@ function releaseRegistrationSlots(ctx?: EchoPluginContext): void {
   disposeSlot(trackSlot);
   disposeSlot(climaxSlot);
   disposeSlot(endedSlot);
+  disposeSlot(quickSwitchSlot);
+  closeQuickSwitch(ctx);
 
   ++vipListenersEpoch;
   const vipOwner = ctx ?? vipContext;
@@ -768,6 +907,18 @@ function syncRegistrations(ctx: EchoPluginContext): void {
     }),
   );
 
+  // 标题栏入口只在开关打开期间存在；弹窗本体由 onClick 按需创建（见 openQuickSwitchDialog）。
+  syncSlot(quickSwitchSlot, desired.quickSwitch, () =>
+    ctx.ui.registerTitlebarActionDefinition('quick-switch', {
+      title: '快捷开关',
+      icon: 'adjustments-horizontal',
+      tooltip: '快捷开关插件',
+      defaultPlacement: 'toolbar',
+      order: 110,
+      onClick: () => openQuickSwitchDialog(ctx),
+    }),
+  );
+
   syncSlot(previewSlot, previewNeeded(), (token) =>
     ctx.player.on(
       'miaomiao-preview',
@@ -832,6 +983,33 @@ function syncRegistrations(ctx: EchoPluginContext): void {
   syncVipListeners(ctx);
 }
 
+/**
+ * 丢弃会话内状态。onDispose 的回滚与 deactivate 共用这一份，避免两套收尾各自漂移；
+ * 注意不含 writes 链——停用前在途的写入必须先于下次启用的写入落盘。
+ */
+const dropSessionState = (): void => {
+  lastActivated = { key: '', at: 0 };
+  activeTrack = null;
+  previewTickAt = 0;
+  vipRequest = null;
+  effectiveSpeed = UNKNOWN_SPEED;
+  // 速刷与 MV 绑定都是会话内状态；高潮模型与解析器句柄由宿主维护，插件不留副本。
+  speedrunActive = false;
+  speedTrack = null;
+  mvBinding = null;
+};
+
+/**
+ * 结束当前会话：作废令牌、释放所有注册槽位并丢弃会话内状态。
+ * onDispose 与「注册中途失败」的回滚共用这一份清理，避免出现两套行为不一致的收尾。
+ */
+const endSession = (ctx: EchoPluginContext): void => {
+  disposed = true;
+  sessionEpoch += 1;
+  releaseRegistrationSlots(ctx);
+  dropSessionState();
+};
+
 export function activate(ctx: EchoPluginContext) {
   const session = ++sessionEpoch;
   disposed = false;
@@ -874,6 +1052,8 @@ export function activate(ctx: EchoPluginContext) {
         mvBinding = null;
         restoreMusicSource = wasPlaying;
       }
+      // 快捷开关关闭时标题栏入口连同弹窗一起撤下：弹窗里展示的是别的插件状态。
+      if (!desired.quickSwitch) closeQuickSwitch(ctx);
       syncRegistrations(ctx);
       if (restoreMusicSource) reloadCurrentSource(ctx);
       // 切回自动识别时补一次刷新；缓存新鲜时 loadVipDetail 会直接复用。
@@ -910,6 +1090,11 @@ export function activate(ctx: EchoPluginContext) {
       setMvAudioActive(ctx);
       return undefined;
     });
+    ctx.registerCommand('miaomiao.quickToggle', (args) => {
+      if (!sessionActive()) return undefined;
+      const id = String((args as Record<string, unknown> | undefined)?.installationId ?? '');
+      return toggleQuickPlugin(ctx, id);
+    });
     // MV 注入排查用：注入器在状态变化时上报一条，落在插件存储里便于诊断。
     ctx.registerCommand('miaomiao.diag', (args) => {
       if (!sessionActive()) return undefined;
@@ -917,17 +1102,22 @@ export function activate(ctx: EchoPluginContext) {
       return undefined;
     });
 
-    if (!ctx.ui.registerSettings('qml/Settings.qml')) throw new Error('无法注册设置面板');
+    try {
+      if (!ctx.ui.registerSettings('qml/Settings.qml')) throw new Error('无法注册设置面板');
+    } catch (error) {
+      // 面板都注册不上等于这一轮会话没起来：当场回滚已注册的命令槽位并作废令牌，
+      // 否则后续 patch 会继续往宿主里补注册，留下一个没有设置页的半初始化会话。
+      endSession(ctx);
+      throw error;
+    }
 
     syncRegistrations(ctx);
 
+    // session 是本轮令牌：宿主把上一轮的 dispose 迟到投递到新会话之后时，
+    // 令牌已经不符，绝不能拿旧会话的清理去冻结新会话。
     ctx.onDispose(() => {
-      disposed = true;
-      sessionEpoch += 1;
-      releaseRegistrationSlots(ctx);
-      lastActivated = { key: '', at: 0 };
-      activeTrack = null;
-      previewTickAt = 0;
+      if (session !== sessionEpoch) return;
+      endSession(ctx);
     });
   });
 }
@@ -936,16 +1126,7 @@ export function deactivate() {
   disposed = true;
   sessionEpoch += 1;
   releaseRegistrationSlots();
-  lastActivated = { key: '', at: 0 };
   // 保留 writes 链：停用前在途的写入必须先于下次启用的写入落盘，否则旧值会覆盖新值。
   // 允许下次启用重新发起会员查询；旧请求的回调会因 disposed/userId 校验自行作废。
-  vipRequest = null;
-  effectiveSpeed = UNKNOWN_SPEED;
-  activeTrack = null;
-  previewTickAt = 0;
-  // 速刷是会话内状态；高潮模型由宿主维护，插件不保留自己的缓存或在途请求。
-  speedrunActive = false;
-  speedTrack = null;
-  // MV音频绑定同样是会话内状态；解析器随作用域销毁一并失效。
-  mvBinding = null;
+  dropSessionState();
 }

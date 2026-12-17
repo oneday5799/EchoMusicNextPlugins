@@ -12,13 +12,15 @@ ColumnLayout {
 
     required property EchoPluginContext plugin
 
-    readonly property var s: plugin.ui.state
+    // 首帧 plugin.ui.state 可能还没发布：集中兜底一次，不在每个取值点重复判空。
+    readonly property var s: plugin.ui.state || ({})
     readonly property bool singleClick: settingsRoot.s.singleClick === true
     readonly property bool nextPreview: settingsRoot.s.nextPreview === true
     readonly property bool completionExp: settingsRoot.s.completionExp === true
     readonly property bool quickToBottom: settingsRoot.s.quickToBottom === true
     readonly property bool speedrun: settingsRoot.s.speedrun === true
     readonly property bool mvAudio: settingsRoot.s.mvAudio === true
+    readonly property bool quickSwitch: settingsRoot.s.quickSwitch === true
     readonly property string vipTier: typeof settingsRoot.s.vipTier === "string" ? settingsRoot.s.vipTier : "auto"
     readonly property bool vipSpeedKnown: settingsRoot.s.vipSpeedKnown === true
     readonly property real vipSpeed: typeof settingsRoot.s.vipSpeed === "number" ? settingsRoot.s.vipSpeed : 1
@@ -90,7 +92,7 @@ ColumnLayout {
                 }
                 Label {
                     Layout.fillWidth: true
-                    text: qsTr("六个独立开关，按需开启；关闭后不产生任何额外行为。")
+                    text: qsTr("七个独立开关，按需开启；关闭后不产生任何额外行为。")
                     font: Theme.font(12, Theme.regularWeight)
                     color: Theme.floatingSecondaryText
                     wrapMode: Text.Wrap
@@ -132,6 +134,8 @@ ColumnLayout {
             }
             EchoSwitch {
                 objectName: "miaomiaoSingleClickSwitch"
+                // 设置面板渲染在浮层里：共享控件默认用页面配色，逐个改绑浮层配色。
+                colors: Theme.floating
                 checked: settingsRoot.singleClick
                 Accessible.name: qsTr("单击播放")
                 onToggled: settingsRoot.run("miaomiao.patch", { singleClick: checked })
@@ -172,6 +176,8 @@ ColumnLayout {
             }
             EchoSwitch {
                 objectName: "miaomiaoNextPreviewSwitch"
+                // 设置面板渲染在浮层里：共享控件默认用页面配色，逐个改绑浮层配色。
+                colors: Theme.floating
                 checked: settingsRoot.nextPreview
                 Accessible.name: qsTr("切歌预告")
                 onToggled: settingsRoot.run("miaomiao.patch", { nextPreview: checked })
@@ -216,6 +222,8 @@ ColumnLayout {
                 }
                 EchoSwitch {
                     objectName: "miaomiaoCompletionExpSwitch"
+                    // 设置面板渲染在浮层里：共享控件默认用页面配色，逐个改绑浮层配色。
+                    colors: Theme.floating
                     checked: settingsRoot.completionExp
                     Accessible.name: qsTr("完播经验")
                     onToggled: settingsRoot.run("miaomiao.patch", { completionExp: checked })
@@ -312,6 +320,8 @@ ColumnLayout {
             }
             EchoSwitch {
                 objectName: "miaomiaoQuickToBottomSwitch"
+                // 设置面板渲染在浮层里：共享控件默认用页面配色，逐个改绑浮层配色。
+                colors: Theme.floating
                 checked: settingsRoot.quickToBottom
                 Accessible.name: qsTr("快速到底")
                 onToggled: settingsRoot.run("miaomiao.patch", { quickToBottom: checked })
@@ -352,6 +362,8 @@ ColumnLayout {
             }
             EchoSwitch {
                 objectName: "miaomiaoSpeedrunSwitch"
+                // 设置面板渲染在浮层里：共享控件默认用页面配色，逐个改绑浮层配色。
+                colors: Theme.floating
                 checked: settingsRoot.speedrun
                 Accessible.name: qsTr("速刷模式")
                 onToggled: settingsRoot.run("miaomiao.patch", { speedrun: checked })
@@ -392,9 +404,53 @@ ColumnLayout {
             }
             EchoSwitch {
                 objectName: "miaomiaoMvAudioSwitch"
+                // 设置面板渲染在浮层里：共享控件默认用页面配色，逐个改绑浮层配色。
+                colors: Theme.floating
                 checked: settingsRoot.mvAudio
                 Accessible.name: qsTr("MV音频")
                 onToggled: settingsRoot.run("miaomiao.patch", { mvAudio: checked })
+            }
+        }
+    }
+
+    // ── 开关：快捷开关 ──
+    Rectangle {
+        Layout.fillWidth: true
+        radius: 16
+        color: Theme.floating.elevated
+        border.color: Theme.floatingBorder
+        implicitHeight: quickSwitchBody.implicitHeight + 28
+
+        RowLayout {
+            id: quickSwitchBody
+            anchors.fill: parent
+            anchors.margins: 14
+            spacing: 12
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: 3
+                Label {
+                    text: qsTr("快捷开关")
+                    font: Theme.font(13, Theme.semiboldWeight)
+                    color: Theme.floatingText
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("标题栏出现一个入口，点开即可启用或停用已安装的插件，不用再进插件管理页。")
+                    font: Theme.font(12, Theme.regularWeight)
+                    color: Theme.floatingSecondaryText
+                    wrapMode: Text.Wrap
+                }
+            }
+            EchoSwitch {
+                objectName: "miaomiaoQuickSwitchSwitch"
+                // 设置面板渲染在浮层里：共享控件默认用页面配色，逐个改绑浮层配色。
+                colors: Theme.floating
+                checked: settingsRoot.quickSwitch
+                Accessible.name: qsTr("快捷开关")
+                onToggled: settingsRoot.run("miaomiao.patch", { quickSwitch: checked })
             }
         }
     }

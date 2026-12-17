@@ -1,6 +1,6 @@
 # 妙妙小工具（miaomiao-tools）
 
-六个互相独立的小开关，全部在插件设置面板里控制，默认关闭。
+七个互相独立的小开关，全部在插件设置面板里控制，默认关闭。
 
 | 开关     | 行为                                               |
 | -------- | -------------------------------------------------- |
@@ -10,6 +10,7 @@
 | 快速到底 | 在宿主「回到顶部」正上方加一个「快速到底」按钮     |
 | 速刷模式 | 播放页右侧加「速刷」按钮：从高潮段起播、唱完切歌   |
 | MV音频   | 音质面板加「MV音频」选项：切换到歌曲 MV 的音轨播放 |
+| 快捷开关 | 标题栏加入口：弹窗里直接启用/停用已安装的插件      |
 
 ## 单击播放
 
@@ -19,7 +20,9 @@
 
 ## 切歌预告
 
-在 `timeupdate` 里按 `positionMs >= durationMs - 5000` 判定，每首歌（`clock.trackSeq`）只提示一次。
+在 `timeupdate` 里按 `positionMs >= durationMs - 5000` 判定。宿主 `clock.trackSeq` 恒为 "0"
+（`PlaybackService::m_sequence` 从不自增），不能用来去重；「每首歌只提示一次」由插件按曲目身份
+（`track.id`，为空时用 hash 兜底）记录，换歌后重新装填。
 下一首的推断对齐宿主 `TrackTransitionController::nextIndex` 与 `PersonalFmController::decision`：
 
 - 私人 FM：先看队列里「下一首播放」的插队项，再看当前行之后的 FM 队列行，最后才用缓冲推荐；
@@ -127,15 +130,55 @@ contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身�
   条目；同一编码先比较最高/最低分辨率；候选哈希大小写不敏感去重。
 - MV 绑定期间速刷模式暂停跳转与切歌（两份音轨时间轴不同）；关闭设置开关会立即退出 MV
   并回到普通音源。
+- 进入与退出 MV 都会重播当前歌曲：有队列行时走 `playIndex`（与宿主重试同一条路径），否则
+  `stop` + `play`（`entry.ts` 的 `reloadCurrentSource`）。两个方向上播放进度都会归零——重播是
+  让宿主重新走一遍音源解析的必要代价，不是多余的状态写入。
+
+排查用：注入器每次状态变化通过 `miaomiao.diag` 命令上报一条记录，落在插件存储的 `mv-diag` 键里。
+它只在 `mvAudio` 开启时写入，条数达到 60 时先裁到最近 40 条再追加（`entry.ts` 的 `pushMvDiag`），只用于
+回答「为什么没出现 MV音频 这一行」，不参与任何决策，也不被 UI 读取。
 
 已知局限：MV 音轨与录音室版本时长/时间轴可能不同，进度、歌词与高潮标记按 MV 音轨重新计算；
 需要歌曲关联 MV（`track.songId` 有效）且已登录；开启歌曲音效时不接管（会提示先关闭音效）。
+注入还依赖宿主音质行的 `objectName` 约定：`qml/MvQualityInjector.qml` 的 `isQualityRow` 硬编码了
+宿主当前的 8 个音质键（`standard`、`higher`、`flac`、`hi_res`、`viper_tape`、`viper_clear`、
+`viper_atmos`、`cloud`），宿主新增或改名后这里要跟着更新，否则那一行不会被认作插入锚点。
+
+## 快捷开关
+
+开关打开后标题栏出现「快捷开关」入口（`ui.titlebar`，图标 `adjustments-horizontal`），点击弹出
+`QuickSwitchDialog.qml`（`ui.dialogs`）列出已安装插件，就地启用/停用，不必再进宿主插件管理页。
+
+- 数据只来自宿主 `ctx.pluginManagement`（feature `plugins.management`，能力 `pluginsRead` +
+  `pluginsControl`）。弹窗存续期间用 `observe('quick-switch', …)` 订阅目录：首次推送当前内容，
+  之后宿主合并同一轮变更、相同内容不重复推送；关窗（遮罩/Esc/✕）、关掉开关、重置或停用插件
+  都会取消订阅并丢弃缓存，不保留跨会话的插件状态；
+- 每行的**开关绑定宿主已保存的 `enabled`**，右侧说明里的「运行中」来自 `state === 'Active'`——
+  已启用仍可能正在加载（`Activating`）、加载失败（`Failed`）或被依赖阻塞（`Blocked`）；
+- 副标题优先说这一行自己的持久原因（自身、依赖链、不兼容、安全模式），其次说运行状态；
+  写入在途的那一行显示「正在保存…」。宿主的 `PluginRuntime::managementRow` 把 `Busy` 判成
+  `busy || entry.retirementPending || entry.mutation != Entry::None`——既可能是写入期间加在整张目录上的
+  瞬时锁，也可能是这一行自身正在退役或变更在途，行数据分不出这两者，所以不拿来盖每行的状态文案，
+  否则一次开关会让整表看起来都出错了；
+- 启停走 `miaomiao.quickToggle` 命令：`canToggle` 为假的行（自身、会影响自身运行的依赖链、
+  安全模式、不兼容、宿主正忙）不发写入；一次只允许一个在途写入，写入期间整表禁用，避免重复提交；
+  回执只合并该行，运行结果仍以订阅推送为准，不做乐观更新；
+- 首次读取目录会申请**读取授权**，首次启停再单独申请**控制授权**；被拒绝或宿主报错时按原因提示
+  （如「未获得宿主授权，无法切换插件」「插件已变化，请重新打开列表」），不暴露原始错误码；
+- 换账号或撤销读取授权会由宿主销毁订阅句柄：此时列表已不可信，直接收窗并提示重新打开，
+  不会留下陈旧行；再次点击入口会重新订阅；
+- 正文异步构造期间的连点不会叠加第二个弹窗；弹窗在会话结束后才送达时自行关闭，旧回调不再落地。
+
+已知局限：只能启停，不能安装、升级、卸载或修改其它插件的设置；本插件与依赖本插件的条目由宿主判定为
+不可切换，请在宿主插件管理页操作。
 
 ## 兼容性
 
-- `requires.hostVersion: >=0.1.13`（完播经验依赖新版会员字段与 `userGradeInfo.listening_speed`；
-  速刷依赖 `playback.climax` 与 `climaxchange`），`sdkVersion: >=1.0.0 <2.0.0`。
-- 插件整体需要 `kugouApi` 能力（会员档位与 `songMv`/`videoUrl`）与 `audioSource` 能力（MV 音频解析器）；
+- `requires.hostVersion: >=0.1.15`（完播经验依赖新版会员字段与 `userGradeInfo.listening_speed`；
+  速刷依赖 `playback.climax` 与 `climaxchange`；快捷开关依赖 `ctx.pluginManagement`），
+  `sdkVersion: >=1.0.0 <2.0.0`。
+- 插件整体需要 `kugouApi` 能力（会员档位与 `songMv`/`videoUrl`）、`audioSource` 能力（MV 音频解析器）
+  与 `pluginsRead` / `pluginsControl` 能力（快捷开关的读取与启停）；
   高潮标记本身无需额外授权。未登录时按无 VIP 计算，MV音频不可用。
 - 所有开关状态通过 `ctx.io` 持久化，重启后恢复。
 - 停用再启用会重置会话内状态（当前曲目、点击去重窗口、节流时间戳），会员请求以启用轮次

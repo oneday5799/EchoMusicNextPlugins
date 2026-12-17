@@ -17,7 +17,9 @@ ColumnLayout {
     required property EchoPluginContext plugin
 
     readonly property var snap: row.plugin.player.snapshot
-    readonly property bool armed: row.plugin.ui.state.mvActive === true
+    // 首帧 plugin.ui.state 可能还没发布：集中兜底一次，不在每个取值点重复判空。
+    readonly property var published: row.plugin.ui.state || ({})
+    readonly property bool armed: row.published.mvActive === true
     readonly property bool playing: row.snap ? String(row.snap.effectiveQuality ?? "") === "mv" : false
     readonly property bool selected: row.armed || row.playing
     readonly property bool ready: row.snap ? row.snap.hasTrack === true && row.snap.loading !== true : false
