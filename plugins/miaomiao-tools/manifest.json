@@ -38,5 +38,9 @@
   },
   "capabilities": ["kugouApi", "audioSource", "pluginsRead", "pluginsControl"],
   "contexts": ["main"],
-  "tags": ["播放", "工具", "体验"]
+  "tags": ["播放", "工具", "体验"],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/miaomiao-tools-v1.0.5/miaomiao-tools-1.0.5.echomod",
+    "sha256": "e27c46e14ca1402ed50705293fcd96a538c02c0e911f140a3574e6b3c22480f4"
+  }
 }
