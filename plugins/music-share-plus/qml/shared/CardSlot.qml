@@ -26,7 +26,7 @@ Item {
     /** true：等比缩放并在槽位内居中（可能留边）；false：撑满槽位（导出舞台，两个方向的比例只差不到一个像素） */
     property bool fit: true
 
-    readonly property Item instance: loader.item
+    readonly property Item instance: slot.asItem(loader.item)
     /** 模板是否已经实例化；异步加载期间为 false */
     readonly property bool ready: loader.status === Loader.Ready && loader.item !== null
     /** 有模板源但还没就绪；占位骨架据此显隐 */
@@ -82,8 +82,21 @@ Item {
         return slot.instance ? loadingImages(slot.instance) : 0
     }
 
+    /**
+     * Loader.item 在静态类型里是 QObject，直接绑给 Item 会触发 [incompatible-type]。
+     * asItem 只做一次类型收窄——传进去什么就返回什么，不改取值也不改绑定的触发时机。
+     */
+    function asItem(node: Item): Item {
+        return node
+    }
+
+    /** status 只在 Image 上有；调用处已用 instanceof 判定过，这里收窄后再读 */
+    function imageLoading(node: Image): bool {
+        return node.status === Image.Loading
+    }
+
     function loadingImages(node: Item): int {
-        var count = node instanceof Image && node.status === Image.Loading ? 1 : 0
+        var count = node instanceof Image && slot.imageLoading(node) ? 1 : 0
         for (var i = 0; i < node.children.length; i += 1)
             count += loadingImages(node.children[i])
         return count

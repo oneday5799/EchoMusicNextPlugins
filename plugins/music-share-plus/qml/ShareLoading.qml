@@ -18,6 +18,18 @@ Item {
 
     implicitHeight: 640
 
+    // ---- 模板缩略图骨架的几何常量（宽窄两套版面共用，勿再写字面量） ----
+    /** 占位卡片数量 = ShareDialog 模板网格最多展示的模板数 */
+    readonly property int cardCount: 12
+    /** 单张占位卡片的宽度；高度按 cardRatio 推出 */
+    readonly property int cardWidth: 100
+    /** 占位卡片的高宽比，与模板缩略图一致 */
+    readonly property real cardRatio: 1.4
+    /** 缩略图网格的列间距 */
+    readonly property int cardGap: 12
+    /** 一列占用的横向步长：卡片宽 + 间距，用于估算当前宽度能排几列 */
+    readonly property int cardPitch: cardWidth + cardGap
+
     component Bone: Rectangle {
         property real boneRadius: 8
 
@@ -65,15 +77,15 @@ Item {
 
                 Grid {
                     width: parent.width
-                    columns: Math.max(1, Math.min(12, Math.floor((width + 12) / 112)))
-                    spacing: 12
+                    columns: Math.max(1, Math.min(root.cardCount, Math.floor((width + root.cardGap) / root.cardPitch)))
+                    spacing: root.cardGap
 
                     Repeater {
-                        model: 12
+                        model: root.cardCount
 
                         Item {
-                            width: 100
-                            height: Math.round(100 * 1.4)
+                            width: root.cardWidth
+                            height: Math.round(root.cardWidth * root.cardRatio)
 
                             Bone {
                                 anchors.fill: parent
@@ -136,15 +148,15 @@ Item {
         }
         Grid {
             width: parent.width
-            columns: Math.max(1, Math.min(12, Math.floor((width + 12) / 112)))
-            spacing: 12
+            columns: Math.max(1, Math.min(root.cardCount, Math.floor((width + root.cardGap) / root.cardPitch)))
+            spacing: root.cardGap
 
             Repeater {
-                model: 12
+                model: root.cardCount
 
                 Item {
-                    width: 100
-                    height: Math.round(100 * 1.4)
+                    width: root.cardWidth
+                    height: Math.round(root.cardWidth * root.cardRatio)
 
                     Bone {
                         anchors.fill: parent

@@ -77,7 +77,7 @@ Item {
             // ---- 链接格式选择（横向芯片；内容已换行，隐藏横向滚动条） ----
             ListView {
                 Layout.fillWidth: true
-                height: 40
+                Layout.preferredHeight: 40
                 clip: true
                 interactive: false
                 orientation: ListView.Horizontal

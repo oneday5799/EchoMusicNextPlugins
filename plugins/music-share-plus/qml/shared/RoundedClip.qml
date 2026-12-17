@@ -6,15 +6,15 @@ import QtQuick
  * 不用 Rectangle.clip（模板缓冲裁切，边缘是锯齿）；预览和模板缩略图共用。
  */
 Item {
-    id: clip
+    id: root
 
     /** 圆角半径，0 为直角（不开图层） */
     property real radius: 0
 
-    layer.enabled: clip.radius > 0
+    layer.enabled: root.radius > 0
     layer.effect: ShaderEffect {
-        property size itemSize: Qt.size(clip.width, clip.height)
-        property real cornerRadius: clip.radius
+        property size itemSize: Qt.size(root.width, root.height)
+        property real cornerRadius: root.radius
         property vector2d cropScale: Qt.vector2d(1, 1)
         fragmentShader: Qt.resolvedUrl('../shaders/rounded-cover.frag.qsb')
     }

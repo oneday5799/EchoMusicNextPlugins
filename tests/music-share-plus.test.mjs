@@ -515,11 +515,13 @@ test('分享用户名 setting defaults on and applies to every share style', asy
 
   await flushShareCommands();
   assert.deepEqual(f.settingsComponents, ['qml/Settings.qml']);
-  assert.notEqual(f.states.at(-1)?.shareUsername, false);
+  // 没有 session 时入口刻意不发布：此时 f.states 还是空数组，
+  // 旧的 `notEqual(f.states.at(-1)?.shareUsername, false)` 拿到 undefined 永远为真。
+  assert.deepEqual(f.states, [], 'activation must not publish before a share session exists');
 
-  const [, definition] = [...f.menus.entries()][0];
-  definition.onSelect({ track: { ...CURRENT_SONG } });
+  selectSong(f, { ...CURRENT_SONG });
   await flushShareCommands();
+  assert.equal(f.states.at(-1).shareUsername, true, '默认开启要发布成显式 true');
   for (const style of styles) {
     await copy({ style });
     assert.ok(f.textWrites.at(-1).startsWith('Kugou昵称'), style);
@@ -552,13 +554,103 @@ test('分享用户名 restores saved disabled setting; missing value defaults on
 
   const defaultOn = activateHost(t);
   await flushShareCommands();
-  assert.notEqual(defaultOn.states.at(-1)?.shareUsername, false);
+  // 存储缺省 = 开启，但「没有 session 就不发布」，所以空 states 上的 `!== false` 是恒真式。
+  assert.deepEqual(defaultOn.states, [], '缺省值不触发任何发布');
+  selectSong(defaultOn, CURRENT_SONG);
+  await flushShareCommands();
+  assert.equal(defaultOn.states.at(-1).shareUsername, true, '缺省值按开启发布');
   assert.ok(
     readFileSync(
       new URL('../plugins/music-share-plus/qml/Settings.qml', import.meta.url),
       'utf8',
     ).includes('checked: settingsRoot.s.shareUsername !== false'),
   );
+});
+
+test('设置页注册被宿主拒绝时激活不抛错并留下一条警告', async (t) => {
+  const warnings = captureWarnings();
+  t.after(warnings.restore);
+  const f = activateHost(t, { registerSettingsLease: false });
+  await flushShareCommands();
+  assert.deepEqual(f.settingsComponents, ['qml/Settings.qml']);
+  assert.equal(
+    warnings.lines.filter((line) => line.includes('设置页注册失败')).length,
+    1,
+    warnings.lines.join('\n'),
+  );
+  // 没有租约也不能影响后续发布
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.ok(f.states.at(-1).share.url);
+});
+
+test('被宿主拒绝的 setState 只报一次警告且不影响后续发布', async (t) => {
+  const warnings = captureWarnings();
+  t.after(warnings.restore);
+  const f = activateHost(t, { setStateRejects: true });
+  const copy = f.commands.get('copy-link');
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  const published = f.states.length;
+  assert.ok(published > 0);
+  await copy({ style: 'kugou-standard' });
+  await copy({ style: 'echomusicnext-web' });
+  assert.equal(
+    warnings.lines.filter((line) => line.includes('状态发布被宿主拒绝')).length,
+    1,
+    warnings.lines.join('\n'),
+  );
+  assert.ok(f.states.length > published);
+});
+
+test('酷狗设备标识恢复时校验字符集，畸形存储值不会进入请求', async (t) => {
+  const warnings = captureWarnings();
+  t.after(warnings.restore);
+  const f = activateHost(t, {
+    ioValues: {
+      'kugou-share-identity': { mid: 'x&injected=1', dfid: 'y', uuid: 'z&more=2' },
+    },
+    request: () =>
+      operation({ status: 200, data: { status: 1, err_code: 0, data: { id: 'zzz111' } } }),
+  });
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-standard' });
+
+  const sent = f.requests.at(-1);
+  assert.ok(sent);
+  assert.ok(!sent.url.includes('injected'), sent.url);
+  assert.ok(
+    !Object.values(sent.headers).some((value) => String(value).includes('injected')),
+    JSON.stringify(sent.headers),
+  );
+  const query = new URL(sent.url).searchParams;
+  assert.match(query.get('mid'), /^[0-9a-f]{32}$/);
+  assert.match(query.get('dfid'), /^[0-9a-f]{20}$/);
+  assert.match(query.get('uuid'), /^[A-Za-z0-9-]+$/);
+  // 回退到新生成的标识后必须写回存储，避免下次再被判无效
+  assert.ok(f.ioWrites.some((entry) => entry.key === 'kugou-share-identity'));
+});
+
+test('酷狗设备标识校验保留合法存储值，不在每次签发时重新生成', async (t) => {
+  const stored = { mid: 'a'.repeat(32), dfid: 'b'.repeat(20), uuid: 'c-1' };
+  const f = activateHost(t, {
+    ioValues: { 'kugou-share-identity': stored },
+    request: () =>
+      operation({ status: 200, data: { status: 1, err_code: 0, data: { id: 'zzz111' } } }),
+  });
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-standard' });
+  await f.commands.get('copy-link')({ style: 'kugou-concept' });
+
+  for (const sent of f.requests) {
+    const query = new URL(sent.url).searchParams;
+    assert.equal(query.get('mid'), stored.mid);
+    assert.equal(query.get('dfid'), stored.dfid);
+    assert.equal(query.get('uuid'), stored.uuid);
+  }
+  assert.ok(!f.ioWrites.some((entry) => entry.key === 'kugou-share-identity'));
 });
 
 test('share link styles expose ids, names and a current default', () => {
@@ -652,6 +744,32 @@ test('kugou playlist URL: server-style songlist link with gcid, zlist fallback w
   assert.ok(withCover.includes('&cover='), withCover);
   assert.throws(() => buildKugouPlaylistUrl({ ...input, listId: '' }));
   assert.throws(() => buildKugouPlaylistUrl({ ...input, uid: '' }));
+});
+
+test('kugou zlist URL signs over the same _t it publishes even when the clock ticks', () => {
+  const input = {
+    listId: '123456',
+    uid: '10001',
+    type: 1,
+    token: 'testtoken1234567890',
+    name: '歌单',
+  };
+  // 每次读取跨一秒：URL 的 _t 与签名里的 _t 若各取一次时间就会不一致
+  const realNow = Date.now;
+  let reads = 0;
+  Date.now = () => 1765500000000 + 1000 * reads++;
+  let url;
+  try {
+    url = buildKugouPlaylistUrl(input);
+  } finally {
+    Date.now = realNow;
+  }
+  const published = new URL(url).searchParams;
+  assert.equal(
+    published.get('sign'),
+    buildKugouPlaylistSign(input, Number(published.get('_t'))),
+    url,
+  );
 });
 
 test('kugou singer URL is unsigned, keyword is URLEncoded with + replaced by %20', () => {
@@ -1834,14 +1952,13 @@ test('decodeBase64 preserves a padded PNG including the complete IEND trailer', 
 test('exportRatio targets 2048 pixels in height and clamps enlargement to one through three', () => {
   assert.equal(EXPORT_TARGET_HEIGHT, 2048);
   assert.equal(EXPORT_MAX_RATIO, 3);
-  assert.equal(exportRatio(750, 1000), 2.048);
-  assert.ok(Math.abs(exportRatio(720, 1146) - 1.787085514834206) < 1e-12);
-  assert.equal(exportRatio(1, 1000), 2.048);
-  assert.equal(exportRatio(750, 2048), 1);
-  assert.equal(exportRatio(750, 4096), 1);
-  assert.equal(exportRatio(750, 100), 3);
-  assert.equal(exportRatio(750, 0), 3);
-  assert.equal(exportRatio(750, -1), 3);
+  assert.equal(exportRatio(1000), 2.048);
+  assert.ok(Math.abs(exportRatio(1146) - 1.787085514834206) < 1e-12);
+  assert.equal(exportRatio(2048), 1);
+  assert.equal(exportRatio(4096), 1);
+  assert.equal(exportRatio(100), 3);
+  assert.equal(exportRatio(0), 3);
+  assert.equal(exportRatio(-1), 3);
 });
 
 // 每档分别列出 [逻辑宽, 逻辑高, 像素宽, 像素高]，不从待测实现生成期望值。
@@ -1880,7 +1997,7 @@ for (const [dpr, standard, kugou] of CAPTURE_CASES) {
         height === 1000 ? standard : kugou,
         id,
       );
-      assert.deepEqual(captureLayoutAt(width, height, exportRatio(width, height), dpr), plan, id);
+      assert.deepEqual(captureLayoutAt(width, height, exportRatio(height), dpr), plan, id);
       assertCaptureConsistency(plan, width, height, dpr);
       for (const ratio of [1, 1.2, 1.6]) {
         const retry = captureLayoutAt(width, height, ratio, dpr);
@@ -2001,6 +2118,8 @@ function activateHost(
     route = { name: 'search', resourceId: '', query: {} },
     existingParts = [],
     ioValues = {},
+    setStateRejects = false,
+    registerSettingsLease = true,
   } = {},
 ) {
   const commands = new Map();
@@ -2095,7 +2214,7 @@ function activateHost(
       state: uiState,
       registerSettings(component) {
         settingsComponents.push(component);
-        return registration();
+        return registerSettingsLease ? registration() : null;
       },
       navigation: {
         read: () => operation(route),
@@ -2158,6 +2277,8 @@ function activateHost(
         states.push(state);
         uiState = state;
         this.state = state;
+        // 宿主在 scope 非 active / 序列化超 1 MiB / 往返不等价时静默返回 false
+        return !setStateRejects;
       },
       registerSongMenuItem(id, definition) {
         const handle = registration();
@@ -2289,6 +2410,30 @@ function clickPlayerShare(f, part = sharePart('playerbar-action-share')) {
 
 // 入口回调刻意不返回 openShare 的 Promise；让已完成的宿主 operation 的微任务自然跑完。
 const flushShareCommands = () => new Promise((resolve) => setImmediate(resolve));
+
+/** 静音测试期间预期内的 console.warn（失败路径会写日志，别污染 TAP 输出）。 */
+function muteWarnings(t) {
+  const warn = console.warn;
+  console.warn = () => {};
+  t.after(() => {
+    console.warn = warn;
+  });
+}
+
+/** 收集测试期间的 console.warn；返回数组与恢复函数（配合 t.after）。 */
+function captureWarnings() {
+  const warn = console.warn;
+  const lines = [];
+  console.warn = (...args) => {
+    lines.push(args.map((entry) => String(entry)).join(' '));
+  };
+  return {
+    lines,
+    restore: () => {
+      console.warn = warn;
+    },
+  };
+}
 
 test('activate keeps the native menu share and registers one 分享+ entry instead of a model projection', (t) => {
   const f = activateHost(t);
@@ -2843,19 +2988,27 @@ test('repeated entrypoint clicks do not duplicate metadata work or an opening di
   await flushShareCommands();
   assert.equal(f.metadataCalls.filter((c) => c.name === 'songMetadata').length, 1);
   assert.equal(f.dialogs.length, 1, 'shell dialog opens before metadata');
-  assert.ok(f.states.length >= 1, 'shell state is published');
+  // 元数据未回来时只有 shell 那一次发布，且 shell 只带队列字段（封面还是空串）
+  assert.equal(f.states.length, 1, 'only the shell publish exists while metadata is pending');
+  assert.equal(f.states[0].card.coverUrl, '', 'shell card carries the queue track fields only');
 
   metadata.resolve([CURRENT_SONG]);
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
-  assert.ok(f.states.length >= 1);
+  // shell 发布 + 异步恢复「分享用户名」的回填发布 + 元数据补全发布 = 3 次
+  assert.equal(f.states.length, 3, 'metadata enrichment adds exactly the final publish');
+  assert.equal(
+    f.states.at(-1).card.coverUrl,
+    'https://example.com/current.jpg',
+    'the final state carries the metadata cover',
+  );
   f.commands.get('share-current-card')();
   clickPlayerShare(f);
   selectSong(f, CURRENT_SONG);
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
   assert.equal(f.metadataCalls.filter((c) => c.name === 'songMetadata').length, 1);
-  assert.ok(f.states.length >= 1);
+  assert.equal(f.states.length, 3, 'repeated entry clicks must not publish again');
   dialog.resolve(f.dialogs[0].handle);
   await flushShareCommands();
   assert.equal(f.dialogs.length, 1);
@@ -2990,7 +3143,14 @@ test('kugou share triggers kugou metadata enrichment when share-only fields are 
   concept.commands.get('select-share-link-style')({ id: 'kugou-concept' });
   selectSong(concept, { hash: HASH, title: '晴天' });
   await flushShareCommands();
-  assert.ok(concept.metadataCalls.length >= 1);
+  // 只写 `metadataCalls.length >= 1` 会把 sharerName 的 userDetail 也算进来，永远为真；
+  // 这里要断的是「概念版同样触发 songMetadata 补查」。
+  assert.equal(
+    concept.metadataCalls.filter((c) => c.name === 'songMetadata' && c.args.ids[0] === '12345')
+      .length,
+    1,
+    JSON.stringify(concept.metadataCalls.map((c) => c.name)),
+  );
 });
 
 test('kugou-standard builds the official 20.9.0 intermediate url and text template', () => {
@@ -3462,7 +3622,7 @@ test('kugou-standard falls back to the template url when chain issuance fails', 
   );
 });
 
-test('kugou-standard reuses the persisted device identity across sessions', async (t) => {
+test('kugou-standard signs chains with the stored device identity and never mints a new one', async (t) => {
   const stored = { mid: 'c'.repeat(32), dfid: 'd'.repeat(20), uuid: '-' };
   const f = activateHost(t, {
     ioValues: { 'kugou-share-identity': stored },
@@ -3800,7 +3960,9 @@ test('dispose during metadata lookup prevents late final state + extra dialogs; 
 
   const songMetadataCalls = f.metadataCalls.filter((c) => c.name === 'songMetadata').length;
   assert.equal(songMetadataCalls, 1);
-  assert.ok(f.states.length >= 1, 'shell is already published');
+  // shell 发布 + 恢复「分享用户名」的回填发布；旧的 `>= 1` 任何情况都成立
+  assert.equal(f.states.length, 2, 'shell state is published while metadata is pending');
+  assert.equal(f.states[0].card.name, '未知歌曲', 'shell has no enriched title yet');
   assert.equal(f.dialogs.length, 1, 'dialog is already opened');
   const handle = f.dialogs[0].handle;
   const statesAtDispose = f.states.length;
@@ -3814,7 +3976,10 @@ test('dispose during metadata lookup prevents late final state + extra dialogs; 
   await flushShareCommands();
   assert.equal(f.metadataCalls.filter((c) => c.name === 'songMetadata').length, songMetadataCalls);
   assert.equal(f.states.length, statesAtDispose, 'no late final / reopening state');
-  assert.notEqual(JSON.stringify(f.states.at(-1)), 'null');
+  // 旧的 `notEqual(JSON.stringify(...), 'null')` 恒真：states 里全是对象，永远不会序列化成 'null'。
+  // 改成确认快照本身确实是「带 hash 的 shell 状态」，否则 3957 那条比对会被空快照蒙过去。
+  assert.ok(statesSnapshot.includes(HASH), statesSnapshot);
+  assert.ok(statesSnapshot.includes('"card"'), statesSnapshot);
   assert.equal(JSON.stringify(f.states.at(-1)), statesSnapshot);
   assert.equal(f.dialogs.length, 1, 'no reopening; disposed dialog object remains in test log');
   assert.deepEqual(f.notices, []);
@@ -3905,13 +4070,15 @@ test('openShare opens shell + dialog before async session enrichment', async (t)
   await flushShareCommands();
 
   assert.equal(f.dialogs.length, 1, 'dialog shell opens without waiting for async enrichment');
-  assert.ok(f.states.length >= 1);
+  // shell 发布 + 恢复「分享用户名」的回填发布；两次都还是 shell 会话（元数据在途）
+  assert.equal(f.states.length, 2, 'shell published twice while enrichment is pending');
   const shell = f.states[0];
   assert.equal(shell.card.name, '晴天');
   assert.equal(shell.card.artist, '周杰伦');
   assert.equal(shell.share.title, '晴天');
   assert.equal(shell.share.hash, HASH);
-  assert.ok(f.states.length >= 1);
+  assert.equal(f.states[1].card.coverUrl, '', 'the refill publish must not carry metadata yet');
+  assert.equal(f.states[1].share.albumAudioId, '77');
 });
 
 test('openSession runs resolveSong + sharerName in parallel', async (t) => {
@@ -3989,28 +4156,33 @@ test('openSession rechecks disposed after sharerName and does not issue Kugou ch
 
 test('set-share-username async revision prevents stale sharer + persistence', async (t) => {
   const first = pendingOperation();
-  const second = pendingOperation();
   let userDetailCalls = 0;
-  const f = activateHost(t);
+  // 署名默认关闭：selectSong 的 sharerName 走同步回退，昵称 memo 保持冷态，才能测到迟到响应
+  const f = activateHost(t, { ioValues: { 'share-username': false } });
+  await flushShareCommands();
   selectSong(f, CURRENT_SONG);
   await flushShareCommands();
   f.ctx.kugou.request = (name) => {
     if (name !== 'userDetail') return operation([]);
     userDetailCalls += 1;
-    return userDetailCalls === 1 ? first.op : second.op;
+    return first.op;
   };
 
   const older = f.commands.get('set-share-username')({ enabled: true });
+  await flushShareCommands();
+  assert.equal(userDetailCalls, 1, 'the older toggle asks the host for a nickname');
   const newer = f.commands.get('set-share-username')({ enabled: false });
   assert.equal(await newer, false);
-  first.resolve({ nickname: 'stale nickname' });
+  first.resolve({ nickname: '迟到的昵称' });
   assert.equal(await older, false);
   await flushShareCommands();
 
+  assert.equal(userDetailCalls, 1, 'the newer toggle reuses the disabled fallback');
   const writes = f.ioWrites.filter((write) => write.key === 'share-username');
   assert.deepEqual(writes.at(-1), { key: 'share-username', value: false });
-  assert.equal(f.states.at(-1).shareUsername, false);
-  assert.ok(!f.states.at(-1).share.text.startsWith('stale nickname'));
+  const state = f.states.at(-1);
+  assert.equal(state.shareUsername, false);
+  assert.ok(!String(state.share.text).startsWith('迟到的昵称'), state.share.text);
 });
 
 test('reopening the share panel for the same song skips memoized metadata and sharer IPC', async (t) => {
@@ -4111,29 +4283,33 @@ test('kugou-concept cache key includes hash + album ids + source_id + ai_song_id
   assert.equal(f.requests.length, firstRequests + 1);
 });
 
-test('kugouChain cache is LRU bounded at 128 entries', async (t) => {
+test('kugouChain cache is a 128-entry LRU that refreshes recency on a hit', async (t) => {
   const f = activateHost(t, { request: () => kugouChainOk() });
-  for (let i = 0; i < 129; i += 1) {
-    shareMenuOf(f).onSelect({
-      track: {
-        ...CURRENT_SONG,
-        hash: String(i).padStart(32, '0'),
-        title: 'song ' + i,
-        coverUrl: 'https://example.com/' + i + '.jpg',
-        duration: 1,
-      },
-    });
+  const trackOf = (i) => ({
+    ...CURRENT_SONG,
+    hash: String(i).padStart(32, '0'),
+    title: 'song ' + i,
+    duration: 1,
+  });
+  // 返回本次操作新发出的 sharesong 请求数：1 = 走网络签发，0 = 命中缓存
+  const signFor = async (i) => {
+    const before = f.requests.length;
+    shareMenuOf(f).onSelect({ track: trackOf(i) });
     await flushShareCommands();
     await f.commands.get('copy-link')({ style: 'kugou-standard' });
-  }
-  // The first key has been evicted; replaying it must sign again.
-  const requestCount = f.requests.length;
-  shareMenuOf(f).onSelect({
-    track: { ...CURRENT_SONG, hash: '0'.repeat(32), title: 'song 0', duration: 1 },
-  });
-  await flushShareCommands();
-  await f.commands.get('copy-link')({ style: 'kugou-standard' });
-  assert.ok(f.requests.length > requestCount);
+    return f.requests.length - before;
+  };
+
+  // 恰好填满 128 个 key：一个都不能被提前淘汰
+  for (let i = 0; i < 128; i += 1) assert.equal(await signFor(i), 1, `fill key ${i} signs`);
+  assert.equal(await signFor(0), 0, 'a hit within the cap must not re-sign');
+
+  // 第 129 个 key 挤出「最久未用」的那个。刚访问过 key 0，所以该被淘汰的是 key 1；
+  // 只做 FIFO（命中不刷新新近度）的实现会把 0 挤掉，于是下面两条一前一后各红一次。
+  assert.equal(await signFor(128), 1, 'the 129th distinct key has to sign');
+  assert.equal(await signFor(0), 0, 'a cache hit must refresh the entry recency');
+  assert.equal(await signFor(1), 1, 'the least-recently-used key is evicted at the cap');
+  assert.equal(f.requests.length, 130, 'exactly one request per uncached key');
 });
 
 test('kugou in-flight dispose cancels operation; late completion cannot repopulate cache', async (t) => {
@@ -4202,4 +4378,546 @@ test('non-finite durations + invalid numeric ids are sanitized', () => {
       'timelen=' + Number.MAX_SAFE_INTEGER,
     ),
   );
+});
+
+// ---------- 复核补充用例：状态互踩 / 会话生命周期 / 守卫覆盖 ----------
+
+test('song publish keeps the resource session in the published state', async (t) => {
+  const f = activateHost(t);
+  await flushShareCommands();
+  const registration = f.sharingHandlers.get('kugou-resource-share');
+  await registration.definition.handle({
+    target: { type: 'playlist', id: 'collection_3_10001_7654321_0' },
+    title: '深夜歌单',
+    metadata: {
+      title: '深夜歌单',
+      creator_name: '小光',
+      creator_id: '10001',
+      creator_list_id: '7654321',
+      global_id: 'collection_3_10001_7654321_0',
+    },
+    text: '',
+    url: '',
+    appUrl: '',
+    request: { context: null },
+  });
+  assert.ok(f.states.at(-1).resource, 'resource session published');
+
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  const state = f.states.at(-1);
+  assert.ok(state.resource, 'song publish must not drop the resource key');
+  assert.equal(state.resource.kind, 'playlist');
+  assert.equal(state.share.hash, HASH, 'song keys are still published');
+});
+
+test('closing the share dialog drops the song session so late chain results stop publishing', async (t) => {
+  const chain = pendingOperation();
+  const chainResult = { status: 200, data: { err_code: 0, data: { id: '1AbC1234' } } };
+  const f = activateHost(t, {
+    ioValues: { 'share-link-style': 'kugou-standard' },
+    request: (options) =>
+      String(options.url).includes('sharesong.php')
+        ? chain.op
+        : operation({ status: 200, statusText: 'OK', headers: {}, data: '', url: '' }),
+  });
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  await flushShareCommands();
+  assert.ok(
+    f.requests.some((request) => String(request.url).includes('sharesong.php')),
+    'background signing started',
+  );
+  assert.equal(f.dialogs.length, 1);
+
+  f.dialogs[0].handle.close();
+  const statesBeforeResolve = f.states.length;
+  chain.resolve(chainResult);
+  await flushShareCommands();
+  assert.equal(f.states.length, statesBeforeResolve, 'no republish after the dialog closed');
+});
+
+test('detail share observer takes over a header part that already exists at activation', async (t) => {
+  const part = sharePart('detail-share');
+  const f = activateHost(t, {
+    existingParts: [part],
+    route: { name: 'song-detail', resourceId: '42', query: { type: 'music', hash: HASH } },
+  });
+  await flushShareCommands();
+  assert.equal(f.batches.length, 1, 'pre-existing parts are announced on observe');
+  assert.deepEqual(f.batches[0].entries[0].selector, { id: part.id });
+  assert.equal(f.batches[0].entries[0].definition.component, 'qml/ShareAction.qml');
+});
+
+test('failed songMetadata lookups are retried while resolved misses stay cached', async (t) => {
+  const stripped = { hash: HASH, title: '晴天', artist: '周杰伦', albumAudioId: '77' };
+  const failed = { state: 3, errorMessage: 'network down', errorCode: 'Network' };
+  muteWarnings(t);
+
+  const broken = activateHost(t, {
+    track: stripped,
+    metadata: (name) => (name === 'songMetadata' ? failed : operation([])),
+  });
+  selectSong(broken, stripped);
+  await flushShareCommands();
+  assert.equal(broken.metadataCalls.filter((c) => c.name === 'songMetadata').length, 1);
+  selectSong(broken, stripped);
+  await flushShareCommands();
+  assert.equal(
+    broken.metadataCalls.filter((c) => c.name === 'songMetadata').length,
+    2,
+    'a transport failure must not be cached as a permanent miss',
+  );
+
+  const missing = activateHost(t, { track: stripped, metadata: () => operation([]) });
+  selectSong(missing, stripped);
+  await flushShareCommands();
+  selectSong(missing, stripped);
+  await flushShareCommands();
+  assert.equal(
+    missing.metadataCalls.filter((c) => c.name === 'songMetadata').length,
+    1,
+    'a confirmed empty lookup stays cached',
+  );
+});
+
+test('ShareAction detail button pins the full icon-only geometry expression', () => {
+  const qml = readFileSync(
+    new URL('../plugins/music-share-plus/qml/ShareAction.qml', import.meta.url),
+    'utf8',
+  );
+  const start = qml.indexOf('id: detailAction');
+  assert.ok(start >= 0, 'ShareAction.qml lost the detailAction component');
+  // 只截 detailAction 这一个 Component，避免 iconAction 里的其它绑定混进来
+  const detail = qml.slice(
+    start,
+    qml.indexOf('Component', start) > 0 ? qml.indexOf('Component', start) : qml.length,
+  );
+
+  // 宽度门：够宽才放文案。比较方向、常量 8、三元两个分支都必须在场，
+  // 把 >= 写成 <=（或换成 > / <）都会让下面的整式匹配失败。
+  assert.match(
+    detail,
+    /display:\s*width \+ 8 >= labelExtent \? AbstractButton\.TextBesideIcon : AbstractButton\.IconOnly/,
+    'detailAction 的 display 绑定不再是「够宽才带文案」那条整式',
+  );
+  // labelExtent 定义式：漏掉任一项（glyph 间距 / 左右内边距 / 图标尺寸）都会低估所需宽度，
+  // 文案重新被挤裁；这条把「退让判断」的另一半钉住。
+  assert.match(
+    detail,
+    /readonly property real labelExtent:\s*labelMetrics\.implicitWidth \+ glyphSize \+ 8 \+ leftPadding \+ rightPadding/,
+    'detailAction 的 labelExtent 定义式被改动',
+  );
+  // 量宽用的隐藏 Text 必须绑回同一按钮的 text/font，否则 labelExtent 量的是默认字体
+  assert.match(
+    detail,
+    /Text\s*\{\s*id: labelMetrics\b[\s\S]*?text: soft\.text[\s\S]*?font: soft\.font/,
+  );
+  assert.match(detail, /visible: false/);
+  // 图标-only 退让只属于详情页按钮；播放器条的 icon 按钮不该带这套几何门
+  assert.ok(!qml.slice(0, start).includes('labelExtent'), 'labelExtent 泄漏到了 detailAction 之外');
+});
+
+// ---------- 第三轮加固：B 组行为锁 ----------
+
+/** 资源分享会话用的歌单入参（B3/B4/B6 共用，避免整段 metadata 字面量重复）。 */
+const RESOURCE_PLAYLIST = {
+  target: { type: 'playlist', id: 'collection_3_10001_7654321_0' },
+  title: '深夜歌单',
+  metadata: {
+    title: '深夜歌单',
+    creator_name: '小光',
+    creator_id: '10001',
+    creator_list_id: '7654321',
+    global_id: 'collection_3_10001_7654321_0',
+  },
+  text: '',
+  url: '',
+  appUrl: '',
+  request: { context: null },
+};
+
+const conceptShortOk = (short) =>
+  operation({ status: 200, data: { status: 1, err_code: 0, data: { short_path: short } } });
+
+/** 打开资源分享会话（handler 已注册后）。 */
+async function openResource(f, args) {
+  await f.sharingHandlers.get('kugou-resource-share').definition.handle(args);
+  await flushShareCommands();
+}
+
+test('standard album resource share signs the t3 link with a generate/common POST, not sharesong.php', async (t) => {
+  // 分支门：`edition === 'standard' && kind === 'album'` → POST gateway.kugou.com/shortlink/v1/generate/common。
+  // 把该条件短路成 false 会让标准版专辑退到 sharesong.php（GET），
+  // 签回来的是概念版 t1 短链（落地页错、签名集也少一个 body），这里逐条钉住。
+  const ALBUM_ID = '983267';
+  const albumLongUrl =
+    'https://m.kugou.com/share?action=single&id=' +
+    ALBUM_ID +
+    '&chl=link&microblog=1&share_type=album&isnew=0&suid=0&slid=0';
+  const conceptAlbumLongUrl =
+    'https://activity.kugou.com/share/v-a00a45b0/index.html?u=0&h1=-&h2=-&specialid=' +
+    ALBUM_ID +
+    '&cType=2';
+  const f = activateHost(t, {
+    ioValues: { 'share-resource-link-style': 'kugou-standard' },
+    request: (options) =>
+      options.method === 'POST'
+        ? operation({
+            status: 200,
+            data: { errcode: 0, status: 1, data: 'https://t3.kugou.com/AlbumStdG8V2' },
+          })
+        : conceptShortOk('https://t1.kugou.com/ConceptOnlyG8V2'),
+  });
+  await flushShareCommands();
+
+  await openResource(f, {
+    target: { type: 'album', id: ALBUM_ID },
+    title: '黑色柳丁',
+    metadata: { album_id: ALBUM_ID, album_title: '黑色柳丁', singer_name: '陶喆' },
+    text: '',
+    url: '',
+    appUrl: '',
+    request: { context: null },
+  });
+
+  const posts = f.requests.filter((entry) => entry.method === 'POST');
+  const gets = f.requests.filter((entry) => entry.method !== 'POST');
+  assert.equal(
+    posts.length,
+    1,
+    '标准版专辑必须发一次 POST：' + JSON.stringify(f.requests.map((e) => e.method + ' ' + e.url)),
+  );
+  const post = posts[0];
+  assert.ok(
+    post.url.startsWith('https://gateway.kugou.com/shortlink/v1/generate/common?'),
+    post.url,
+  );
+  assert.equal(post.responseType, 'json');
+  assert.equal(post.headers['Content-Type'], 'application/json;charset=utf-8');
+  assert.ok(post.timeoutMs > 0, String(post.timeoutMs));
+  // body 参与签名（与 sharesong.php 的唯一区别），整条请求可用 buildKugouAlbumShortLinkRequest 复算
+  const body = JSON.parse(post.body);
+  assert.deepEqual(body, { url: albumLongUrl, type: 'album' }, post.body);
+  const identity = {
+    mid: post.headers.mid,
+    dfid: post.headers.dfid,
+    uuid: new URL(post.url).searchParams.get('uuid'),
+  };
+  assert.equal(
+    buildKugouAlbumShortLinkRequest(body.url, identity, Number(post.headers.clienttime)).url,
+    post.url,
+  );
+  // 概念版那次 GET 的落地页必须是活动页：标准版专辑长链一旦漏进 sharesong.php 就是走错分支
+  assert.equal(gets.length, 1, JSON.stringify(f.requests.map((e) => e.method)));
+  assert.equal(new URL(gets[0].url).searchParams.get('url'), conceptAlbumLongUrl);
+
+  // 发布与复制都必须用 POST 签回的 t3 短链，不能被概念版 t1 短链顶掉
+  const state = f.states.at(-1).resource;
+  assert.equal(state.style, 'kugou-standard');
+  assert.equal(state.url, 'https://t3.kugou.com/AlbumStdG8V2', state.url);
+  assert.ok(state.text.includes('https://t3.kugou.com/AlbumStdG8V2'), state.text);
+  assert.ok(!state.text.includes('t1.kugou.com'), state.text);
+
+  // 复制命中 album-standard 缓存键：不再发任何请求
+  const requestCount = f.requests.length;
+  assert.deepEqual(await f.commands.get('copy-resource-link')(), { ok: true });
+  assert.equal(f.requests.length, requestCount, '标准版专辑短链必须进 album-standard 缓存');
+  assert.ok(f.textWrites.at(-1).includes('https://t3.kugou.com/AlbumStdG8V2'), f.textWrites.at(-1));
+});
+
+test('kugou concept chain does not re-sign when the server rejects with an error other than 31001', async (t) => {
+  // 只有 31001（album_audio_id 与 hash 不匹配）值得去掉 album_audio_id 重签；
+  // 把 `result.errCode === 31001` 放宽成恒真会让每个失败都多打一发 sharesong.php。
+  const f = activateHost(t, {
+    request: () =>
+      operation({
+        status: 200,
+        data: { status: 0, err_code: 31002, errmsg: 'sign invalid', data: null },
+      }),
+  });
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  f.commands.get('select-share-link-style')({ id: 'kugou-concept' });
+  await flushShareCommands();
+
+  assert.equal(f.requests.length, 1, JSON.stringify(f.requests.map((e) => e.url)));
+  // 带 album_audio_id 的首发请求即失败态：直接回退活动页长链，文案不得出现短链
+  assert.ok(
+    new URL(f.requests[0].url).searchParams.get('url').includes('album_audio_id=12345'),
+    f.requests[0].url,
+  );
+  assert.deepEqual(await f.commands.get('copy-link')(), { ok: true });
+  assert.ok(f.textWrites.at(-1).includes('h5.kugou.com'), f.textWrites.at(-1));
+  assert.ok(!f.textWrites.at(-1).includes('t1.kugou.com'), f.textWrites.at(-1));
+});
+
+test('kugou concept chain retries the hash-only re-sign exactly once when the server reports 31001', async (t) => {
+  // 两个方向都在这里：31001 必须重试（去掉重试 → 只剩 1 发），且只重试一次
+  // （把 `if` 改成循环 → 3 发以上）。
+  const f = activateHost(t, {
+    request: () =>
+      operation({
+        status: 200,
+        data: { status: 0, err_code: 31001, errmsg: 'song not found', data: null },
+      }),
+  });
+  f.commands.get('share-current-card')();
+  await flushShareCommands();
+  f.commands.get('select-share-link-style')({ id: 'kugou-concept' });
+  await flushShareCommands();
+
+  assert.equal(f.requests.length, 2, JSON.stringify(f.requests.map((e) => e.url)));
+  const landed = f.requests.map((entry) => new URL(entry.url).searchParams.get('url'));
+  assert.ok(landed[0].includes('album_audio_id=12345'), landed[0]);
+  assert.ok(!landed[1].includes('album_audio_id='), landed[1]);
+  assert.ok(!landed[2], '31001 之后不得无限重签');
+});
+
+test('a host-canceled dialog open stays silent; any other failure still warns the user', async (t) => {
+  // reportOpenShareError 的门：`!disposed && code !== 'Canceled'`。
+  // 去掉 Canceled 门后，用户按 Esc / 点遮罩关弹窗都会看到一条「分享卡片打开失败」。
+  const warnings = captureWarnings();
+  t.after(warnings.restore);
+
+  const canceled = activateHost(t, {
+    dialogOperation: {
+      state: 3,
+      errorMessage: 'User dismissed the dialog',
+      errorCode: 'Canceled',
+    },
+  });
+  canceled.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.deepEqual(canceled.notices, [], JSON.stringify(canceled.notices));
+  assert.deepEqual(
+    warnings.lines.filter((line) => line.includes('分享弹窗打开失败')),
+    [],
+    'Canceled 不该写日志',
+  );
+
+  const failed = activateHost(t, {
+    dialogOperation: {
+      state: 3,
+      errorMessage: 'No window available',
+      errorCode: 'Unavailable',
+    },
+  });
+  failed.commands.get('share-current-card')();
+  await flushShareCommands();
+  assert.ok(
+    failed.notices.some(
+      (entry) => entry.level === 'warning' && entry.message === '分享卡片打开失败',
+    ),
+    JSON.stringify(failed.notices),
+  );
+  assert.ok(
+    warnings.lines.some((line) => line.includes('分享弹窗打开失败')),
+    '非 Canceled 失败必须留下日志',
+  );
+});
+
+test('closing the resource dialog drops the session so a late short link cannot republish', async (t) => {
+  // openResourceDialog 的 closed 回调里 `resourceSession = null`：删掉它，
+  // 迟到的签发结果会继续对已经没人看的弹窗 setState，且 copy-resource-link 仍可复制。
+  const chain = pendingOperation();
+  const f = activateHost(t, { request: () => chain.op });
+  await flushShareCommands();
+
+  await openResource(f, RESOURCE_PLAYLIST);
+  const dialog = f.dialogs.at(-1);
+  assert.equal(dialog.options.component, 'qml/ResourceShareDialog.qml');
+  assert.equal(f.requests.length, 1, '建会话即预签发，请求应挂在途');
+
+  const statesAtClose = f.states.length;
+  dialog.handle.close();
+  chain.resolve({
+    status: 200,
+    data: { status: 1, err_code: 0, data: { short_path: 'https://t1.kugou.com/LATEG8V2' } },
+  });
+  await flushShareCommands();
+
+  assert.equal(f.states.length, statesAtClose, '弹窗关闭后不得再发布资源状态');
+  assert.ok(!JSON.stringify(f.states.at(-1)).includes('LATEG8V2'), JSON.stringify(f.states.at(-1)));
+  // 会话随弹窗丢弃：复制入口直接拒绝，不再回退长链写剪贴板
+  const writesBefore = f.textWrites.length;
+  assert.deepEqual(await f.commands.get('copy-resource-link')(), { ok: false });
+  assert.equal(f.textWrites.length, writesBefore, '关闭后不应再写剪贴板');
+});
+
+test('set-share-username drops the stale resource republish once a newer toggle wins', async (t) => {
+  // 资源分支的门：`revision !== shareUsernameRevision || resourceSession !== resourceCurrent`。
+  // 整段简化成只看 disposed 后，被覆盖的旧请求会用迟到的昵称重新发布资源状态并回写设置。
+  muteWarnings(t);
+  let userDetailCalls = 0;
+  let late = null;
+  const f = activateHost(t, {
+    metadata: (name) => {
+      if (name !== 'userDetail') return operation([]);
+      userDetailCalls += 1;
+      if (userDetailCalls === 1) {
+        // 首次取昵称失败：不写 memo，后面才会再起一次慢请求
+        return { state: 3, errorMessage: 'ipc down', errorCode: 'Unavailable' };
+      }
+      late = pendingOperation();
+      return late.op;
+    },
+  });
+  await flushShareCommands();
+
+  await openResource(f, RESOURCE_PLAYLIST);
+  await f.commands.get('select-resource-style')({ id: 'echomusicnext-web' });
+  await flushShareCommands();
+  assert.ok(
+    f.states.at(-1).resource.text.startsWith('EchoMusic 给你分享了歌单'),
+    f.states.at(-1).resource.text,
+  );
+
+  const setShareUsername = f.commands.get('set-share-username');
+  // A：开启 → 挂在慢昵称 IPC 上（停在资源分支的 sharerName()）
+  const stale = setShareUsername({ enabled: true });
+  await flushShareCommands();
+  assert.equal(userDetailCalls, 2, '旧请求应挂在第二次 userDetail IPC 上');
+  // B：关闭 → 同步拿到固定分享者，revision 前进
+  assert.equal(await setShareUsername({ enabled: false }), false);
+  await flushShareCommands();
+  assert.ok(
+    f.states.at(-1).resource.text.startsWith('EchoMusicNext用户 给你分享了歌单'),
+    f.states.at(-1).resource.text,
+  );
+  const statesBeforeLate = f.states.length;
+  const usernameWrites = () => f.ioWrites.filter((w) => w.key === 'share-username').length;
+  const writesBeforeLate = usernameWrites();
+
+  late.resolve({ nickname: '迟到的昵称' });
+  await flushShareCommands();
+  await stale;
+
+  assert.equal(f.states.length, statesBeforeLate, '被覆盖的旧请求不得重新发布资源状态');
+  assert.ok(
+    !JSON.stringify(f.states.at(-1)).includes('迟到的昵称'),
+    JSON.stringify(f.states.at(-1)),
+  );
+  assert.equal(usernameWrites(), writesBeforeLate, '旧请求不得再回写一次分享用户名设置');
+});
+
+test('concurrent copies of one song share a single sharesong request', async (t) => {
+  // resolveKugouChain 的 in-flight 去重：`if (pending) return pending;`。
+  const chain = pendingOperation();
+  const f = activateHost(t, { request: () => chain.op });
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+
+  const first = f.commands.get('copy-link')({ style: 'kugou-concept' });
+  const second = f.commands.get('copy-link')({ style: 'kugou-concept' });
+  await flushShareCommands();
+  assert.equal(f.requests.length, 1, JSON.stringify(f.requests.map((e) => e.url)));
+
+  chain.resolve({
+    status: 200,
+    data: { status: 1, err_code: 0, data: { short_path: 'https://t1.kugou.com/SharedG8V2' } },
+  });
+  assert.deepEqual(await first, { ok: true });
+  assert.deepEqual(await second, { ok: true });
+  assert.equal(f.requests.length, 1, '同 key 并发不得各发一次请求');
+  assert.equal(f.textWrites.length, 2);
+  for (const text of f.textWrites)
+    assert.ok(text.includes('https://t1.kugou.com/SharedG8V2'), text);
+});
+
+test('concurrent resource copies share a single short-link request', async (t) => {
+  // resolveKugouResourceChain 自己的 in-flight key（resource|edition|cacheKey）：
+  // 建会话时的后台预签发必须被随后的两次复制复用。
+  const chain = pendingOperation();
+  const f = activateHost(t, {
+    request: () => chain.op,
+    ioValues: { 'share-resource-link-style': 'kugou-concept' },
+  });
+  await flushShareCommands();
+
+  await openResource(f, RESOURCE_PLAYLIST);
+  assert.equal(f.requests.length, 1, '会话建立应只发一次预签发');
+
+  const first = f.commands.get('copy-resource-link')();
+  const second = f.commands.get('copy-resource-link')();
+  await flushShareCommands();
+  assert.equal(f.requests.length, 1, JSON.stringify(f.requests.map((e) => e.url)));
+
+  chain.resolve({
+    status: 200,
+    data: { status: 1, err_code: 0, data: { short_path: 'https://t1.kugou.com/SharedResG8V2' } },
+  });
+  assert.deepEqual(await first, { ok: true });
+  assert.deepEqual(await second, { ok: true });
+  assert.equal(f.requests.length, 1, '并发复制必须并入同一次签发');
+  assert.ok(
+    f.textWrites.at(-1).includes('https://t1.kugou.com/SharedResG8V2'),
+    f.textWrites.at(-1),
+  );
+});
+
+test('kugou device identity is read from storage once per activation and reused by later chains', async (t) => {
+  // loadKugouIdentity 的记忆化：`if (kugouIdentity) return kugouIdentity;`。
+  // 删掉它后每次签发都要重读宿主私有存储（并可能重新写回）。
+  const f = activateHost(t);
+  const reads = [];
+  const readValue = f.ctx.io.readValue;
+  f.ctx.io.readValue = (key) => {
+    reads.push(key);
+    return readValue(key);
+  };
+  const identityReads = () => reads.filter((key) => key === 'kugou-share-identity').length;
+  const identityWrites = () => f.ioWrites.filter((w) => w.key === 'kugou-share-identity').length;
+
+  selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-concept' });
+  await flushShareCommands();
+  assert.equal(identityReads(), 1, JSON.stringify(reads));
+  assert.equal(identityWrites(), 1, JSON.stringify(f.ioWrites));
+
+  selectSong(f, OTHER_SONG);
+  await flushShareCommands();
+  await f.commands.get('copy-link')({ style: 'kugou-concept' });
+  await flushShareCommands();
+  assert.equal(f.requests.length, 2, JSON.stringify(f.requests.map((e) => e.url)));
+  assert.equal(identityReads(), 1, '同会话第二次签发不得重读设备标识');
+  assert.equal(identityWrites(), 1, '同会话第二次签发不得重新写回设备标识');
+  const params = f.requests.map((entry) => new URL(entry.url).searchParams);
+  for (const key of ['mid', 'dfid', 'uuid']) {
+    assert.equal(params[0].get(key), params[1].get(key), key + ' 必须在两次签发间保持一致');
+  }
+});
+
+test('onDispose clears every closure cache (source lock; reactivate cannot be observed)', () => {
+  // 行为锁做不到：metadataCache / kugouResource*Cache / kugouNickname* / kugouIdentity*
+  // 都是 activate(ctx) 的闭包状态（entry.ts:218 起），重新激活天然拿到空 Map，
+  // 停用→再启用的「缓存为空」在两种实现下都可观察不到差别。这里只钉住意图本身。
+  const source = readFileSync(
+    new URL('../plugins/music-share-plus/src/entry.ts', import.meta.url),
+    'utf8',
+  );
+  const start = source.indexOf('ctx.onDispose(() => {');
+  assert.ok(start > 0, 'entry.ts lost the onDispose block');
+  const end = source.indexOf('\n  });', start);
+  assert.ok(end > start, 'onDispose block not terminated');
+  const body = source.slice(start, end);
+  for (const line of [
+    'kugouChainCache.clear();',
+    'kugouConceptCache.clear();',
+    'kugouInFlight.clear();',
+    'metadataCache.clear();',
+    'kugouResourceConceptCache.clear();',
+    'kugouResourceStandardCache.clear();',
+    "kugouNickname = '';",
+    'kugouNicknameLoaded = false;',
+    'kugouNicknameLoading = null;',
+    'kugouIdentity = null;',
+    'kugouIdentityLoading = null;',
+  ]) {
+    assert.ok(body.includes('\n    ' + line), 'onDispose 丢了 ' + line);
+  }
+  // kugouPendingOperations 必须是「逐个 cancel 后再 clear」，且单个 cancel 抛错不能中断
+  assert.ok(/for \(const operation of kugouPendingOperations\) \{/.test(body), 'cancel loop lost');
+  assert.ok(/kugouPendingOperations\.clear\(\);/.test(body), 'pending set never drained');
 });

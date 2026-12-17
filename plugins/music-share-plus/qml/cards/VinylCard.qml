@@ -1,6 +1,5 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Effects
 import QtQuick.Shapes
 import "../shared"
 
@@ -77,7 +76,7 @@ CardBase {
                 cornerRadius: 220
                 offset: Qt.vector2d(0, 26)
                 blur: 70
-                                color: '#8c000000'
+                color: '#8c000000'
             }
             // repeating-radial-gradient(circle, #1d1f26 0 2.5px, #111218 2.5px 5.5px)：
             // 周期 5.5px 的同心纹路，用由外向内逐圈变小的圆叠加
@@ -152,7 +151,7 @@ CardBase {
                 cornerRadius: 26
                 offset: Qt.vector2d(24, 0)
                 blur: 70
-                                color: '#80000000'
+                color: '#80000000'
             }
             CardCover {
                 anchors.fill: parent

@@ -226,7 +226,7 @@ Item {
                 }
                 Item {
                     width: Math.min(parent.width, root.previewMaxWidth)
-                    height: Math.min(620, Math.round(width / 0.75))
+                    height: Math.min(620, Math.round(width / root.cardAspect))
                     anchors.horizontalCenter: parent.horizontalCenter
 
                     RoundedClip {
@@ -384,6 +384,14 @@ Item {
         Backend.awaitOperation(root.plugin.executeCommand('copy-link', {})).then(null, function () {})
     }
 
+    /**
+     * 第 index 个链接格式。格式菜单是静态条目，清单变短时越界会抛 TypeError，
+     * 这里统一兜底成空对象；visible 仍由 linkStyles.length 决定是否显示。
+     */
+    function linkStyleAt(index: int): var {
+        return root.linkStyles[index] || {}
+    }
+
     /** 切换分享链接格式：入口记下并重新发布；记不记上都不影响复制 */
     function selectLinkStyle(id: string): void {
         if (!id || id === root.linkStyle)
@@ -398,7 +406,7 @@ Item {
         exportCard = card
         busy = true
         attempt = 0
-        ratio = Backend.exportRatio(template.width, template.height)
+        ratio = Backend.exportRatio(template.height)
         phase = '正在获取短链…'
         var life = root.life
         function alive(fn) {
@@ -849,33 +857,35 @@ Item {
 
             // 静态条目（不用 Repeater）：Menu 的 contentModel 在首次打开时物化，
             // Repeater 动态插入的条目顺序不可靠；格式清单是常量，静态绑定最稳。
+            // 条目数是常量，必须与 src/cardData.ts 的 SHARE_LINK_STYLES 长度一致；
+            // 加删格式时两处一起改，linkStyleAt 只负责越界时不再抛 TypeError。
             EchoMenuEntry {
                 visible: root.linkStyles.length > 0
-                text: String(root.linkStyles[0].name || '')
+                text: String(root.linkStyleAt(0).name || '')
                 checkable: true
-                checked: root.linkStyles[0].id === root.linkStyle
-                onTriggered: root.selectLinkStyle(String(root.linkStyles[0].id || ''))
+                checked: root.linkStyleAt(0).id === root.linkStyle
+                onTriggered: root.selectLinkStyle(String(root.linkStyleAt(0).id || ''))
             }
             EchoMenuEntry {
                 visible: root.linkStyles.length > 1
-                text: String(root.linkStyles[1].name || '')
+                text: String(root.linkStyleAt(1).name || '')
                 checkable: true
-                checked: root.linkStyles[1].id === root.linkStyle
-                onTriggered: root.selectLinkStyle(String(root.linkStyles[1].id || ''))
+                checked: root.linkStyleAt(1).id === root.linkStyle
+                onTriggered: root.selectLinkStyle(String(root.linkStyleAt(1).id || ''))
             }
             EchoMenuEntry {
                 visible: root.linkStyles.length > 2
-                text: String(root.linkStyles[2].name || '')
+                text: String(root.linkStyleAt(2).name || '')
                 checkable: true
-                checked: root.linkStyles[2].id === root.linkStyle
-                onTriggered: root.selectLinkStyle(String(root.linkStyles[2].id || ''))
+                checked: root.linkStyleAt(2).id === root.linkStyle
+                onTriggered: root.selectLinkStyle(String(root.linkStyleAt(2).id || ''))
             }
             EchoMenuEntry {
                 visible: root.linkStyles.length > 3
-                text: String(root.linkStyles[3].name || '')
+                text: String(root.linkStyleAt(3).name || '')
                 checkable: true
-                checked: root.linkStyles[3].id === root.linkStyle
-                onTriggered: root.selectLinkStyle(String(root.linkStyles[3].id || ''))
+                checked: root.linkStyleAt(3).id === root.linkStyle
+                onTriggered: root.selectLinkStyle(String(root.linkStyleAt(3).id || ''))
             }
         }
     }

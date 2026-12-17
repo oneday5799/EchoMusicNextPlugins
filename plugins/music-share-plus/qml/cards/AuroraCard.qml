@@ -51,7 +51,7 @@ CardBase {
                 cornerRadius: 200
                 offset: Qt.vector2d(0, 30)
                 blur: 90
-                                color: '#8c000000'
+                color: '#8c000000'
             }
             // box-shadow: 0 0 0 30px rgba(255,255,255,.045), 0 0 0 8px rgba(255,255,255,.14)
             Rectangle {

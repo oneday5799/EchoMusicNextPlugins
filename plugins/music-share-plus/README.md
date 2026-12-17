@@ -50,6 +50,10 @@ Kugou 概念版支持：
 - `activity.kugou.com/share/v-a00a45b0/…`（`cType=0` 歌单 / `cType=2` 专辑 `specialid`；`v-cb1e85cd` 歌手）
 - `m.kugou.com/share/album.html?chain=…`、`t1/t3.kugou.com/album.html?id=…`（落地页 `"albumid":N`）
 
+资源 id 限定形状：数字 id（歌手 / 专辑 / 歌单编号）纯数字且 ≤24 位，集合 id
+（`gcid` / `collection_…`）仅 `[A-Za-z0-9_-]` 且 ≤64 位；超限或含非法字符视为未识别，
+不会带进导航与分享 URL。
+
 ## 资源分享（歌单 / 歌手 / 专辑）
 
 宿主「分享歌单 / 分享歌手 / 分享专辑」按钮由插件接管（`kugou-resource-share` handler，
@@ -69,7 +73,9 @@ generate/common 才给 `c_` 前缀的专辑短链，与真实 App 20.9.0 捕获�
 ## 酷狗短链（kugou-standard / kugou-concept）
 
 纯 TS md5（`md5.ts`）+ `buildKugouChainRequest` + `buildKugouSignature`（盐 `LnT6xp…WdRSA`，
-`md5(salt + sorted k=v + salt)`，mid/dfid 仅需非空，`ctx.io` 持久化 `kugou-share-identity`）。
+`md5(salt + sorted k=v + salt)`，mid/dfid 仅需非空，`ctx.io` 持久化 `kugou-share-identity`；
+恢复存储时按生成形态校验（`mid` 32-hex、`dfid` 20-hex、`uuid` `[A-Za-z0-9-]{1,64}`），
+畸形值丢弃并重新生成 —— 这些值原样进 query 与请求头，而存储可被备份类插件回灌）。
 `GET gateway.kugou.com/t.service/app/sharesong.php` → `m.kugou.com/share/song.html?chain=…` / `t1.kugou.com/<id>`。
 缓存 `kugouChainCache` / `kugouConceptCache`；成功短链与 in-flight 请求按 edition 分离，每版最多保留
 **128 条 LRU**。Kugou standard key `hash|title|durationMs|albumId`；concept key

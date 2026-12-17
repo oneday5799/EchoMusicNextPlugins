@@ -417,6 +417,60 @@ test('rejects invalid hash/chain/id, malformed pages, unsafe URLs, duplicates, u
   }
 });
 
+test('资源 id 超长度或含非法字符时视为未识别，不会带进 ShareTarget', async () => {
+  const longDigits = '9'.repeat(40);
+  const longText = 'a'.repeat(90);
+  const invalid = [
+    `https://m.kugou.com/share/?share_type=singer&singerid=${longDigits}`,
+    `https://m.kugou.com/share/?share_type=singer&singerid=224%20OR%201=1`,
+    `https://m.kugou.com/share/?share_type=album&albumid=${longDigits}`,
+    `https://m.kugou.com/share/?share_type=album&albumid=1/../../etc`,
+    `https://m.kugou.com/share/?share_type=songlist&gcid=${longText}`,
+    'https://m.kugou.com/share/?share_type=songlist&gcid=collection_3_1%20OR%201=1',
+    `https://m.kugou.com/share/zlist.html?listid=${longDigits}`,
+    'https://m.kugou.com/share/zlist.html?listid=1%26uid=2',
+    `https://activity.kugou.com/share/v-a00a45b0/index.html?cType=0&global_specialid=${longText}`,
+    'https://activity.kugou.com/share/v-a00a45b0/index.html?cType=2&specialid=1%2F..%2F..',
+    'https://activity.kugou.com/share/v-cb1e85cd/index.html?singerId=3.5',
+  ];
+  for (const input of invalid) {
+    assert.equal(
+      await resolveKugouShare(
+        input,
+        ioWith(() => response('')),
+      ),
+      null,
+      input,
+    );
+  }
+});
+
+test('资源 id 上限之内仍按原样识别（数字与 collection/gcid 形态）', async () => {
+  const cases = [
+    ['https://m.kugou.com/share/?share_type=singer&singerid=224', { type: 'artist', id: '224' }],
+    ['https://m.kugou.com/share/?share_type=album&albumid=983267', { type: 'album', id: '983267' }],
+    [
+      'https://m.kugou.com/share/?share_type=songlist&gcid=collection_3_10001_7654321_0',
+      { type: 'playlist', id: 'collection_3_10001_7654321_0' },
+    ],
+    ['https://m.kugou.com/share/zlist.html?listid=7654321', { type: 'playlist', id: '7654321' }],
+    [
+      'https://activity.kugou.com/share/v-cb1e85cd/index.html?singerId=3520',
+      { type: 'artist', id: '3520' },
+    ],
+  ];
+  for (const [input, expected] of cases) {
+    assert.deepEqual(
+      await resolveKugouShare(
+        input,
+        ioWith(() => response('')),
+      ),
+      expected,
+      input,
+    );
+  }
+});
+
 test('uppercase valid hash is normalized to lowercase', async () => {
   const target = await resolveKugouShare(
     conceptH5().replace('hash=' + HASH, 'hash=' + HASH_UPPER),
@@ -537,11 +591,37 @@ test('Kugou candidate scan is stable and bounded', async () => {
   assert.equal(requestCount, 4);
 });
 
-test('manifest declares sharing resolver + sharing capability; source contains no eval', () => {
+test('manifest declares every sharing feature the entry calls; source contains no eval', () => {
   const root = new URL('../plugins/music-share-plus/', import.meta.url);
   const manifest = JSON.parse(readFileSync(new URL('manifest.json', root), 'utf8'));
   assert.ok(manifest.requires.features.includes('sharing.resolvers'));
   assert.ok(manifest.capabilities.includes('sharing'));
   const source = readFileSync(new URL('src/kugouShareResolver.ts', root), 'utf8');
   assert.ok(!source.includes('eval('));
+
+  // 宿主按 requires.features 授予能力；套件里的假 ctx 无条件提供 ctx.sharing，
+  // 所以「调用了 registerHandler 却没声明 sharing.handlers」只有静态比对才拦得住。
+  const entry = readFileSync(new URL('src/entry.ts', root), 'utf8');
+  const REQUIRED_FEATURES = [
+    ['ctx.sharing.registerResolver(', 'sharing.resolvers'],
+    ['ctx.sharing.registerHandler(', 'sharing.handlers'],
+  ];
+  const undeclared = REQUIRED_FEATURES.filter(
+    ([call, feature]) => entry.includes(call) && !manifest.requires.features.includes(feature),
+  ).map(([call, feature]) => `${call} → ${feature}`);
+  assert.deepEqual(undeclared, [], 'requires.features 缺项：' + undeclared.join(', '));
+  // 单独钉住资源分享接管所需的那一条，避免上面的表被误删后静默失效
+  assert.ok(
+    manifest.requires.features.includes('sharing.handlers'),
+    'resource share takeover needs sharing.handlers declared',
+  );
+});
+
+test('entry PLUGIN_VERSION equals manifest.version', () => {
+  const root = new URL('../plugins/music-share-plus/', import.meta.url);
+  const manifest = JSON.parse(readFileSync(new URL('manifest.json', root), 'utf8'));
+  const entry = readFileSync(new URL('src/entry.ts', root), 'utf8');
+  const match = entry.match(/\r?\nconst PLUGIN_VERSION = '([^']+)';/);
+  assert.ok(match, 'entry.ts must keep the const PLUGIN_VERSION declaration');
+  assert.equal(match[1], manifest.version, 'entry.ts version drifted from manifest.json');
 });

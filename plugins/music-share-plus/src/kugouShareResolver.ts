@@ -72,6 +72,16 @@ function songTarget(hashValue: unknown, query: KugouQuery = {}): ShareTarget | n
   return Object.keys(cleaned).length ? { type: 'song', id, query: cleaned } : { type: 'song', id };
 }
 
+/** 数字型资源 id（歌手 / 专辑 / 歌单编号）：纯数字且不超过 24 位，否则视为未识别。 */
+function normalizeNumericId(value: string): string {
+  return /^\d{1,24}$/.test(value) ? value : '';
+}
+
+/** 集合型 id（gcid / collection_…）：限定字符集与长度，畸形值不进下游导航与分享 URL。 */
+function normalizeCollectionId(value: string): string {
+  return /^[A-Za-z0-9_-]{1,64}$/.test(value) ? value : '';
+}
+
 function hasFragment(url: KugouUrl): boolean {
   // Qt returns `#`, rather than `''`, when a URL has no fragment.
   return !!url.hash && url.hash !== '#';
@@ -310,17 +320,21 @@ function parseMKugouSonglistOrSinger(url: KugouUrl): ShareTarget | null {
     if (hasDuplicate(url, 'albumid') || hasDuplicate(url, 'id')) return null;
     // 专辑 id 双参数：albumid（share_type=album&albumid=… 模板）与 id
     // （action=single&id=… 模板，App c.h() 模板族，generate/common 实际签发模板）
-    const albumId = uniqueQueryValue(url, 'albumid') || uniqueQueryValue(url, 'id');
+    const albumId =
+      normalizeNumericId(uniqueQueryValue(url, 'albumid')) ||
+      normalizeNumericId(uniqueQueryValue(url, 'id'));
     return albumId ? { type: 'album', id: albumId } : null;
   }
   if (shareType === 'songlist') {
     if (hasDuplicate(url, 'gcid')) return null;
-    const gcid = uniqueQueryValue(url, 'gcid');
+    const gcid = normalizeCollectionId(uniqueQueryValue(url, 'gcid'));
     return gcid ? { type: 'playlist', id: gcid } : null;
   }
   if (shareType === 'singer') {
     if (hasDuplicate(url, 'singerid') || hasDuplicate(url, 'singerId')) return null;
-    const singerId = uniqueQueryValue(url, 'singerid') || uniqueQueryValue(url, 'singerId');
+    const singerId =
+      normalizeNumericId(uniqueQueryValue(url, 'singerid')) ||
+      normalizeNumericId(uniqueQueryValue(url, 'singerId'));
     return singerId ? { type: 'artist', id: singerId } : null;
   }
   return null;
@@ -331,7 +345,7 @@ function parseMKugouZlist(url: KugouUrl): ShareTarget | null {
   if (url.hostname.toLowerCase() !== 'm.kugou.com') return null;
   if (url.pathname.toLowerCase() !== '/share/zlist.html') return null;
   if (hasDuplicate(url, 'listid')) return null;
-  const listId = uniqueQueryValue(url, 'listid');
+  const listId = normalizeNumericId(uniqueQueryValue(url, 'listid'));
   return listId ? { type: 'playlist', id: listId } : null;
 }
 
@@ -483,15 +497,17 @@ function parseKugouConceptActivity(url: KugouUrl): ShareTarget | null {
   if (url.pathname === KUGOU_CONCEPT_PLAYLIST_PATH) {
     if (hasDuplicate(url, 'global_specialid') || hasDuplicate(url, 'specialid')) return null;
     if (uniqueQueryValue(url, 'cType') === '2') {
-      const albumId = uniqueQueryValue(url, 'specialid');
+      const albumId = normalizeNumericId(uniqueQueryValue(url, 'specialid'));
       return albumId ? { type: 'album', id: albumId } : null;
     }
-    const specialId = uniqueQueryValue(url, 'global_specialid');
+    const specialId = normalizeCollectionId(uniqueQueryValue(url, 'global_specialid'));
     return specialId ? { type: 'playlist', id: specialId } : null;
   }
   if (url.pathname === KUGOU_CONCEPT_SINGER_PATH) {
     if (hasDuplicate(url, 'singerId') || hasDuplicate(url, 'singerid')) return null;
-    const singerId = uniqueQueryValue(url, 'singerId') || uniqueQueryValue(url, 'singerid');
+    const singerId =
+      normalizeNumericId(uniqueQueryValue(url, 'singerId')) ||
+      normalizeNumericId(uniqueQueryValue(url, 'singerid'));
     return singerId ? { type: 'artist', id: singerId } : null;
   }
   return null;

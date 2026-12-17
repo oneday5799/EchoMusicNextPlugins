@@ -30,7 +30,7 @@ CardBase {
             cornerRadius: 20
             offset: Qt.vector2d(0, 18)
             blur: 50
-                        color: '#59000000'
+            color: '#59000000'
         }
         CardCover {
             anchors.fill: parent

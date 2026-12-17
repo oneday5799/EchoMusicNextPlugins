@@ -8,6 +8,7 @@ import {
   type EchoUiContribution,
   type EchoUiPartRef,
   type HostNavigationState,
+  type JsonValue,
   type UiPartEvent,
 } from 'echo:plugin-sdk';
 import {
@@ -75,6 +76,13 @@ const QUEUE_PAGE_SIZE = 500;
 const KUGOU_CHAIN_TIMEOUT_MS = 5000;
 /** 分享文案用户名开关关闭时使用的分享者。 */
 const SHARE_USERNAME_DISABLED = 'EchoMusicNext用户';
+/**
+ * 私有存储里的设备标识按 `makeKugouIdentity` 的生成形态校验：这些值会原样拼进
+ * 签发请求的 query 与请求头，而存储可被 webdav-backup 一类插件回灌，属外部输入边界。
+ */
+const KUGOU_MID_RE = /^[0-9a-f]{32}$/;
+const KUGOU_DFID_RE = /^[0-9a-f]{20}$/;
+const KUGOU_UUID_RE = /^[A-Za-z0-9-]{1,64}$/;
 
 interface DetailShareEntry {
   part: EchoUiPartRef;
@@ -209,9 +217,12 @@ function kugouCacheKey(session: ShareSession, edition: KugouEdition): string {
 
 export function activate(ctx: EchoPluginContext) {
   let disposed = false;
+  const entryLeases: Array<{ dispose(): void } | null> = [];
 
   // 插件设置页：分享文案是否使用真实用户名；默认开启，状态由 host private storage 持久化。
-  ctx.ui.registerSettings('qml/Settings.qml');
+  const settingsLease = ctx.ui.registerSettings('qml/Settings.qml');
+  if (!settingsLease) console.warn('[music-share-plus] 设置页注册失败，分享功能不受影响');
+  else entryLeases.push(settingsLease);
   let dialogHandle: EchoPluginDialog | null = null;
   let dialogActive = false;
   let dialogOpening = false;
@@ -326,16 +337,28 @@ export function activate(ctx: EchoPluginContext) {
 
   // ---------- 状态发布 ----------
 
+  // 宿主在 scope 非 active、序列化后超 1 MiB、Variant 往返不等价三种情况下静默返回 false，
+  // 发布被拒本来完全不可见；这里只在首次被拒时报一条警告，避免每帧刷屏。
+  let stateRejectionReported = false;
+  function applyState(next: Record<string, JsonValue>): void {
+    if (ctx.ui.setState(next)) return;
+    if (stateRejectionReported) return;
+    stateRejectionReported = true;
+    console.warn('[music-share-plus] 状态发布被宿主拒绝，分享面板可能不会刷新');
+  }
+
   /** `setState` 为整体替换；设置页可在无分享 session 时也能读写开关。 */
   function publishSettings(): void {
     if (disposed) return;
-    ctx.ui.setState({ ...(ctx.ui.state || {}), shareUsername });
+    applyState({ ...(ctx.ui.state || {}), shareUsername });
   }
 
   function publish(style: ShareLinkStyle = selectedShareLinkStyle): void {
     if (disposed || !session) return;
     session.share = shareFor(session, style, kugouCacheFor(style));
-    ctx.ui.setState({
+    // setState 是整体替换：合并现有 state，避免清掉资源会话等顶层键
+    applyState({
+      ...(ctx.ui.state || {}),
       templates: CARD_TEMPLATES.map((template) => ({ ...template })),
       templateId: selectedTemplateId,
       linkStyles: SHARE_LINK_STYLES.map((template) => ({ ...template })),
@@ -369,7 +392,12 @@ export function activate(ctx: EchoPluginContext) {
   async function fetchMetadata(albumAudioId: string): Promise<CardSong | null> {
     if (!albumAudioId) return null;
     const cached = metadataCache.get(albumAudioId);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      // LRU：命中后刷新 recency，淘汰的是最久未用的 id
+      metadataCache.delete(albumAudioId);
+      metadataCache.set(albumAudioId, cached);
+      return cached;
+    }
     let result: CardSong | null = null;
     try {
       const list = await awaitOperation(ctx.kugou.request('songMetadata', { ids: [albumAudioId] }));
@@ -385,7 +413,9 @@ export function activate(ctx: EchoPluginContext) {
       const song = toCardSong(hit);
       result = song.coverUrl || song.artist || song.title ? song : null;
     } catch (error) {
+      // 查询失败不等于「查不到」：不写缓存，下次打开仍会重试
       if (!disposed) console.warn('[music-share-plus] 酷狗元信息查询失败', error);
+      return null;
     }
     metadataCache.set(albumAudioId, result);
     while (metadataCache.size > KUGOU_CACHE_MAX_ENTRIES) {
@@ -495,7 +525,10 @@ export function activate(ctx: EchoPluginContext) {
     publish();
     // 选中酷狗标准版/概念版时后台预签发短链，拿到后重新发布；失败静默回退长链
     const edition = editionForStyle(selectedShareLinkStyle);
-    if (edition && !kugouCacheFor(selectedShareLinkStyle).has(kugouCacheKey(created, edition))) {
+    if (
+      edition &&
+      !readKugouCache(kugouCacheFor(selectedShareLinkStyle), kugouCacheKey(created, edition))
+    ) {
       void resolveKugouChain(created, edition).then((short) => {
         if (short && !disposed && session === created) publish();
       });
@@ -562,6 +595,8 @@ export function activate(ctx: EchoPluginContext) {
       handle.closed.connect(() => {
         dialogHandle = null;
         dialogActive = false;
+        // 弹窗已关：丢弃歌曲会话，迟到的元数据 / 短链结果不再重新发布无人查看的状态
+        session = null;
       });
     } catch (error) {
       reportOpenShareError(error);
@@ -668,7 +703,7 @@ export function activate(ctx: EchoPluginContext) {
         ? conceptShareOutput(current, conceptShort)
         : standardAlbumShareOutput(current);
     // setState 是整体替换：合并现有 state，避免清掉歌曲会话等顶层键
-    ctx.ui.setState({
+    applyState({
       ...(ctx.ui.state || {}),
       resource: {
         kind: current.kind,
@@ -922,6 +957,8 @@ export function activate(ctx: EchoPluginContext) {
       resourceDialogHandle = handle;
       handle.closed.connect(() => {
         resourceDialogHandle = null;
+        // 弹窗已关：丢弃资源会话，迟到的短链签发结果不再重新发布无人查看的状态
+        resourceSession = null;
       });
     } catch (error) {
       if (!disposed) console.warn('[music-share-plus] 资源分享弹窗打开失败：' + errorText(error));
@@ -995,7 +1032,7 @@ export function activate(ctx: EchoPluginContext) {
         const current = resourceSession;
         if (style === KUGOU_CONCEPT_STYLE) {
           const cacheKey = resourceConceptCacheKey(current);
-          if (!kugouResourceConceptCache.has(cacheKey)) {
+          if (!readKugouCache(kugouResourceConceptCache, cacheKey)) {
             void resolveKugouResourceChain(
               current.kind,
               resourceTargetId(current),
@@ -1006,7 +1043,7 @@ export function activate(ctx: EchoPluginContext) {
           }
         } else if (style === KUGOU_STANDARD_STYLE && current.kind === 'album') {
           const cacheKey = resourceStandardCacheKey(current);
-          if (!kugouResourceStandardCache.has(cacheKey)) {
+          if (!readKugouCache(kugouResourceStandardCache, cacheKey)) {
             void resolveKugouResourceChain(
               current.kind,
               resourceTargetId(current),
@@ -1153,7 +1190,7 @@ export function activate(ctx: EchoPluginContext) {
         const cache = kugouCacheFor(
           edition === 'concept' ? KUGOU_CONCEPT_STYLE : KUGOU_STANDARD_STYLE,
         );
-        if (!cache.has(kugouCacheKey(current, edition))) {
+        if (!readKugouCache(cache, kugouCacheKey(current, edition))) {
           void resolveKugouChain(current, edition).then((short) => {
             if (short && !disposed && session === current) publish();
           });
@@ -1222,10 +1259,10 @@ export function activate(ctx: EchoPluginContext) {
       if (disposed) return makeKugouIdentity();
       if (saved && typeof saved === 'object') {
         const record = saved as Record<string, unknown>;
-        const mid = typeof record.mid === 'string' ? record.mid : '';
-        const dfid = typeof record.dfid === 'string' ? record.dfid : '';
-        const uuid = typeof record.uuid === 'string' ? record.uuid : '-';
-        if (mid && dfid) {
+        const mid = typeof record.mid === 'string' ? record.mid.trim() : '';
+        const dfid = typeof record.dfid === 'string' ? record.dfid.trim() : '';
+        const uuid = typeof record.uuid === 'string' ? record.uuid.trim() : '';
+        if (KUGOU_MID_RE.test(mid) && KUGOU_DFID_RE.test(dfid) && KUGOU_UUID_RE.test(uuid)) {
           const restored = { mid, dfid, uuid };
           kugouIdentity = restored;
           return restored;
@@ -1504,7 +1541,6 @@ export function activate(ctx: EchoPluginContext) {
   });
 
   const detailEntries = new Map<string, DetailShareEntry>();
-  const entryLeases: Array<{ dispose(): void } | null> = [];
   let route: HostNavigationState | null = null;
   let routeRevision = 0;
   let batchSerial = 0;
@@ -1760,6 +1796,13 @@ export function activate(ctx: EchoPluginContext) {
       }
     }
     kugouPendingOperations.clear();
+    // 闭包级缓存一律清空：重新激活后不得复用上一轮的查询结果与签发短链
+    metadataCache.clear();
+    kugouResourceConceptCache.clear();
+    kugouResourceStandardCache.clear();
+    kugouNickname = '';
+    kugouNicknameLoaded = false;
+    kugouNicknameLoading = null;
     kugouIdentity = null;
     kugouIdentityLoading = null;
   });

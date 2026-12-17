@@ -47,7 +47,7 @@ CardBase {
             cornerRadius: 26
             offset: Qt.vector2d(0, 18)
             blur: 50
-                        color: '#2e000000'
+            color: '#2e000000'
         }
         CardCover {
             anchors.fill: parent
@@ -73,7 +73,7 @@ CardBase {
     KugouText {
         posY: 852
         pixelSize: 27
-                color: '#141519'
+        color: '#141519'
         alpha: 0.6
         text: Theme.SHARE_SOURCE
     }

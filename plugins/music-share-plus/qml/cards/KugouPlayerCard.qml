@@ -44,7 +44,7 @@ CardBase {
     KugouText {
         posY: 865
         pixelSize: 28
-                alpha: 0.6
+        alpha: 0.6
         text: Theme.SHARE_SOURCE
     }
     KugouQr {
