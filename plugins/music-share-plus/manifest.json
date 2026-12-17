@@ -39,7 +39,22 @@
       "clipboard.writeImageCapture"
     ]
   },
-  "capabilities": ["kugouApi", "unrestrictedNetwork", "navigation", "sharing"],
-  "contexts": ["main"],
-  "tags": ["分享", "卡片", "share"]
+  "capabilities": [
+    "kugouApi",
+    "unrestrictedNetwork",
+    "navigation",
+    "sharing"
+  ],
+  "contexts": [
+    "main"
+  ],
+  "tags": [
+    "分享",
+    "卡片",
+    "share"
+  ],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/music-share-plus-v1.0.6/music-share-plus-1.0.6.echomod",
+    "sha256": "5df7bd045914a967b3a2f9cc9905bbcd9b90cd5d7de3547082f30e0e38eb6a46"
+  }
 }
