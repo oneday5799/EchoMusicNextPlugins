@@ -2,6 +2,37 @@
 
 主题和皮肤是候选贡献，注册后进入宿主原有主题中心或换肤抽屉，不自动选中。声明`theme`或`lyricsPage` capability，以及实际使用的`appearance.themes`、`ui.lyricsPage`、`appearance.snapshot`、`appearance.fonts`、`playback.context`、`windows.floating` features。版本仍为1.0.0。
 
+## 宿主液态玻璃材质
+
+[液态玻璃插件](../plugins/liquid-glass/src/entry.ts) 只注册静态主题并声明材质。省略背景和调色板时沿用 Echo 的配色。省略预览图时，宿主根据明暗变体的材质绘制缩略图。
+
+使用这项材质的插件在清单中设置 `requires.hostVersion` 为 `>=0.1.15`，并声明 `theme` capability 和 `appearance.themes`、`appearance.liquidGlass` features。下例注册静态主题，用户可以在「个性主题 → 主题 → 静态」预览和选用。动态背景主题也可使用同一材质。
+
+```ts
+const crystal = ctx.theme.registerTheme({
+  id: 'crystal',
+  title: '水晶玻璃',
+  type: 'default',
+  material: {
+    style: 'liquidGlass',
+    refraction: 0.75,
+    dispersion: 0.12,
+    blur: 8,
+    highlight: 0.8,
+    elasticity: 0.6,
+  },
+  light: { background: { kind: 'color', color: '#dceef9' } },
+  dark: { background: { kind: 'color', color: '#14243a' }, material: { highlight: 0.5 } },
+});
+if (!crystal) throw new Error(ctx.theme.errorMessage);
+```
+
+`material` 为公共配置，`light.material`、`dark.material` 和 `resolve()` 返回的材质按字段覆盖，临时外观覆盖最后应用。`style` 可选 `standard` 或 `liquidGlass`。折射、色散、高光、弹性取 0 到 1，玻璃的 `blur` 为 0 到 16，`thickness` 为 0 到 64 逻辑像素。省略厚度、模糊和高光时使用控件自身的默认值。宿主保留减少动效、软件回退和弹出层毛玻璃偏好。
+
+宿主绘制共享按钮、播放栏和可用区域的滚动折射，主题不获得页面像素，无需 `graphics` 或 `backdropRead`。插件在自绘挂载中自行读取背景时，仍按 [GPU 纹理来源](gpu-texture-sources.md) 申请授权。
+
+## 注册与配置
+
 ```ts
 export function activate(ctx) {
   const theme = ctx.theme.registerTheme({
@@ -57,7 +88,35 @@ Item {
 
 `plugin.player`提供完整只读播放快照、队列和歌词模型。`lyricSnapshot()`按需返回完整歌词，与`ctx.lyrics.snapshot`共享当前文档的只读行数组，切行不重新投影整首歌词；`lyricsInfo`提供当前行、翻译/音译和偏移信息。`page.command(action,args)`调用真实宿主命令，返回operation表示分发结果；网络、播放和收藏的后续状态由同一宿主快照通知。对曲目敏感的操作可携带`revision`，不会作用到已经切换的新歌曲。组件失效、隐藏或账号变化时，旧操作拒绝或取消；曲目敏感操作及显式携带revision的命令也会在切歌后取消。音量、播放模式和浮窗等全局操作不因切歌失效。
 
+自绘进度条可用 `page.player.lyrics.snapIndexAt(ms, durationMs)` 和 `singingStartAt(row)` 取得宿主落点。参见[歌词开关与自绘进度条](host-access.md#歌词开关与自绘进度条)了解授权、订阅和键盘处理。
+
 `EchoPluginPlaybackControls`、`EchoPluginProgress`和`EchoPluginLyricsView`直接接受typed page，复用共享控件、原生歌词绘制及宿主时间源。封面可直接用`EchoCover`绑定`page.player.coverUrl`。不把PlaybackService、可写模型或裸Window交给作者。
+
+## 动态专辑封面
+
+在 manifest 的 `requires.features` 中追加 `playback.dynamicCover`。播放页皮肤将宿主注入的 `page` 传给组件，布局和圆角由皮肤决定。
+
+```qml
+import QtQuick
+import EchoMusic.PluginSdk
+
+Item {
+    id: skin
+    required property EchoPluginViewContext page
+
+    EchoPluginDynamicCover {
+        anchors.fill: parent
+        view: skin.page
+        radius: 16
+    }
+}
+```
+
+组件自动显示当前歌曲的静态封面。开启「动态专辑封面」和动效并播放时，宿主尝试无声循环播放视频，首帧可用后 `ready` 为真。无视频、加载中、备用地址耗尽或暂停时仍显示静态封面。无需自行轮询、创建 MediaPlayer 或申请 `kugouApi`、`mediaRead`、`hostSettings`。组件没有视频地址或播放器控制接口。
+
+同一首歌的多个可见视图共享宿主查询和缓存，各自按需解码。隐藏组件、最小化窗口、切歌和退出皮肤时释放相应资源。暂时移出布局的组件请设 `visible: false` 或卸载。该组件跟随普通封面的动态开关，全屏封面背景沿用独立设置。
+
+如需单独查询业务数据，声明 `kugou.api` 和 `kugouApi` 后直接调用 `plugin.kugou.request('albumDynamicCover', { albumAudioId: track.songId, albumId: track.albumId })`，其中 `track` 来自 `page.player.snapshot.track`。没有可用视频时操作成功，结果为 `null`。不要把临时地址写入设置或日志。业务能力无需使用 `permissions.request`。
 
 ## 页面与弹出层配色
 

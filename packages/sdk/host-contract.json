@@ -130,7 +130,9 @@
     "appIcons",
     "clipboardRead",
     "backdropRead",
-    "sharing"
+    "sharing",
+    "pluginsRead",
+    "pluginsControl"
   ],
   "contexts": ["main"],
   "features": [
@@ -159,6 +161,7 @@
     "graphics.vertexStreams",
     "graphics.textureSources",
     "graphics.backdropTexture",
+    "graphics.liquidGlass",
     "text.glyphs",
     "graphics.glyphRun.canvas",
     "graphics.glyphAtlases",
@@ -166,6 +169,7 @@
     "graphics.readback",
     "ui.navigation",
     "settings.host",
+    "settings.lyricControls",
     "settings.network",
     "ui.actions",
     "cover.themed",
@@ -178,6 +182,7 @@
     "files.media",
     "net.downloads",
     "lyrics.resolvers",
+    "lyrics.candidates",
     "lyrics.write",
     "playback.audioSource",
     "playback.favorites",
@@ -188,7 +193,9 @@
     "playback.media.read",
     "playback.queue",
     "playback.lyrics",
+    "playback.lyrics.snap",
     "playback.climax",
+    "playback.dynamicCover",
     "appearance.read",
     "commands",
     "events",
@@ -224,6 +231,7 @@
     "plugins.services",
     "plugins.catalog",
     "plugins.commands",
+    "plugins.management",
     "audio.spectrum",
     "audio.spectrum.frames",
     "ui.surfaces",
@@ -238,6 +246,7 @@
     "ui.transactions",
     "ui.styles",
     "appearance.themes",
+    "appearance.liquidGlass",
     "appearance.snapshot",
     "appearance.fonts",
     "ui.lyricsPage",
@@ -1680,6 +1689,12 @@
         },
         {
           "constant": true,
+          "name": "pluginManagement",
+          "type": "EchoMusic::EchoPluginManagement*",
+          "writable": false
+        },
+        {
+          "constant": true,
           "name": "plugins",
           "type": "EchoMusic::EchoPluginRegistry*",
           "writable": false
@@ -2691,6 +2706,24 @@
       ],
       "properties": []
     },
+    "EchoPluginLyricModel": {
+      "enums": [],
+      "methods": [
+        {
+          "name": "snapIndexAt",
+          "parameters": ["qlonglong", "qlonglong"],
+          "returnType": "int",
+          "signal": false
+        },
+        {
+          "name": "singingStartAt",
+          "parameters": ["int"],
+          "returnType": "qlonglong",
+          "signal": false
+        }
+      ],
+      "properties": []
+    },
     "EchoPluginLyrics": {
       "enums": [],
       "methods": [
@@ -2699,6 +2732,12 @@
           "parameters": [],
           "returnType": "void",
           "signal": true
+        },
+        {
+          "name": "registerCandidateProvider",
+          "parameters": ["QString", "QJSValue"],
+          "returnType": "EchoMusic::EchoPluginRegistration*",
+          "signal": false
         },
         {
           "name": "registerResolver",
@@ -2765,10 +2804,34 @@
         {
           "constant": true,
           "name": "model",
-          "type": "EchoMusic::EchoPluginReadModel*",
+          "type": "EchoMusic::EchoPluginLyricModel*",
           "writable": false
         }
       ]
+    },
+    "EchoPluginManagement": {
+      "enums": [],
+      "methods": [
+        {
+          "name": "list",
+          "parameters": [],
+          "returnType": "EchoMusic::EchoPluginOperation*",
+          "signal": false
+        },
+        {
+          "name": "observe",
+          "parameters": ["QString", "QJSValue"],
+          "returnType": "EchoMusic::EchoPluginOperation*",
+          "signal": false
+        },
+        {
+          "name": "setEnabled",
+          "parameters": ["QString", "QVariant"],
+          "returnType": "EchoMusic::EchoPluginOperation*",
+          "signal": false
+        }
+      ],
+      "properties": []
     },
     "EchoPluginMediaLease": {
       "enums": [],
@@ -3248,7 +3311,7 @@
         {
           "constant": true,
           "name": "lyrics",
-          "type": "EchoMusic::EchoPluginReadModel*",
+          "type": "EchoMusic::EchoPluginLyricModel*",
           "writable": false
         },
         {

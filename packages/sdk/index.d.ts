@@ -131,6 +131,36 @@ declare module 'echo:plugin-sdk' {
     title?: string;
     description?: string;
   }
+  export interface InstalledPlugin {
+    readonly installationId: string;
+    readonly id: string;
+    readonly name: string;
+    readonly version: string;
+    /** Saved preference, independent of the current runtime state. */
+    readonly enabled: boolean;
+    readonly state:
+      | 'Discovered'
+      | 'Disabled'
+      | 'Activating'
+      | 'Active'
+      | 'Deactivating'
+      | 'Failed'
+      | 'Invalid'
+      | 'Incompatible'
+      | 'Blocked';
+    /** Target eligibility. A write also checks authorization and dependency conflicts. */
+    readonly canToggle: boolean;
+    readonly reason: '' | 'SelfTarget' | 'Incompatible' | 'SafeMode' | 'Busy' | 'CallerDependency';
+  }
+  export interface EchoPluginManagement {
+    list(): EchoPluginOperation<readonly InstalledPlugin[]>;
+    observe(
+      id: string,
+      callback: (plugins: readonly InstalledPlugin[]) => void,
+    ): EchoPluginOperation<EchoPluginRegistration>;
+    /** Requires granted pluginsRead. Success confirms persistence. Observe activation separately. */
+    setEnabled(installationId: string, enabled: boolean): EchoPluginOperation<InstalledPlugin>;
+  }
   export interface EchoPluginRegistry {
     readonly snapshot: PluginDirectorySnapshot;
     readonly availabilityChanged: QtSignal;
@@ -434,6 +464,27 @@ declare module 'echo:plugin-sdk' {
     leaveX?: number;
     leaveY?: number;
   }
+  /** Host-rendered controls. No texture access or backdropRead grant is involved. */
+  export interface ThemeMaterial {
+    windowFrosted?: boolean;
+    floatingFrosted?: boolean;
+    blurSigma?: number;
+    backdropFillOpacity?: number;
+    /** Declare appearance.liquidGlass when using the host glass style. */
+    style?: 'standard' | 'liquidGlass';
+    /** 0–1, default 0.65. */
+    refraction?: number;
+    /** 0–1, default 0.12. */
+    dispersion?: number;
+    /** Lens blur in logical pixels, 0–16. */
+    blur?: number;
+    /** 0–1. */
+    highlight?: number;
+    /** Press and stretch response, 0–1, default 0.6. */
+    elasticity?: number;
+    /** 0–64 logical pixels, limited by each control's size. */
+    thickness?: number;
+  }
   export interface ThemeVariant {
     palette?: ThemePalette;
     floating?: SurfacePalette;
@@ -445,12 +496,7 @@ declare module 'echo:plugin-sdk' {
         number
       >
     >;
-    material?: {
-      windowFrosted?: boolean;
-      floatingFrosted?: boolean;
-      blurSigma?: number;
-      backdropFillOpacity?: number;
-    };
+    material?: ThemeMaterial;
     accentGradient?: GradientDefinition;
     pageTransition?: PageTransitionDefinition;
   }
@@ -459,6 +505,8 @@ declare module 'echo:plugin-sdk' {
     dark?: ThemeVariant;
   }
   export interface ThemeDefinition {
+    /** Shared base. light/dark and resolve() override individual fields. */
+    material?: ThemeMaterial;
     type?: 'default' | 'solid' | 'dynamic';
     defaultMode?: 'system' | 'light' | 'dark';
     id: string;
@@ -730,6 +778,13 @@ declare module 'echo:plugin-sdk' {
     readonly presented: boolean;
     readonly presentedChanged: QtSignal;
   }
+  /** EchoMusic.PluginSdk QML component. Requires playback.dynamicCover.
+   * Shows the current poster until a silent video frame is available. */
+  export interface EchoPluginDynamicCover extends QtQuickItem {
+    view: EchoPluginViewContext;
+    radius: number;
+    readonly ready: boolean;
+  }
   export interface EchoPluginViewContext {
     readonly active: boolean;
     readonly surface: string;
@@ -769,6 +824,8 @@ declare module 'echo:plugin-sdk' {
     | 'backdropRead'
     | 'sharing'
     | 'navigation'
+    | 'pluginsRead'
+    | 'pluginsControl'
     | 'hostSettings'
     | 'cover'
     | 'appearance'
@@ -1024,6 +1081,13 @@ declare module 'echo:plugin-sdk' {
     readonly changed: QtSignal;
     row(index: number): Record<string, JsonValue>;
   }
+  /** playback.lyrics.snap. Pure timing queries, independent of the user's switch. */
+  export interface EchoPluginLyricModel extends EchoPluginReadModel {
+    /** Zero-based row in the current document, or -1 if no sentence qualifies. */
+    snapIndexAt(positionMs: number, durationMs: number): number;
+    /** Original first word or line time in ms, without display offset. Invalid row returns -1. */
+    singingStartAt(row: number): number;
+  }
   export type AudioSourceStage =
     'before-catalog' | 'catalog' | 'after-catalog' | 'cloud' | 'final-fallback';
   export type AudioSourcePosition = 'before-catalog' | 'after-catalog' | 'final-fallback';
@@ -1170,6 +1234,26 @@ declare module 'echo:plugin-sdk' {
     ) =>
       LyricDocument | null | undefined | false | Promise<LyricDocument | null | undefined | false>;
   }
+  /** Stable within this provider and track. Keep file references private. */
+  export interface LyricCandidate {
+    readonly id: string;
+    readonly title: string;
+    readonly wordTimed?: boolean;
+    readonly scrollable?: boolean;
+    readonly content?: never;
+  }
+  export interface LyricCandidateProviderDefinition {
+    source: string;
+    order?: number;
+    /** Defaults to false. When enabled the first row participates in automatic resolution. */
+    automatic?: boolean;
+    list: (
+      context: LyricResolverContext,
+    ) => readonly LyricCandidate[] | Promise<readonly LyricCandidate[]>;
+    load: (
+      context: LyricResolverContext & { readonly candidateId: string },
+    ) => LyricDocument | null | Promise<LyricDocument | null>;
+  }
   export interface LyricSourceSnapshot extends LyricsSnapshot {
     readonly sourceId: string;
     readonly source: string;
@@ -1190,11 +1274,16 @@ declare module 'echo:plugin-sdk' {
   export interface EchoPluginLyrics {
     /** Live metadata with context-owned, shared read-only lines. */
     readonly snapshot: LyricSourceSnapshot;
-    readonly model: EchoPluginReadModel;
+    readonly model: EchoPluginLyricModel;
     readonly changed: QtSignal;
     registerResolver(
       id: string,
       definition: LyricResolverDefinition,
+    ): EchoPluginRegistration | null;
+    /** Requires lyrics.candidates. Registers in the main activation scope. */
+    registerCandidateProvider(
+      id: string,
+      definition: LyricCandidateProviderDefinition,
     ): EchoPluginRegistration | null;
     /** Within a document, lines and nested values are shared read-only data.
      * Copy before transforming; document changes publish a new lines array. */
@@ -1285,7 +1374,7 @@ declare module 'echo:plugin-sdk' {
     /** Host playback rate: 0.1..5. */
     readonly speed: number;
     readonly queue: EchoPluginReadModel;
-    readonly lyrics: EchoPluginReadModel;
+    readonly lyrics: EchoPluginLyricModel;
     /** Host progress markers. row(i) has start/end fractions in [0, 1];
      * start === end represents a point. No kugouApi capability is needed.
      * Observe climax.changed or player.on(..., 'climaxchange', ...). */
@@ -2131,6 +2220,25 @@ declare module 'echo:plugin-sdk' {
     readonly changed: QtSignal;
     dispose(): void;
   }
+  /** QML LiquidGlass in EchoMusic.PluginSdk. Requires graphics.liquidGlass,
+   * graphics and a separate backdropRead grant. Mount as a background.
+   */
+  export interface LiquidGlass extends QtQuickItem {
+    graphics: EchoPluginGraphics | null;
+    /** One capsule behind the whole group. Overrides radius and pointer tracking. */
+    buttonGroup: boolean;
+    radius: number;
+    thickness: number;
+    refraction: number;
+    dispersion: number;
+    blur: number;
+    highlight: number;
+    interactive: boolean;
+    tint: QtColor | string;
+    fallbackColor: QtColor | string;
+    readonly ready: boolean;
+    readonly readyChanged: QtSignal;
+  }
   /** QML BackdropTexture. Local, live, read-only sampler for a mounted visual.
    * Requires graphics.backdropTexture, graphics and the backdropRead grant.
    * Rebind the sampler and any imported resources when textureChanged fires.
@@ -2729,6 +2837,10 @@ declare module 'echo:plugin-sdk' {
     taskbarLyricFont: string;
   }
   export interface HostLyricSettings {
+    /** settings.lyricControls. Snap pointer seeks to the start of a lyric. */
+    readonly snapToLyric: boolean;
+    /** settings.lyricControls. Show dynamic lyrics in the player bar. */
+    readonly playerBarLyrics: boolean;
     alignPosition: number;
     enableSpring: boolean;
     highRefreshRate: boolean;
@@ -2833,7 +2945,10 @@ declare module 'echo:plugin-sdk' {
     ): EchoPluginOperation<Readonly<HostAppearanceSettings>>;
     update(
       domain: 'lyrics',
-      patch: Partial<HostLyricSettings>,
+      patch: Partial<Omit<HostLyricSettings, 'snapToLyric' | 'playerBarLyrics'>> & {
+        snapToLyric?: never;
+        playerBarLyrics?: never;
+      },
     ): EchoPluginOperation<Readonly<HostLyricSettings>>;
     update(
       domain: 'mini',
@@ -6214,6 +6329,7 @@ declare module 'echo:plugin-sdk' {
     readonly files: EchoPluginFiles;
     readonly downloads: EchoPluginDownloads;
     readonly plugins: EchoPluginRegistry;
+    readonly pluginManagement: EchoPluginManagement;
     readonly font: QtFont;
     readonly accent: QtColor;
     readonly dark: boolean;

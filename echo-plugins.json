@@ -79,6 +79,10 @@
       "path": "plugins/webdav-music"
     },
     {
+      "id": "huawei-music-theme",
+      "repo": "https://github.com/mingliangsky/mingliangsky"
+    },
+    {
       "id": "github-accelerate",
       "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
       "path": "plugins/github-accelerate"
@@ -89,8 +93,8 @@
       "path": "plugins/std-vip-gift"
     },
     {
-      "id": "huawei-music-theme",
-      "repo": "https://github.com/mingliangsky/mingliangsky"
+      "id": "liquid-glass",
+      "path": "plugins/liquid-glass"
     }
   ]
 }
