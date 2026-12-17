@@ -31,19 +31,9 @@
       "ui.composition"
     ]
   },
-  "capabilities": [
-    "unrestrictedNetwork",
-    "navigation",
-    "hostSettings"
-  ],
-  "contexts": [
-    "main"
-  ],
-  "tags": [
-    "GitHub",
-    "加速",
-    "网络"
-  ],
+  "capabilities": ["unrestrictedNetwork", "navigation", "hostSettings"],
+  "contexts": ["main"],
+  "tags": ["GitHub", "加速", "网络"],
   "distribution": {
     "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/github-accelerate-v1.0.1/github-accelerate-1.0.1.echomod",
     "sha256": "1447c77526e054cdc7b71db879e81b7c88a31c1c7d4184aef2329d90e79ac429"

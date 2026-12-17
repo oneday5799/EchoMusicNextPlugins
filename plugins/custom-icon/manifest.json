@@ -28,18 +28,9 @@
       "files.media"
     ]
   },
-  "capabilities": [
-    "appIcons",
-    "localFiles"
-  ],
-  "contexts": [
-    "main"
-  ],
-  "tags": [
-    "图标",
-    "托盘",
-    "快捷方式"
-  ],
+  "capabilities": ["appIcons", "localFiles"],
+  "contexts": ["main"],
+  "tags": ["图标", "托盘", "快捷方式"],
   "distribution": {
     "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/custom-icon-v1.0.0/custom-icon-1.0.0.echomod",
     "sha256": "065baf5da71cb915dbbf5868a26bb427f9ce4ba91b824a3f79b614bc8713f19e"

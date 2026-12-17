@@ -31,19 +31,9 @@
       "clipboard.write"
     ]
   },
-  "capabilities": [
-    "unrestrictedNetwork",
-    "kugouAuth",
-    "kugouApi"
-  ],
-  "contexts": [
-    "main"
-  ],
-  "tags": [
-    "VIP",
-    "签到",
-    "酷狗"
-  ],
+  "capabilities": ["unrestrictedNetwork", "kugouAuth", "kugouApi"],
+  "contexts": ["main"],
+  "tags": ["VIP", "签到", "酷狗"],
   "distribution": {
     "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/std-vip-gift-v1.0.3/std-vip-gift-1.0.3.echomod",
     "sha256": "bba7ce31aab1e72fa5f1ebd686c9dccdb8679b5bc0d5e7417a71131ba1dca7dc"

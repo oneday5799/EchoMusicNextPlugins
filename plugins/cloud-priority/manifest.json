@@ -13,23 +13,11 @@
   "requires": {
     "hostVersion": ">=0.1.0",
     "sdkVersion": ">=1.0.0 <2.0.0",
-    "features": [
-      "lifecycle",
-      "operations",
-      "playback.controls",
-      "commands",
-      "events",
-      "timers"
-    ]
+    "features": ["lifecycle", "operations", "playback.controls", "commands", "events", "timers"]
   },
   "capabilities": [],
-  "contexts": [
-    "main"
-  ],
-  "tags": [
-    "云盘",
-    "音源"
-  ],
+  "contexts": ["main"],
+  "tags": ["云盘", "音源"],
   "distribution": {
     "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/cloud-priority-v1.0.2/cloud-priority-1.0.2.echomod",
     "sha256": "0bd6697efc68b4bb06431f7a9d8d71c9cc3fc50318230d7a7386dd309f944b01"
