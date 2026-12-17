@@ -65,6 +65,8 @@ export class LayoutCalculator {
     this.heights = [];
     /** 掩码：1 表示该行经历了真实测量，0 表示该行在使用 fallback 高度 */
     this.isMeasured = [];
+    /** 尚未上报真实测量高度的行数（本移植新增，入场落位的齐备判据） */
+    this.unmeasuredCount = 0;
 
     /** 渲染指令对象池，长度只增不减，避免 GC */
     /** @type {RenderInstruction[]} */
@@ -132,6 +134,7 @@ export class LayoutCalculator {
       this.heights[i] = defaultHeight;
       this.isMeasured[i] = 0;
     }
+    this.unmeasuredCount = count;
 
     this.isPrefixSumDirty = true;
 
@@ -167,11 +170,15 @@ export class LayoutCalculator {
     if (index < 0 || index >= this.lyricCount) return;
 
     // 只有高度发生变化，或者该行原本是估算值时，才标记脏数据
-    if (this.heights[index] !== height || this.isMeasured[index] === 0) {
+    // 只有「估算 → 实测」的首次上报扣减未测量计数：已测行的高度变化与
+    // 重复上报（同一行换 delegate 后再报）不影响齐备判据
+    const wasMeasured = this.isMeasured[index] === 1;
+    if (this.heights[index] !== height || !wasMeasured) {
       this.heights[index] = height;
       this.isMeasured[index] = 1;
       this.isPrefixSumDirty = true;
     }
+    if (!wasMeasured) this.unmeasuredCount = Math.max(0, this.unmeasuredCount - 1);
   }
 
   /**

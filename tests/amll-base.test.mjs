@@ -1095,3 +1095,144 @@ test('InterludeDots keeps advancing posY spring during dismiss fade', () => {
   const after = dots.posY.getCurrentPosition();
   assert.ok(after > before, `淡出期间弹簧应继续向 300 收敛（${before} → ${after}）`);
 });
+
+test('Spring.snap pins the position to the current target and drops queues', () => {
+  // 行的入场初始位置 = 视口下方两倍高度；目标一经设置（无延迟分支）即同步生效
+  const spring = new Spring(2000);
+  spring.setTargetPosition(350);
+  spring.update(16);
+  assert.ok(
+    spring.getCurrentPosition() < 2000 && spring.getCurrentPosition() > 350,
+    '落位前应在飞行途中',
+  );
+  spring.snap();
+  assert.equal(spring.getCurrentPosition(), 350, 'snap 后位置钉在目标');
+  assert.equal(spring.arrived(), true, 'snap 后弹簧应静止');
+  spring.update(16);
+  assert.equal(spring.getCurrentPosition(), 350, 'snap 后逐帧推进不再位移');
+
+  // 排队中的延迟目标一并丢弃：不得在 snap 之后再冒出来
+  const queued = new Spring(0);
+  queued.setTargetPosition(100, 300);
+  assert.equal(queued.targetPosition, 0, '延迟目标尚未生效');
+  queued.snap();
+  queued.update(400);
+  assert.equal(queued.getCurrentPosition(), 0, 'snap 后排队目标不得生效');
+});
+
+test('LayoutCalculator.unmeasuredCount counts first real measurements only', () => {
+  // 入场落位的齐备判据：只有「估算 → 实测」的首次上报扣减。已测行重复上报
+  // 不得重复扣减，否则「一行报两次、另一行从未报」会被误判为齐备
+  const layout = new LayoutCalculator();
+  layout.initHeights(3, 100);
+  assert.equal(layout.unmeasuredCount, 3);
+  layout.setLineHeight(0, 50);
+  layout.setLineHeight(0, 70);
+  assert.equal(layout.unmeasuredCount, 2, '已测行再次上报不得重复扣减');
+  layout.setLineHeight(1, 50);
+  layout.setLineHeight(2, 50);
+  assert.equal(layout.unmeasuredCount, 0);
+  layout.setLineHeight(2, 90);
+  assert.equal(layout.unmeasuredCount, 0, '计数不得为负');
+  layout.initHeights(2, 100);
+  assert.equal(layout.unmeasuredCount, 2, '重新装载后计数复位');
+});
+
+test('entrance settle pins lines at their layout targets instead of flying in', () => {
+  // 渲染层在 onGroupsChanged 钩子内同步建齐全部行视图并逐行上报测量
+  const layouts = [];
+  const settled = [];
+  const player = new LyricPlayerCore(
+    {
+      onGroupsChanged: () => {
+        layouts.length = 0;
+        for (let i = 0; i < player.currentLyricGroups.length; i++)
+          player.setGroupMeasured(i, 800, 60);
+        assert.deepEqual(layouts, [], '批量内的测量上报不得逐行排版（创建期是 O(行数²)）');
+        settled.push(player.settleEntrance());
+      },
+    },
+    { now: () => 0 },
+  );
+  player.setEnableAutoSeekDetection(false);
+  player.setSize(800, 1000);
+  const calcLayout = player.calcLayout.bind(player);
+  player.calcLayout = (reason) => {
+    layouts.push(reason);
+    calcLayout(reason);
+  };
+
+  const lines = Array.from({ length: 8 }, (_, i) => ({
+    startTime: i * 4000,
+    endTime: i * 4000 + 3000,
+    words: [{ startTime: i * 4000, endTime: i * 4000 + 3000, word: `w${i}` }],
+  }));
+  player.setLyricLines(lines, 0);
+  assert.deepEqual(settled, [true], '测量齐备应当场落位');
+  // 落位自身的唯一一次排版；批量出口不得再排一次
+  assert.deepEqual(layouts, [LayoutReason.Resize]);
+
+  const groups = player.currentLyricGroups;
+  const targets = groups.map((g) => g.posY.targetPosition);
+  assert.equal(new Set(targets).size, groups.length, '各行落位目标应各不相同');
+  groups.forEach((g, i) => {
+    assert.notEqual(targets[i], 2000, `第 ${i} 行不得停在入场初始位置（视口下方两倍高度）`);
+    assert.equal(g.posY.getCurrentPosition(), targets[i], `第 ${i} 行应直接落在目标位`);
+    assert.equal(
+      g.mainLine.scaleSpring.getCurrentPosition(),
+      g.mainLine.scaleSpring.targetPosition,
+    );
+  });
+
+  // 落位后逐帧推进不再飞入
+  pump(player, 60);
+  groups.forEach((g, i) =>
+    approx(g.posY.getCurrentPosition(), targets[i], 1e-6, `第 ${i} 行落位后应保持不动`),
+  );
+});
+
+test('entrance settle waits for measurements and falls back when forced', () => {
+  const settled = [];
+  const player = new LyricPlayerCore(
+    { onGroupsChanged: () => settled.push(player.settleEntrance()) },
+    { now: () => 0 },
+  );
+  player.setEnableAutoSeekDetection(false);
+  player.setSize(800, 1000);
+  player.setLyricLines(
+    [
+      { startTime: 0, endTime: 4000, words: [{ startTime: 0, endTime: 4000, word: 'a' }] },
+      { startTime: 4000, endTime: 8000, words: [{ startTime: 4000, endTime: 8000, word: 'b' }] },
+      { startTime: 8000, endTime: 12000, words: [{ startTime: 8000, endTime: 12000, word: 'c' }] },
+    ],
+    0,
+  );
+
+  // 渲染层尚未上报任何测量：不落位，行保持在入场初始位置
+  assert.deepEqual(settled, [false]);
+  assert.equal(player.layoutCalculator.unmeasuredCount, 3);
+  for (const g of player.currentLyricGroups)
+    assert.equal(g.posY.getCurrentPosition(), 2000, '未齐备时不得提前落位');
+
+  // 等待超时：未测行按估算高度强制落位
+  assert.equal(player.settleEntrance(true), true);
+  const groups = player.currentLyricGroups;
+  const estimated = groups.map((g) => g.posY.targetPosition);
+  assert.deepEqual(
+    groups.map((g) => g.posY.getCurrentPosition()),
+    estimated,
+    '强制落位应把全部行钉在估算排版的target',
+  );
+
+  // 迟到的测量照常重排：目标更新，弹簧从落位点飞向新目标
+  player.setGroupMeasured(0, 800, 160);
+  assert.notEqual(groups[2].posY.targetPosition, estimated[2], '首行变高后其后各行目标下移');
+  assert.equal(groups[2].posY.getCurrentPosition(), estimated[2], '重排不瞬移：当前位仍在原落位点');
+  pump(player, 60);
+  approx(
+    groups[2].posY.getCurrentPosition(),
+    groups[2].posY.targetPosition,
+    0.5,
+    '迟到的测量应经弹簧动画收敛到新目标',
+  );
+});

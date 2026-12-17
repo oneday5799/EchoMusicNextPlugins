@@ -246,6 +246,16 @@ export class LyricLineGroupCore {
   }
 
   /**
+   * 纵向位移与行缩放弹簧直接落到当前目标（本移植新增，AMLL 无此接口）。
+   * 重建后的入场落位用：须在 calcLayout 写完全部目标之后调用，见
+   * LyricPlayerCore.settleEntrance
+   */
+  snapToTarget() {
+    this.posY.snap();
+    this.mainLine.scaleSpring.snap();
+  }
+
+  /**
    * 根据当前弹簧动画位置判断歌词行是否处于渲染范围内
    * @param {boolean} [includeOverscan] 是否包含 overscan 渲染缓冲范围，默认包含
    */

@@ -216,6 +216,9 @@ export class LyricPlayerCore {
     this.currentLyricGroups = [];
     /** 每组最近一次上报的测量尺寸，去重测量回调 */
     this.lyricGroupSizes = [];
+    /** 测量批量的嵌套深度与待排版标记（见 rebuildLyricView / setGroupMeasured） */
+    this.measureBatchDepth = 0;
+    this.measureBatchDirty = false;
     /** 播放器视口尺寸 */
     this.size = [0, 0];
     this.isPageVisible = true;
@@ -493,7 +496,39 @@ export class LyricPlayerCore {
     this.setLineScaleSpringParams({});
     this.update(0);
 
-    this.hooks.onGroupsChanged?.();
+    // 渲染层在钩子内同步创建全部行视图并逐个上报测量。包进测量批量：
+    // 批量期间上报只记高度不排版，钩子返回后统一排一次——否则每行到达
+    // 都触发一次 O(行数) 的全量排版，创建期整体是 O(行数²)
+    this.measureBatchDepth += 1;
+    try {
+      this.hooks.onGroupsChanged?.();
+    } finally {
+      this.measureBatchDepth -= 1;
+      if (this.measureBatchDepth === 0 && this.measureBatchDirty) {
+        this.measureBatchDirty = false;
+        this.calcLayout(LayoutReason.Resize);
+      }
+    }
+  }
+
+  /**
+   * 重建后的入场落位（本移植新增，AMLL 无此接口）。
+   *
+   * AMLL 载入歌词时行从视口下方飞入；本皮肤切歌即重建，飞入会让整页歌词
+   * 先堆在底部再展开。全部行已测得真实高度时按实测高度重排一次，并把
+   * 纵向位移与行缩放弹簧直接钉到目标——歌词一到位即整页就位。
+   * @param {boolean} [force] 仍有未测量行时也强制落位（等待超时的兜底：
+   *   未测行按估算高度就位，其测量到达后照常经 setGroupMeasured 重排）
+   * @returns {boolean} 是否已落位
+   */
+  settleEntrance(force = false) {
+    if (this.currentLyricGroups.length === 0) return true;
+    if (!force && this.layoutCalculator.unmeasuredCount > 0) return false;
+    this.calcLayout(LayoutReason.Resize);
+    for (const group of this.currentLyricGroups) group.snapToTarget();
+    // 批量内已登记的上报由这次排版消化
+    this.measureBatchDirty = false;
+    return true;
   }
 
   /**
@@ -543,6 +578,11 @@ export class LyricPlayerCore {
     if (last && last[0] === width && last[1] === height) return;
     this.lyricGroupSizes[index] = [width, height];
     this.layoutCalculator.setLineHeight(index, height);
+    if (this.measureBatchDepth > 0) {
+      // 批量内只登记高度，由批量出口统一排版
+      this.measureBatchDirty = true;
+      return;
+    }
     this.calcLayout(LayoutReason.Resize);
   }
 

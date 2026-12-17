@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -135,6 +136,15 @@ test('quality badge popup mirrors host popup rows and switches via the quality c
     '切换须走 page.command quality 白名单命令',
   );
   assert.ok(skin.includes('qualityPopup.close()'), '选择后收起弹层');
+  // 承载走宿主共享弹窗约定：EchoPopupLoader 只持有配方，首次打开才实例化，
+  // 关闭过渡结束后释放。已发布的 0.1.12 没有 owner.toggle，须回退 open/close
+  assert.ok(skin.includes('EchoPopupLoader {'), '弹层须经 EchoPopupLoader 承载');
+  assert.match(skin, /EchoPopupLoader \{\s*id: qualityOwner\s*hostItem: root/);
+  assert.ok(
+    skin.includes('typeof qualityOwner.toggle === "function"') &&
+      skin.includes('qualityOwner.open(properties)'),
+    '开关须优先走 owner.toggle 并回退 open/close（兼容 0.1.12）',
+  );
 
   // viper 三档随宿主 playback.viperQualityEnabled 过滤（隐藏而非禁用，同宿主弹层）
   assert.ok(
@@ -149,11 +159,19 @@ test('AMLL base modules are dependency-free ES modules consumable from QML and N
   const pluginRoot = fileURLToPath(new URL('../plugins/apple-music-style/', import.meta.url));
   const config = JSON.parse(await readFile(pluginRoot + 'plugin.config.json', 'utf8'));
 
-  // base 模块全部入包（QML .mjs 导入 + 结构保留）
+  // base 模块全部入包：qml 目录级资产随整树打包，modules 声明使 .mjs 在
+  // 构建期转译到包要求的 ES2016（工具不再放行未转译的 ES2020 语法）
+  assert.ok(config.assets.includes('qml'), 'plugin.config.json 缺少 qml 目录资产');
+  assert.ok(
+    (config.modules ?? []).includes('qml'),
+    'plugin.config.json modules 须声明 qml（.mjs 构建期转译 ES2016）',
+  );
   for (const mod of [
     'consts',
     'easing',
     'focus',
+    'gpu-frame',
+    'gpu-leases',
     'index',
     'interlude',
     'is-cjk',
@@ -166,10 +184,7 @@ test('AMLL base modules are dependency-free ES modules consumable from QML and N
     'spring',
     'timeline',
   ])
-    assert.ok(
-      config.assets.includes(`qml/amll/base/${mod}.mjs`),
-      `plugin.config.json 缺少 base 模块 ${mod}.mjs`,
-    );
+    assert.ok(existsSync(pluginRoot + `qml/amll/base/${mod}.mjs`), `缺少 base 模块文件 ${mod}.mjs`);
   // base 出口是零依赖 ES module（可直接被 QML 引擎与 Node 消费）
   const player = await readFile(pluginRoot + 'qml/amll/base/player.mjs', 'utf8');
   assert.ok(player.includes('export class LyricPlayerCore'));
@@ -317,6 +332,40 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   assert.ok(group.includes('setGroupMeasured'), '自然高度必须上报布局计算器');
   assert.ok(group.includes('duration: 400'), 'wrapper 透明度/模糊 0.4s（AMLL CSS）');
   assert.ok(group.includes('? 300 : 450'), '亮层点亮 0.3s / 熄灭 0.45s（AMLL 亮度层）');
+  // 回归（切歌后演唱中的行先暗后亮）：重建出生的组首个 revision 须直接落到
+  // 目标态——三条 Behavior 都由 settled 门控，且 settled 在目标写入之后才置位
+  assert.equal(
+    (group.match(/enabled: group\.settled/g) ?? []).length,
+    3,
+    '透明度/模糊/高亮量的 Behavior 须全部由 settled 门控',
+  );
+  assert.ok(
+    group.indexOf('group.settled = true') > group.indexOf('group.highlightTarget = newHighlight'),
+    'settled 须在首批目标写入之后才置位',
+  );
+  // 回归（切歌先原生后 GPU 观感跳变）：原生远行模糊须与 GPU 路径同核同 σ——
+  // 两遍可分离高斯（blur.frag），σ = min(5, blur) 逻辑 px，与渲染器 blurSigma 同式
+  const gpuRenderer = await readFile(pluginRoot + 'qml/amll/AmlGpuRenderer.qml', 'utf8');
+  assert.ok(
+    !group.includes('MultiEffect {'),
+    '原生模糊不得再用 MultiEffect（×2.5 增益形状与高斯不同）',
+  );
+  assert.ok(group.includes('Math.min(5, Math.max(0, group.blur))'), '原生 σ = min(5, blur)');
+  assert.ok(gpuRenderer.includes('return Math.min(5, Math.max(0, blur));'), 'GPU σ = min(5, blur)');
+  assert.equal(
+    (
+      group.match(/fragmentShader: Qt\.resolvedUrl\("\.\.\/\.\.\/shaders\/blur\.frag\.qsb"\)/g) ??
+      []
+    ).length,
+    2,
+    '原生模糊须为横竖两遍 blur.frag',
+  );
+  const blurConfig = JSON.parse(await readFile(pluginRoot + 'plugin.config.json', 'utf8'));
+  assert.ok(blurConfig.assets.includes('shaders/blur.frag'), 'blur.frag 须列为资产');
+  assert.ok(
+    blurConfig.shaders.some((entry) => entry.source === 'shaders/blur.frag'),
+    'blur.frag 须声明 qsb 编译条目',
+  );
 
   // 行层采样滤波随运动状态切换：恒 bilinear 静态发糊（亚像素 origin 半纹素
   // 混合），恒 nearest 换行弹簧振荡期 1 设备像素步进抖动
@@ -395,24 +444,33 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     'AMLL fade 不得保留宿主 [0.05,1] 钳制',
   );
 
-  // 包配置：新视图 + base 模块入包，旧组件出包，不带着色器
-  for (const asset of [
-    'qml/LyricFlow.qml',
-    'qml/amll/AmlLyricView.qml',
-    'qml/amll/AmlGroupView.qml',
-    'qml/amll/AmlLineView.qml',
-    'qml/amll/AmlInterludeDots.qml',
-  ])
-    assert.ok(config.assets.includes(asset), `plugin.config.json 缺少 ${asset}`);
+  // 包配置：qml 目录级资产整树入包（新视图 + base 模块），旧组件须从源树
+  // 移除（目录资产下「未列出」不再成立，以文件不存在为准）。shaders 逐文件
+  // 列资产（不含 .qsb）：.qsb 由 shaders 条目构建期现编译进包，源树入库的
+  // .qsb（松散联调用）不进 staging——整目录资产会让两份撞路径（shaders.mjs
+  // 禁止覆盖已生成文件），逐文件列出则两边共存
+  assert.ok(config.assets.includes('qml'), 'plugin.config.json 缺少 qml 目录资产');
+  for (const asset of ['shaders/glyph.vert', 'shaders/glyph.frag'])
+    assert.ok(config.assets.includes(asset), `plugin.config.json 缺少 shader 源资产 ${asset}`);
+  assert.ok(
+    !config.assets.includes('shaders'),
+    'shaders 须逐文件列资产：目录整树会把源树 .qsb 拷进 staging 撞现编译路径',
+  );
   for (const removed of [
     'qml/AmllLine.qml',
     'qml/AmllLineMotion.qml',
     'qml/AmllSpring.qml',
     'qml/AmllInterlude.qml',
   ])
-    assert.ok(!config.assets.includes(removed), `旧组件须移出包配置：${removed}`);
-  assert.ok(!config.shaders?.length, '扫掠不依赖着色器');
-  assert.ok(!config.assets.some((asset) => asset.startsWith('shaders/')));
+    assert.ok(!existsSync(pluginRoot + removed), `旧组件须移出源树：${removed}`);
+  assert.ok(
+    Array.isArray(config.shaders) &&
+      config.shaders.some((entry) => entry.source === 'shaders/glyph.vert') &&
+      config.shaders.some((entry) => entry.source === 'shaders/glyph.frag'),
+    'GPU 扫掠路径须声明 glyph.vert/glyph.frag 的 qsb 编译条目',
+  );
+  assert.ok(existsSync(pluginRoot + 'shaders/glyph.vert'), '缺少 shaders/glyph.vert');
+  assert.ok(existsSync(pluginRoot + 'shaders/glyph.frag'), '缺少 shaders/glyph.frag');
   // 播放控制与播放顺序按钮样式对照旧插件：旧版内联 SVG 资产 + .amms-ctrl-btn 尺寸/配色
   assert.ok(skin.includes('AmCtrlButton'), '播放控制按钮必须使用旧版样式组件');
   assert.ok(skin.includes('icons/shuffle.svg'), '随机播放使用旧版图标');
@@ -422,7 +480,7 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   assert.ok(skin.includes('anchors.leftMargin: -13'), '两侧模式钮外扩 13px（旧版 margin 0 -13px）');
   assert.ok(skin.includes('alpha: root.playMode === 2 ? 1 : 0.5'), '随机激活态全白、非激活 0.5 白');
   for (const icon of ['shuffle', 'skip', 'play', 'pause', 'loop'])
-    assert.ok(config.assets.includes(`qml/icons/${icon}.svg`), `缺少旧版图标资产 ${icon}.svg`);
+    assert.ok(existsSync(pluginRoot + `qml/icons/${icon}.svg`), `缺少旧版图标资产 ${icon}.svg`);
 
   // 收藏按钮：收藏态只切换爱心填充字形，不点亮圆底或改变图标颜色
   assert.ok(
@@ -441,11 +499,661 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   assert.ok(skin.includes('blur: 8') && skin.includes('Qt.vector2d(0, 2)'), '贴合投影层 0 2px 8px');
   assert.ok(skin.includes('visible: coverItem.hasArtwork'), '无封面占位时不投影');
 
-  // 宿主能力声明不变
-  for (const feature of ['text.glyphs', 'graphics.glyphRun.canvas', 'settings.host'])
+  // 宿主能力声明：GPU 扫掠路径须声明 graphics.rhi + graphics.glyphAtlases
+  //（0.1.6− 旧宿主无可选 feature 机制，整包 Incompatible ⇒ hostVersion 同步
+  // 提至 >=0.1.7）；QML 切片路径仍保留为运行时回退。高潮标记读 SDK
+  // player.climax，须声明 playback.climax（自 0.1.12 起提供 ⇒ 下限再提至
+  // >=0.1.12）
+  for (const feature of [
+    'text.glyphs',
+    'graphics.glyphRun.canvas',
+    'graphics.rhi',
+    'graphics.glyphAtlases',
+    'settings.host',
+    'playback.climax',
+  ])
     assert.ok(manifest.requires.features.includes(feature), `manifest missing ${feature}`);
   assert.ok(
     manifest.capabilities.includes('hostSettings'),
     '读取宿主歌词设置需声明 hostSettings capability',
+  );
+  assert.ok(
+    manifest.capabilities.includes('graphics'),
+    'GPU 路径需声明 graphics capability（scope 激活前置）',
+  );
+  assert.equal(
+    manifest.requires.hostVersion,
+    '>=0.1.12',
+    'playback.climax feature 须搭配 hostVersion >=0.1.12',
+  );
+
+  // GPU 主文本渲染接线（宿主 0.1.7 图形栈）：GlyphRun atlasOnly 借租约 ink
+  // 页 + 逐像素带遮罩；QML 切片路径完整保留为回退（失败锁存互斥切换）
+  const renderer = await readFile(pluginRoot + 'qml/amll/AmlGpuRenderer.qml', 'utf8');
+  const vert = await readFile(pluginRoot + 'shaders/glyph.vert', 'utf8');
+  const frag = await readFile(pluginRoot + 'shaders/glyph.frag', 'utf8');
+  assert.ok(
+    renderer.includes('import "base/gpu-frame.mjs"') && renderer.includes('planFrame'),
+    '渲染器须消费 base/gpu-frame.mjs 实例打包器',
+  );
+  assert.ok(
+    renderer.includes('importGlyphAtlas') && renderer.includes('surface.submit'),
+    '渲染器须借 GlyphRun 租约 ink 页并提交命令图',
+  );
+  assert.ok(
+    renderer.includes('property string failure'),
+    '渲染器须有失败锁存（failure 置位后整体回退 QML 路径）',
+  );
+  assert.ok(
+    renderer.includes('line.gpuLeaseReady') &&
+      renderer.includes('leaseImportsPerFrame') &&
+      renderer.includes('frameLogged'),
+    '渲染器须逐帧回写 gpuLeaseReady 租约握手并打首帧正向日志',
+  );
+  // 瞬态租约错误不锁存（18:29 教训：准备窗口期的 pose 校验拒绝一两个
+  // changed 内自愈）——连续超过阈值才认定持久失败；报错期间保持原生
+  assert.ok(
+    renderer.includes('leaseErrorStreakLimit') &&
+      renderer.includes('pending.streak = pending.streak + 1') &&
+      renderer.includes('!entry.lease.errorString'),
+    '租约瞬态错误须按连续次数容忍，仅持久错误锁存',
+  );
+  // canvas 栅格倍数须收至 1（默认 32 超出宿主四目标源容量，准备失败无 ink，
+  // 18:36 事故）。墨源在渲染器里集中持有；显示行恒为 static 模式，不设该项
+  assert.ok(
+    renderer.includes('maximumRasterScale: 1') && !/^\s*maximumRasterScale\s*:/m.test(line),
+    'canvas 墨源 maximumRasterScale 须为 1（四目标容量内），显示行保持默认',
+  );
+  // ready 禁入 poses 绑定（随准备周期翻转 → pose 值来回切换 → metrics 重
+  // 通知 → 绑定环；瞬态拒绝由渲染器连续阈值吸收）
+  assert.ok(
+    !/poses:.*glyphRun\.ready/.test(line) && !/poses:.*line\.measureOnly/.test(line),
+    'poses 绑定禁止依赖 run.ready / line.measureOnly（防绑定环、防与宿主标志失序）',
+  );
+  assert.ok(
+    line.includes(
+      'poses: !line.culled && !line.gpuDrawn && !run.measurementOnly ? line.__sweepPoses() : []',
+    ),
+    'poses 绑定须由视口剔除、GPU 接管与宿主测量态标志共同守卫',
+  );
+
+  // import 暂态拒绝按帧重试（presentation 授权往返/孵化竞态），持续超过时间
+  // 窗才锁存。按时间而非次数：每帧最多借 3 行，次数预算在高刷屏上几帧耗尽
+  assert.ok(
+    renderer.includes('readonly property int importRetryMs: 1500') &&
+      renderer.includes('now - importFailingSince > importRetryMs') &&
+      renderer.includes('importFailures') &&
+      !renderer.includes('importRetries'),
+    '渲染器须对 import 拒绝做有界重试并打印各前置状态（定位失败条件）',
+  );
+  // 宿主租约自管生命周期：EchoGpuGlyphAtlas 是 surface 子对象且 dispose()
+  // 末尾 deleteLater 自删（EchoGpuGlyphAtlas.cpp:130），presentation 重建后
+  // 旧包装器已失效——渲染器再调 dispose() 即 TypeError → 皮肤加载失败
+  //（实机 18:01:45 事故）。dispose 只许经 disposeEntry 的存活守卫调用，且
+  // 必须走延后释放队列（在途帧引用的租约被作废 = 整帧透明/报错）
+  assert.deepEqual(
+    renderer.match(/\w+\.lease\.dispose\(\)/g),
+    ['entry.lease.dispose()'],
+    '渲染器只许在 disposeEntry 内对租约调一次 dispose()（宿主自管回收）',
+  );
+  assert.ok(
+    /function disposeEntry[\s\S]*?entry\.lease\.active === true[\s\S]*?entry\.lease\.dispose\(\)/.test(
+      renderer,
+    ) && !/resource\.dispose\(\)/.test(renderer),
+    'dispose 前须判租约仍存活；GPU 资源一律交宿主作用域回收',
+  );
+  assert.ok(
+    renderer.includes('leaseAlive') && renderer.includes('setLeased(entry.line, false)'),
+    '租约失效须安全剔除并撤下该行 gpuLeaseReady（防「借而不画」整行消失）',
+  );
+  // 接管标记只在「本帧确实产出了实例」时置位（实机切歌后上半区空白事故）：
+  // 若按租约 ready 提前置位，而该行本帧被视口剔除 / 字形为空 / mip 级缺失，
+  // opacity 已归 0 且原生已隐藏 ⇒ 整行空白。planFrame 须回报 drawnLines
+  assert.ok(
+    renderer.includes('plan.drawnLines.has(frame)') && renderer.includes('drawnLines'),
+    '接管标记须按本帧实际产出的行置位（drawnLines），不得只看租约 ready',
+  );
+  const frameSource = await readFile(pluginRoot + 'qml/amll/base/gpu-frame.mjs', 'utf8');
+  assert.ok(
+    frameSource.includes('drawnLines') && frameSource.includes('drawnLines.add(line)'),
+    'planFrame 须回报实际产出实例的行集合（drawnLines）',
+  );
+  // 提交被拒是切歌/页面重建代际切换的暂态（宿主报 "Shared GPU resource or
+  // lease retired"）：按连续次数容忍并立即交回原生，不得一次就永久回退
+  assert.ok(
+    renderer.includes('submitStreakLimit') &&
+      renderer.includes('submitStreak = submitStreak + 1') &&
+      !/fail\("submit rejected"\)/.test(renderer),
+    '提交失败须按连续次数容忍（切歌代际切换是暂态），不得一次锁存',
+  );
+  // 暂停/未激活是暂态：只有 unavailable/error（软件渲染、超限）才锁存失败
+  assert.ok(
+    renderer.includes('status.state === "unavailable"') &&
+      renderer.includes('status.state === "error"') &&
+      !/fail\(status\.reason \|\| "surface unavailable"\)/.test(renderer),
+    '渲染器不得把 waiting/suspended 暂态锁存为失败（实机 16:12 教训）',
+  );
+  // surface 帧级错误不得一次锁存（实机 17:57：一帧 "Shared GPU resource or
+  // lease retired" 即被永久关闭 GPU 路径）。宿主渲染线程的 state=error 分两种：
+  // available 已撤销 = 渲染目标超限（持久，即时锁存）；available 仍为 true =
+  // 出错帧（瞬态，下一帧成功即恢复）。且出错帧必发状态报告、成功帧只在
+  // 首帧/每 30 帧/代际变化时报告（GpuRhiRenderer.cpp:384-385）——须按报告份数
+  // 在时间窗内计数，不能在 renderFrame 里按帧累加滞留的状态串
+  assert.ok(
+    renderer.includes('status.state === "error" && !status.available') &&
+      !/status\.state === "error"\) \{/.test(renderer),
+    '仅 available 已撤销的 error 才即时锁存，帧级 error 走计数',
+  );
+  assert.ok(
+    renderer.includes('surfaceErrorReportLimit') &&
+      renderer.includes('surfaceErrorWindowMs') &&
+      renderer.includes('function onStatusChanged(): void') &&
+      renderer.includes('renderer.surfaceErrorReports = renderer.surfaceErrorReports + 1'),
+    '帧级 surface 错误须按状态报告份数在时间窗内计数（持续出错才回退）',
+  );
+  assert.ok(
+    renderer.includes('function clearFrame(): void') &&
+      /function onStatusChanged\(\): void \{[\s\S]*?renderer\.retract\(\);[\s\S]*?renderer\.liveNotBefore = now \+ renderer\.settleMs;/.test(
+        renderer,
+      ),
+    '出错报告后须整体交还原生、只提交空帧，并稳一稳再重新接管（宿主已把出错帧清屏，防双画/防滞留）',
+  );
+  assert.ok(
+    renderer.includes('stepMode') && renderer.includes('triangle-strip'),
+    '实例步进顶点布局 + triangle-strip 角生成',
+  );
+  assert.ok(
+    view.includes('AmlGpuRenderer') && view.includes('renderFrame()'),
+    'AmlLyricView 须装载渲染器并在 ticker 提交后驱动',
+  );
+  // 宿主把皮肤的任何 QML 警告判为加载失败并下线（AppearanceHost）。
+  // gpuEnabled 读宿主 plugin.graphics.capabilities（NOTIFY changed），Loader 若
+  // 直接绑定它，就会在该绑定的写回窗口内同步创建渲染器，AmlGpuRenderer.setup()
+  // 的 create* 再让宿主发 changed ⇒ Binding loop（实机 17:12:48：切歌歌词到位
+  // 一次 6 条，皮肤随即被判失败）。翻转必须推迟到写回窗口之外
+  const loaderAt = view.indexOf('id: gpuRenderer');
+  assert.ok(loaderAt > 0, 'AmlLyricView 须声明 gpuRenderer Loader');
+  const loaderSource = view.slice(loaderAt, view.indexOf('sourceComponent', loaderAt));
+  assert.ok(
+    !/^\s*active:\s*lyricView\.gpuEnabled\s*$/m.test(view),
+    '渲染器 Loader 不得直接绑定 gpuEnabled（绑定环会让宿主判皮肤加载失败）',
+  );
+  assert.ok(
+    loaderSource.includes('function onGpuEnabledChanged(): void'),
+    'gpuEnabled 翻转须经 Connections 接住',
+  );
+  assert.ok(
+    /Timer\s*\{[\s\S]*interval: 0[\s\S]*onTriggered: gpuRenderer\.active = lyricView\.gpuEnabled/.test(
+      loaderSource,
+    ) && loaderSource.includes('gpuSync.restart()'),
+    'Loader 激活/停用须由 0 间隔定时器在绑定写回窗口之外同步，同一轮合并',
+  );
+  assert.ok(
+    /Component\.onCompleted: gpuRenderer\.active = lyricView\.gpuEnabled/.test(loaderSource),
+    '首次装载仍在组件完成时同步进行',
+  );
+  assert.ok(
+    flow.includes('gpuActive') && flow.includes('plugin: flow.plugin'),
+    'LyricFlow 须透传 plugin 上下文与 gpuActive 开关',
+  );
+  // 开关须真正下放到行（曾断链：AmlLineView.gpuActive 固定 false ⇒ 渲染器
+  // 每帧收集 0 行静默空转，QML 路径照画 = 观感无差别的假阴性）
+  assert.ok(
+    group.includes('gpuActive: flow.gpuActive'),
+    '组视图须把 flow.gpuActive 绑到行视图（开关下放）',
+  );
+  assert.ok(skin.includes('plugin: root.plugin'), 'Skin 须把插件上下文传入 LyricFlow');
+  assert.ok(
+    group.includes('readonly property alias gpuLine: mainView'),
+    '组视图须暴露主文本行给渲染器',
+  );
+  assert.ok(
+    line.includes('readonly property bool gpuDrawn: gpuActive && gpuLeaseReady') &&
+      line.includes('opacity: line.gpuDrawn ? 0 : 1') &&
+      line.includes('function gpuFrameData'),
+    '行视图须有 gpuDrawn 接管条件（开关+租约握手）统一两路守卫与 gpuFrameData',
+  );
+  // atlasOnly 禁用（实机 18:30 闪烁根因）：setAtlasOnly 每次都走
+  // releaseResources，canvas 模式的 releaseResources 清空 metrics/boundaries
+  //（GlyphRun.cpp:2466-2474）→ __sweepCapable 翻 false → 渲染器撤候选 →
+  // 翻回 static → 重建 → 再批准 = 无限振荡。原生绘制隐藏改用 opacity
+  //（不触碰任何准备状态）
+  assert.ok(
+    !/atlasOnly:\s*line\./.test(line),
+    '行视图禁止把 atlasOnly 绑到逐帧波动的状态（会清空 metrics/boundaries 致振荡）',
+  );
+  // 绑定环防护（实机 209 次 Binding loop 的根因）：__sweepCapable 源自
+  // runMetrics（GlyphRun 下游），经绑定进入 atlasOnly/haloSampling/
+  // runDefinition/poses 会构成 mode↔layout 振荡环——租约握手必须由渲染器
+  // 命令式回写（gpuLeaseReady），绑定图里不许出现 metrics 回边
+  assert.ok(
+    /readonly property bool gpuDrawn: gpuActive && (?!.*__sweepCapable)/.test(line) &&
+      !line.includes('gpuDrawn: gpuActive && __sweepCapable'),
+    'gpuDrawn 绑定禁止依赖 __sweepCapable（runMetrics 回边成环）',
+  );
+  // 模式不再在行上切换（实机：切歌后先正常出字、随后只剩底部一行）。早先
+  // 让显示行自身在 static ↔ canvas 间翻转：一帧出错交还原生时 pose 被
+  // canvas 模式拒收、metrics 已被 releaseResources 清空，原生再也画不出来。
+  // 显示行现在恒为 static（模式类属性零出现），GPU 的墨由渲染器集中持有的
+  // 不出画墨源提供，行侧只剩 opacity/poses 门控
+  assert.ok(
+    !line.includes('gpuMode') &&
+      !line.includes('gpuCandidate') &&
+      !/^\s*(haloSampling|atlasOnly)\s*:/m.test(line),
+    '显示行不得再切换塑形/栅格模式（gpuMode/gpuCandidate 须移除，不得设 haloSampling/atlasOnly）',
+  );
+  const displayRunAt = line.lastIndexOf('GlyphRun {');
+  assert.ok(displayRunAt > 0, 'AmlLineView 须声明显示用 GlyphRun');
+  const displayRun = line.slice(displayRunAt);
+  assert.ok(
+    /^\s*measurementOnly: line\.measureOnly\s*$/m.test(displayRun),
+    '显示用 GlyphRun 的 measurementOnly 只随 line.measureOnly（不得叠 GPU 模式条件）',
+  );
+  // 交还原生的那一帧 pose 必须立即合法：行侧只有 opacity 与 poses 两处门控，
+  // 且都不触碰准备状态
+  assert.ok(
+    (displayRun.match(/^\s*opacity: line\.gpuDrawn \? 0 : 1\s*$/gm) || []).length === 1,
+    '显示用 GlyphRun 只以 opacity 让位给 GPU（不触碰准备状态）',
+  );
+  // 借墨配额：同时在等墨就绪的行数 + 每帧新增租约数都有上限，等待中的行
+  // 保持原生全质量顶住
+  assert.ok(
+    renderer.includes('candidateBudget') &&
+      renderer.includes('awaiting') &&
+      renderer.includes('leaseImportsPerFrame'),
+    '渲染器须按等待配额/每帧借入上限限流（防 canvas 准备队列挤爆）',
+  );
+  // 原生 pose 恒带辉光：显示行预算恒为 40/8，不再随 GPU 模式归零
+  assert.ok(
+    line.includes('const halos = emp && emp.haloOpacity > 0.01'),
+    '原生 pose 的辉光不得再受 GPU 模式门控（显示行预算恒定）',
+  );
+  // 墨源由渲染器集中持有（不挂在行视图下——行被视口剔除即隐藏，宿主对
+  // 隐藏的 GlyphRun 同步作废其墨，渲染线程可能正在画引用它的帧）
+  assert.ok(
+    !line.includes('alias glyphRun') &&
+      !/line\.glyphRun\b/.test(renderer) &&
+      renderer.includes('id: inkSources') &&
+      renderer.includes('atlasOnly: true'),
+    'GPU 墨源须由渲染器集中持有（行视图不再暴露 GlyphRun）',
+  );
+  assert.ok(
+    line.includes('const emp = line.__glyphEmphasis(span, i)'),
+    '强调数学须为切片/GPU 两路共用的唯一实现（__glyphEmphasis）',
+  );
+  assert.ok(
+    vert.includes('std140') && vert.includes('gl_VertexIndex'),
+    '顶点着色器须用 frame uniform（std140）与角生成',
+  );
+  assert.ok(
+    frag.includes('srgbToLinear') && frag.includes('vec4(pm, outA)'),
+    '片元着色器须线性化输出预乘 alpha（spectrum 同口径）',
+  );
+
+  // ---- 切歌入场（实机：切歌后 4−16 秒才出字，且先只在底部露出两行、上方
+  // 大片空白）----
+  // 1) 组创建即不可见：创建期可见会让每行 GlyphRun 在构造时做完整字形烘焙，
+  // 几百行同时烘焙是主线程卡死的直接原因。visible 只由 commitFrame 命令式
+  // 写入，初值必须是 false 字面量且写在行视图之前
+  assert.ok(
+    /^\s*visible: false\s*$/m.test(group) &&
+      group.indexOf('visible: false') < group.indexOf('AmlLineView {'),
+    'AmlGroupView 须创建即不可见（visible: false 字面量，声明在行视图之前）',
+  );
+  // 2) 从未入屏的行只塑形不烘焙：measureOnly 初值 true——本组件内的 GlyphRun
+  // 先于调用方绑定建成并送入 runs，初值 false 的那一次就是非测量态的全量
+  // 构建；宿主 measurementOnly 绑定须声明在 runs 之前
+  assert.ok(
+    line.includes('property bool measureOnly: true'),
+    'AmlLineView.measureOnly 初值须为 true',
+  );
+  assert.ok(
+    line.indexOf('measurementOnly: line.measureOnly') < line.indexOf('runs: line.runDefinition'),
+    'GlyphRun.measurementOnly 须先于 runs 声明（首次送入 runs 即按测量态塑形）',
+  );
+  // 塑形态只到首次入屏为止，之后保持完整构建态：宿主只栅格化可见的 GlyphRun
+  //（GlyphRun.cpp:995），视口外的行无从提前烘焙；入屏后的剔除/重建交给宿主
+  // 自己的可见性钩子（隐藏即释放、再显示经静态布局缓存重建）。标记若随
+  // 可见性来回翻，每次剔除都要白重排一遍塑形
+  assert.ok(
+    group.includes('property bool revealed: false') &&
+      group.includes('measureOnly: !group.revealed') &&
+      !group.includes('prebaked'),
+    'AmlGroupView.revealed 须为首次入屏后的粘滞标记，驱动行的 measureOnly',
+  );
+  assert.ok(
+    group.includes('culled: !group.visible') &&
+      renderer.includes('if (!line || line.culled || !line.gpuActive)'),
+    '渲染器须按 culled 跳过视口外的行',
+  );
+  // 顺序：先显示、后解除塑形态。反过来的话解除时行还不可见，宿主仍不
+  // 栅格化，白做一次全量构建
+  assert.ok(
+    group.indexOf('group.visible = (group.opacityTarget > 0.005') <
+      group.indexOf('if (group.visible && !group.revealed)') &&
+      group.indexOf('group.revealed = true;') >
+        group.indexOf('if (group.visible && !group.revealed)'),
+    'AmlGroupView 须先显示再解除塑形态',
+  );
+  // 剔除是纯数据标记，不必再绑行视图的 visible：组的可见性变化本来就经 Qt
+  // 递归传到每行 GlyphRun 的 itemChange（隐藏即 releaseResources，canvas 模式
+  // 连 metrics/fragments 一并清掉，GlyphRun.cpp:2467），行自身再翻一次只会多出
+  // 一对释放/重建
+  assert.ok(
+    line.includes('property bool culled: false') &&
+      !/^\s*visible:\s*group\.visible\s*$/m.test(group),
+    '视口剔除不得经由行视图的 visible 表达',
+  );
+  // 静态列行不滚动：显式出字，不走惰性栅格化
+  assert.ok(
+    /id: mainView\s+\/\/[^\n]*\n\s+measureOnly: false/.test(view),
+    '静态列行视图须显式 measureOnly: false',
+  );
+  // 3) 入场直接落位：行不从视口下方两倍高度飞入。测量未齐备时扣住整页不提交
+  // 视觉（commitFrame 提前返回），齐备或超时后一次性落位
+  assert.ok(
+    view.includes('core.settleEntrance()') &&
+      /if \(!c\.settleEntrance\(Date\.now\(\) >= entranceDeadline\)\)\s+return;/.test(view) &&
+      view.indexOf('if (entrancePending)') < view.indexOf('g.commitFrame()'),
+    '重建后须先落位再提交视觉：未齐备时 commitFrame 不得写出任何组状态',
+  );
+  // 4) 模型信号合并重建：宿主一次歌词激活连发 2−3 次模型重置，逐个同步重建
+  // 会让整页行视图反复销毁重建
+  assert.ok(
+    flow.includes('function scheduleRebuild(): void') &&
+      /id: rebuildTimer\s+interval: 0/.test(flow),
+    '模型信号须经 0 间隔定时器合并为一次重建',
+  );
+  assert.equal(
+    (flow.match(/flow\.scheduleRebuild\(\)/g) || []).length,
+    6,
+    '四个模型信号 + 偏移/同步形态变化共六处须走合并重建',
+  );
+  assert.ok(
+    !/function on(ModelReset|DataChanged|RowsInserted|RowsRemoved)\(\): void \{\s+flow\.rebuild\(\)/.test(
+      flow,
+    ),
+    '模型信号处理器不得同步重建',
+  );
+  assert.ok(
+    /onTriggered: if \(flow\.live\)\s+flow\.rebuild\(\)/.test(flow),
+    '合并重建须在页面活跃时进行（不活跃时销毁整页行视图会让淡出中的歌词骤然消失）',
+  );
+  // 静态列读行快照，不直接绑宿主模型：首次模型重置时 lyricsInfo.scrollable
+  // 还是上一首的值，直接绑模型会把已同步歌词的全部行当静态行建一遍再销毁
+  assert.ok(
+    flow.includes('property var staticLines: []') &&
+      flow.includes('staticLines = scrollable ? [] : collectStaticLines();') &&
+      flow.includes('function collectStaticLines(): var'),
+    'LyricFlow 须在重建时按 scrollable 生成静态列快照',
+  );
+  assert.ok(
+    view.includes('model: flow.staticLines.length') && !view.includes('flow.page.player.lyrics'),
+    '静态列不得直接绑宿主歌词模型',
+  );
+});
+
+// 接管纪律（实机：切歌后先正常出字、随后只剩底部一行，上方空白）。宿主
+// 渲染线程有两条硬约束：任一租约绑定新墨的那一帧整张 surface 清透明；在途
+// 帧引用的租约被作废即整帧透明/报错。所以租约变动只能发生在「全部行走
+// 原生、surface 已清空」的让位期，稳态零租约变动
+test('GPU take-over discipline: lease changes only while native draws', async () => {
+  const pluginRoot = fileURLToPath(new URL('../plugins/apple-music-style/', import.meta.url));
+  const renderer = await readFile(pluginRoot + 'qml/amll/AmlGpuRenderer.qml', 'utf8');
+  const view = await readFile(pluginRoot + 'qml/amll/AmlLyricView.qml', 'utf8');
+  const flow = await readFile(pluginRoot + 'qml/LyricFlow.qml', 'utf8');
+
+  // 三态状态机
+  assert.ok(
+    renderer.includes('readonly property int phaseIdle: 0') &&
+      renderer.includes('readonly property int phasePreparing: 1') &&
+      renderer.includes('readonly property int phaseLive: 2'),
+    '渲染器须有 idle/preparing/live 三态',
+  );
+  // 稳态（live）只提交，不借不放：借入/释放只在让位期的 stepBatch 内
+  const maintainAt = renderer.indexOf('function maintain(): void');
+  const stepAt = renderer.indexOf('function stepBatch(): void');
+  assert.ok(maintainAt > 0 && stepAt > maintainAt, '渲染器须有 maintain → stepBatch 结构');
+  const maintainBody = renderer.slice(maintainAt, stepAt);
+  assert.ok(
+    /if \(phase === phaseLive\) \{[\s\S]*?if \(!missing\)\s+return;[\s\S]*?beginBatch\(\);/.test(
+      maintainBody,
+    ) &&
+      !maintainBody.includes('importLine(') &&
+      !maintainBody.includes('scheduleRelease('),
+    'live 期无缺口时须直接返回：稳态不得借入/释放租约',
+  );
+  // live 期收到任何未就绪报告 = 宿主已把 surface 清透明：同一次同步内整体
+  // 交还原生并清屏，否则那一帧 GPU 行整行空白
+  assert.ok(
+    /if \(phase === phaseLive && !entry\.ready\) \{\s+retract\(\);\s+if \(setupDone\)\s+clearSafely\(\);/.test(
+      renderer,
+    ),
+    'live 期租约失就绪须立即整体让位并清屏',
+  );
+  // 租约 dispose 必须延后到让位清屏之后的若干 tick，且经由存活守卫
+  const scheduleAt = renderer.indexOf('function scheduleRelease(index: int): void');
+  const scheduleBody = renderer.slice(
+    scheduleAt,
+    renderer.indexOf('function disposeEntry', scheduleAt),
+  );
+  assert.ok(
+    scheduleAt > 0 &&
+      scheduleBody.includes('releases.push({') &&
+      !scheduleBody.includes('.dispose()') &&
+      renderer.includes('readonly property int releaseDelayTicks: 2'),
+    '撤下租约须进延后释放队列（清屏帧同步之后才 dispose），不得就地 dispose',
+  );
+
+  // 墨源集中持有：不出画、不在组视图的可见性链上，也不随 groupCount 立即
+  // 销毁（墨源销毁时宿主同步 dispose 其租约，会砸到在途帧）
+  assert.ok(
+    renderer.includes('id: inkSources') &&
+      renderer.includes('model: renderer.inkCount') &&
+      renderer.includes('atlasOnly: true') &&
+      renderer.includes('haloSampling: "canvas"') &&
+      !renderer.includes('renderer.view.groupCount : 0'),
+    'GPU 墨源须由渲染器集中持有，数量滞后于 groupCount',
+  );
+  assert.ok(
+    view.indexOf('gpuRenderer.item.holdForRebuild()') > 0 &&
+      view.indexOf('gpuRenderer.item.holdForRebuild()') < view.indexOf('groupCount = 0'),
+    '歌词重建须在清零 groupCount 之前通知渲染器交还并清屏',
+  );
+  assert.ok(
+    /function holdForRebuild\(\): void \{[\s\S]*?releases\.push\(\{[\s\S]*?leases\.clear\(\);/.test(
+      renderer,
+    ),
+    '重建时旧租约须经延后释放队列落下（不得随墨源同步销毁）',
+  );
+
+  // 宿主墨池 8 页 × 1024²、租约存续期间墨被钉住：按容量整曲全借或滑动窗口
+  assert.ok(
+    renderer.includes('GpuLeases.planWindow') &&
+      renderer.includes('GpuLeases.importOrder') &&
+      renderer.includes('GpuLeases.inkEstimate'),
+    '渲染器须按墨池容量规划租约窗口与借入顺序',
+  );
+  // 墨迟迟不就绪的兜底（宿主对不可见墨源不绑定墨也不发信号）
+  assert.ok(
+    renderer.includes('readonly property int stallMs: 400') &&
+      renderer.includes('readonly property int holdTimeoutMs: 2500') &&
+      renderer.includes('readonly property int brokenLimit: 3'),
+    '渲染器须有未就绪看门狗与整批超时，失败行达上限后不再借',
+  );
+  // idle 起步（重建后首批）没有可交还的行，retract 到 idle 即返回：批次
+  // 必须显式进入 preparing，否则下一帧按 idle 重开批次、让位期起点被清零，
+  // 看门狗与整批超时永不触发（行为测试见 apple-music-style-gpu-state）
+  assert.ok(
+    /function beginBatch\(\): void \{[\s\S]*?phase = phasePreparing;/.test(renderer),
+    '开批须显式进入 preparing',
+  );
+  // surface 上没有墨时不重复提交空帧：全部行滚出视口后只清一次
+  assert.ok(
+    /if \(frameHasInk \|\| frameDirty\)\s+clearSafely\(\);/.test(renderer),
+    '清屏须以 surface 上确有旧墨为前提',
+  );
+  // GPU 路径须应用组缩放（非活动行 97%），否则两路交接时行宽会跳
+  assert.ok(
+    renderer.includes('frame.scale = sx') && renderer.includes('line.mapToItem(renderer, 1, 0)'),
+    '渲染器须把组的缩放量打包进实例',
+  );
+
+  // QML 正确性：不得覆盖基类 Item.resources；Item.window 不是 Q_PROPERTY
+  //（QML 里读 item.window 恒 undefined），须经 Window 附加属性读
+  assert.ok(
+    renderer.includes('property var gpuResources: []') &&
+      !/^\s*property var resources:/m.test(renderer) &&
+      !/\b(surface|source)\.window\b/.test(renderer),
+    '渲染器不得覆盖 Item.resources，窗口须经 Window 附加属性读取',
+  );
+
+  // 空占位稳定宽限（实机：切歌后闪一次「暂无歌词」再出字）。宿主切歌先
+  // 清空歌词模型、新歌词约 0.6s 后才到且期间 state 经过 "empty"
+  assert.ok(
+    flow.includes('readonly property int emptyGraceMs: 1200') &&
+      flow.includes('property bool emptyStable: false') &&
+      /id: emptyTimer\s+interval: flow\.emptyGraceMs/.test(flow),
+    '空占位须有稳定宽限定时器',
+  );
+  assert.ok(
+    flow.includes(
+      'visible: flow.rawRowCount === 0 && (flow.emptyStable || (flow.info && flow.info.state === "error"))',
+    ),
+    '「暂无歌词」须等稳定宽限；加载失败是明确终态可立即显示',
+  );
+  assert.ok(
+    /onRawRowCountChanged: \{[\s\S]*?emptyStable = false;/.test(flow),
+    '行数恢复须撤销稳定空标记（下次清空重新计时）',
+  );
+});
+
+// 多 pass 的清屏/叠加 + 接管自检（实机：切歌接管后只剩最下面一行、上方空白，
+// 而接管/提交/状态全部正常）。可见的每行各占一页图集、各成一个 pass；宿主对
+// 清屏的 surface pass 一律先清空工作纹理再画（GpuRhiTargets.cpp
+// buildRenderTarget：非 load 的 surface pass 直接返回默认清屏的 output），
+// 全部清屏时后一行抹掉前一行。帧清单只证明「提交了什么」，证明不了「画出
+// 了什么」——所以接管后还要回读输出纹理核对（行为测试见
+// apple-music-style-gpu-state：把 loadOp 改回全清屏，帧结构检查全绿，自检抓到）
+test('GPU 帧的清屏/叠加与接管自检', async () => {
+  const pluginRoot = fileURLToPath(new URL('../plugins/apple-music-style/', import.meta.url));
+  const renderer = await readFile(pluginRoot + 'qml/amll/AmlGpuRenderer.qml', 'utf8');
+  const view = await readFile(pluginRoot + 'qml/amll/AmlLyricView.qml', 'utf8');
+  const frame = await readFile(pluginRoot + 'qml/amll/base/gpu-frame.mjs', 'utf8');
+
+  // 每帧只有第一个 pass 清屏，其余 load 叠加；显式清屏帧照旧
+  assert.ok(
+    renderer.includes('"loadOp": passes.length === 0 ? "clear" : "load"'),
+    '提交帧须只让第一个 pass 清屏，其余 pass load 叠加',
+  );
+  const clearAt = renderer.indexOf('function clearFrame(): void');
+  const loadOps = renderer.match(/"loadOp": [^\n]+/g);
+  assert.deepEqual(
+    loadOps,
+    ['"loadOp": passes.length === 0 ? "clear" : "load",', '"loadOp": "clear",'],
+    '渲染器只应有两处 loadOp：提交帧（首 pass 清屏）与清屏帧；不得再有逐 pass 清屏',
+  );
+  assert.ok(
+    clearAt > 0 && renderer.indexOf('"loadOp": "clear",') > clearAt,
+    '显式清屏帧须整帧清屏',
+  );
+
+  // planFrame 回报被画出行的墨带：渲染器据此核对回读的输出纹理
+  assert.ok(
+    frame.includes('bands: Array.from(bandOf.values())') &&
+      frame.includes('line: line.line || line') &&
+      frame.includes('export function measureInk(') &&
+      frame.includes('export function judgeInk(') &&
+      frame.includes('export function inkProfile(') &&
+      frame.includes('export const INK_THRESHOLD =') &&
+      frame.includes('export const INK_WEIGHT_MIN =') &&
+      frame.includes('export const INK_SAMPLES_MIN ='),
+    'planFrame 须回报各行墨带，gpu-frame 须提供着墨采样/裁决/行剖面',
+  );
+
+  // 自检在提交成功后排队；它自己的异常不得外泄（QML 警告即皮肤下线）
+  assert.ok(
+    /try \{\s+queueSelfCheck\(\);\s+\} catch \(error\) \{/.test(renderer) &&
+      renderer.includes('bandsStable < checkStableFrames') &&
+      renderer.includes('surface.readback(null, region)'),
+    '接管后须在墨带静止若干帧后回读输出纹理自检，且自检异常不得波及渲染',
+  );
+  assert.ok(
+    renderer.includes('readonly property int checkStableFrames: 6') &&
+      renderer.includes('readonly property int checkAttemptLimit: 3') &&
+      renderer.includes('readonly property int checkLimit: 6') &&
+      renderer.includes('readonly property int checkFailLimit: 3'),
+    '自检次数须有界（单实例尝试/视图级总数/锁存所需的连续失败数）',
+  );
+  // 次数记在视图上：渲染器随切歌重建，上限与连续失败须跨实例计
+  assert.ok(
+    view.includes('property int gpuSelfChecks: 0') &&
+      view.includes('property int gpuSelfCheckFailures: 0') &&
+      renderer.includes('view.gpuSelfChecks = (view.gpuSelfChecks || 0) + 1') &&
+      renderer.includes('(view.gpuSelfChecks || 0) < checkLimit'),
+    '自检次数须记在 AmlLyricView 上跨渲染器实例累计',
+  );
+
+  // 只有「回读成功 + 数据可信 + 画面没动」才下结论；其余一律记 unavailable，
+  // 不计失败、不动 GPU 路径
+  assert.ok(
+    renderer.includes('op.state !== 2') &&
+      renderer.includes('result.format !== "rgba8"') &&
+      renderer.includes('result.data instanceof ArrayBuffer') &&
+      renderer.includes('!bandsHold(bands, request.bands, checkSlopPx)') &&
+      renderer.includes('image.bytes.length < image.width * image.height * 4'),
+    '回读失败/格式不符/类型不符/数据不完整/画面已动时不得下结论',
+  );
+  const unavailableAt = renderer.indexOf('function selfCheckUnavailable(reason: string): void');
+  const unavailableBody = renderer.slice(
+    unavailableAt,
+    renderer.indexOf('function lineIndex', unavailableAt),
+  );
+  assert.ok(
+    unavailableAt > 0 &&
+      !unavailableBody.includes('distrust(') &&
+      !unavailableBody.includes('gpuSelfCheckFailures') &&
+      !unavailableBody.includes('retract('),
+    '没有结论的自检不得计入失败、不得让位',
+  );
+  assert.ok(
+    renderer.includes('verdict.blank.length === 0') &&
+      renderer.includes('view.gpuSelfCheckFailures = 0'),
+    '自检通过须清零视图级连续失败计数',
+  );
+
+  // 未通过：整体交还原生并清屏，租约延后释放，本实例不再接管；视图级连续
+  // 失败达上限才锁存——单次不得 fail（误伤一次不能丢掉整条 GPU 路径）
+  assert.ok(
+    /function distrust\([\s\S]*?mistrusted = true;\s+retract\(\);\s+if \(setupDone && surface\.status\.available\)\s+clearSafely\(\);/.test(
+      renderer,
+    ),
+    '自检未通过须立即整体交还原生并清屏',
+  );
+  assert.ok(
+    /if \(mistrusted\) \{\s+(?:\/\/[^\n]*\n\s+)?retireLeases\(\);\s+return;\s+\}/.test(renderer) &&
+      /function retireLeases\(\): void \{[\s\S]*?scheduleRelease\(index\);[\s\S]*?phase = phaseIdle;/.test(
+        renderer,
+      ),
+    '自检未通过的实例须停止接管（maintain 直接返回），租约走延后释放',
+  );
+  assert.ok(
+    renderer.includes('if (view.gpuSelfCheckFailures >= checkFailLimit)') &&
+      renderer.includes('fail("self-check mismatch x" + checkFailLimit)'),
+    '自检未通过须按视图级连续次数锁存，单次不得锁存',
+  );
+  assert.ok(
+    renderer.includes('if (checkOp || checkDone || mistrusted || failure.length > 0 || tornDown)'),
+    '已 distrust/已有结论/已失败的实例不得再排自检',
+  );
+
+  // 销毁后回调仍可能到达：只看请求自己的 done 标记，不得再碰渲染器
+  assert.ok(
+    /function dispose\(\): void \{[\s\S]*?if \(checkOp\)\s+checkOp\.done = true;\s+checkOp = null;/.test(
+      renderer,
+    ) &&
+      renderer.includes('if (request.done)') &&
+      renderer.includes('self.finishSelfCheck(request)'),
+    '销毁时须作废在途回读，完成回调须先看请求是否已作废',
   );
 });

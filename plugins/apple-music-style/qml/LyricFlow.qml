@@ -5,6 +5,7 @@ import EchoMusic.Theme
 import EchoMusic.PluginSdk
 import "amll"
 import "amll/base/player.mjs" as AmlPlayer
+import "playback-status.mjs" as PlaybackStatus
 
 // AMLL 风格歌词页（宿主适配器）。参照 AMLL 完全重构后的形态：
 // - 编排核心 LyricPlayerCore（qml/amll/base/*.mjs，纯 JS 移植自 AMLL
@@ -26,6 +27,8 @@ Item {
     id: flow
 
     required property EchoPluginViewContext page
+    // 插件上下文（Skin 注入）：GPU 渲染器取 plugin.graphics
+    property EchoPluginContext plugin: null
 
     // ---- 观感输入（Skin 接线旧版设置，名称保持不变）----
     property real fontSize: 30
@@ -93,6 +96,25 @@ Item {
     // 如切歌/远端同步；阈值需大于外推上限 + 台阶宽度）
     readonly property real __projSeekToleranceMs: 600
     property int rawRowCount: 0
+    // 空占位稳定宽限（ms）：宿主切歌先清空歌词模型（rawRowCount = 0），新
+    // 歌词约 0.6s 后才到，这期间 lyricsInfo.state 还会经过 "empty"——立即
+    // 判空会闪一次「暂无歌词」再出字。清空后持续满宽限仍为空才认作稳定空
+    readonly property int emptyGraceMs: 1200
+    property bool emptyStable: false
+    onRawRowCountChanged: {
+        if (rawRowCount > 0) {
+            // 行数恢复即撤销；下次清空重新计时
+            emptyStable = false;
+            if (emptyTimer)
+                emptyTimer.stop();
+        } else if (emptyTimer) {
+            emptyTimer.restart();
+        }
+    }
+    // 未同步歌词的静态列行快照（[{lineText, translation, romanization, filtered}]，
+    // rebuild() 按当时的 scrollable 定值）：AmlLyricView 的静态 Repeater 读它，
+    // 不直接绑宿主歌词模型
+    property var staticLines: []
     // 编排核心（LyricPlayerCore，纯 JS 对象）
     property var core: null
 
@@ -121,7 +143,11 @@ Item {
     onBlurEnabledChanged: flow.syncConfig()
     onScaleEnabledChanged: flow.syncConfig()
     onSpringEnabledChanged: flow.syncConfig()
-    onOffsetMsChanged: flow.rebuild()
+    // 歌词偏移与同步形态变化走合并重建（见 scheduleRebuild）：scrollable 翻转
+    // 也须重建——静态列快照与入场落位（AmlLyricView.notifyGroupsChanged）都按
+    // 重建当时的形态定值
+    onOffsetMsChanged: flow.scheduleRebuild()
+    onScrollableChanged: flow.scheduleRebuild()
 
     Component.onCompleted: {
         createCore();
@@ -262,11 +288,57 @@ Item {
         mediaTime = next;
     }
     function rebuild(): void {
+        // 同步重建吸收排队中的合并重建（页面恢复等路径直接调本函数）
+        rebuildTimer.stop();
+        const started = Date.now();
+        // 静态列快照先行，按当下的 scrollable 定值：宿主一次歌词激活会连续
+        // 重置模型两三次，且首次重置时 lyricsInfo.scrollable 还是上一首的值
+        // ——静态列若直接绑模型，会把已同步歌词的全部行当静态行建一遍再销毁
+        staticLines = scrollable ? [] : collectStaticLines();
         const lines = collectLines();
         rawRowCount = live && player.lyrics ? player.lyrics.rowCount() : 0;
         if (!core)
             return;
         core.setLyricLines(lines, Math.round(mediaTime));
+        flow.lyricsChanged();
+        // 耗时含整页行视图的同步创建（在 onGroupsChanged 钩子内），
+        //「切歌到出字」另见 AmlLyricView 的 lyric reveal 日志
+        if (live)
+            console.log('[apple-music-style] lyric rebuild: lines=' + lines.length + ' static=' + staticLines.length + ' cost=' + (Date.now() - started) + 'ms');
+    }
+    // 合并重建：宿主一次歌词激活会连发多次模型重置/数据变更，逐个同步重建
+    // 会让整页行视图（及其字形塑形）反复销毁重建。统一推迟到下一轮事件
+    // 循环，同一轮内的多次信号合并为一次
+    function scheduleRebuild(): void {
+        rebuildTimer.restart();
+    }
+    // 未同步歌词的静态列快照。保留 filtered 行（占位：行高 0 且不可见），
+    // 与旧实现直接绑模型时的行序一致
+    function collectStaticLines(): var {
+        const model = live ? player.lyrics : null;
+        const out = [];
+        if (!model)
+            return out;
+        const count = model.rowCount();
+        for (let row = 0; row < count; ++row) {
+            const line = model.row(row);
+            if (!line)
+                continue;
+            out.push({
+                "lineText": String(line.lineText ?? ""),
+                "translation": String(line.translation ?? ""),
+                "romanization": String(line.romanization ?? ""),
+                "filtered": line.filtered === true
+            });
+        }
+        return out;
+    }
+    // 行集合更新（Skin 的悬停预览据此刷新歌词片段）
+    signal lyricsChanged()
+    // 进度条悬停预览的歌词片段：行集合与视图的当前行判定同源（编排核心持有
+    // 的行）；纯时间轴或无歌词时为空，取词规则见 playback-status.mjs
+    function previewTextAt(positionMs: real): string {
+        return PlaybackStatus.lyricPreviewText(scrollable && core ? core.getLyricLines() : null, positionMs, wantTranslation, wantRomanization);
     }
     // 只读歌词模型 → AMLL LyricLineData 规范形状。
     // - filtered 行跳过
@@ -381,29 +453,51 @@ Item {
         running: flow.live && flow.page.player.clock.isAdvancing === true && flow.scrollable
         onTriggered: flow.__projectTick()
     }
+    // 合并重建窗口（0 间隔定时器 = 下一轮事件循环，同轮多次信号合并为一次）。
+    // 页面不活跃时不重建：此时销毁整页行视图会让淡出中的页面歌词骤然消失，
+    // 恢复时 onLiveChanged 会同步重建
+    Timer {
+        id: rebuildTimer
+        interval: 0
+        onTriggered: if (flow.live)
+            flow.rebuild()
+    }
+    // 空占位稳定宽限计时（见 emptyGraceMs）：清空后满宽限仍为空才置位
+    Timer {
+        id: emptyTimer
+        interval: flow.emptyGraceMs
+        onTriggered: if (flow.rawRowCount === 0)
+            flow.emptyStable = true
+    }
     Connections {
         target: flow.live ? flow.page.player.lyrics : null
         function onDataChanged(): void {
-            flow.rebuild();
+            flow.scheduleRebuild();
         }
         function onModelReset(): void {
-            flow.rebuild();
+            flow.scheduleRebuild();
         }
         function onRowsInserted(): void {
-            flow.rebuild();
+            flow.scheduleRebuild();
         }
         function onRowsRemoved(): void {
-            flow.rebuild();
+            flow.scheduleRebuild();
         }
     }
+    // GPU 主文本渲染开关（AmlLyricView 失败锁存后自动回 false → 各行回到
+    // QML 切片路径）
+    readonly property bool gpuActive: lyricView.gpuEnabled
     AmlLyricView {
         id: lyricView
         anchors.fill: parent
         flow: flow
+        plugin: flow.plugin
     }
     Label {
         anchors.centerIn: parent
-        visible: flow.rawRowCount === 0
+        // 加载失败是明确终态，立即显示；其余文案须等稳定宽限（见
+        // emptyGraceMs）——切歌的模型清空窗口不闪占位
+        visible: flow.rawRowCount === 0 && (flow.emptyStable || (flow.info && flow.info.state === "error"))
         text: flow.info && flow.info.state === "loading" ? qsTr("正在加载歌词…") : flow.info && flow.info.state === "error" ? qsTr("歌词加载失败") : qsTr("暂无歌词")
         color: flow.unplayedColor
         font: flow.secondaryFont

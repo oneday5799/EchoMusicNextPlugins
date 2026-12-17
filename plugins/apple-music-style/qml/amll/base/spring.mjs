@@ -114,6 +114,18 @@ export class Spring {
   }
 
   /**
+   * 直接落到当前目标（本移植新增，AMLL 无此接口）：丢弃排队中的参数与
+   * 目标，位置钉死在 targetPosition。供歌词重建后的入场落位使用——
+   * 行从初始位置（视口下方两倍高度）飞入的动画只在页面初次挂载时好看，
+   * 切歌时整页歌词会先压缩在底部再展开
+   */
+  snap() {
+    this.queueParams = undefined;
+    this.queuePosition = undefined;
+    this.setPosition(this.targetPosition);
+  }
+
+  /**
    * 推进弹簧时钟
    * @param {number} deltaMs 距上次调用的毫秒数
    */

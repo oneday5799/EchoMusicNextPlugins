@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
-import QtQuick.Effects
 import EchoMusic.Theme
 
 // AMLL 歌词组视图（对应 dom/lyric-group.ts + lyric-line.ts 的变换接线）。
@@ -26,11 +25,25 @@ Item {
 
     // ---- 尺寸（自然内容高度，上报给布局计算器）----
     readonly property real mainHeight: mainView.textHeight
+    // 首次入屏标记（粘滞，commitFrame 命令式写入）：false = 行从未显示过，
+    // 只塑形不栅格化（见 AmlLineView.measureOnly）；首次显示起置真并保持。
+    // 之后视口外的行沿用宿主自己的剔除语义——隐藏即释放墨、再显示时重建，
+    // 重建由宿主的静态布局缓存兜底。无法提前烘焙：宿主只栅格化可见的行
+    //（GlyphRun.cpp:995），视口外的行没有不出画又能烘焙的状态
+    property bool revealed: false
     readonly property string secondaryText: [flow.wantRomanization ? modelRomanization : "", flow.wantTranslation ? modelTranslation : ""].filter(value => value.length > 0).join("\n")
     readonly property bool secondaryVisible: secondaryText.length > 0
     readonly property real naturalHeight: em * 0.8 + mainHeight + (secondaryVisible ? flow.secondaryGap + secondaryView.implicitHeight : 0)
+    // GPU 渲染器入口：主文本行视图（renderFrame 遍历组时取行数据/位置）
+    readonly property alias gpuLine: mainView
     width: view.width
     height: naturalHeight
+    // 创建即不可见，首个 commitFrame 落盘后才按视口剔除结果显示。可见性
+    // 只由 commitFrame 命令式写入，但初值必须是 false：组一出生就可见的话，
+    // 行视图会在创建期做完整的字形栅格化——切歌时全部行同时烘焙，是主线程
+    // 卡死数秒的直接原因（视口外的行根本用不到）。初值写在子对象之前，
+    // 保证子项创建时祖先已不可见
+    visible: false
 
     // 副文本取自核心行数据（LyricLineData.translation/romanization）
     readonly property string modelRomanization: groupCore ? String(groupCore.mainLine.line.romanization ?? "") : ""
@@ -41,9 +54,13 @@ Item {
     property real blurTarget: 0
     property real highlightTarget: 0
     property int highlightDuration: 450
+    // 首个 revision 落盘前为 false：重建出生的组直接落在目标态（演唱中的行
+    // 一出现就是已播放色），不从初值 0 过渡
+    property bool settled: false
 
     opacity: opacityTarget
     Behavior on opacity {
+        enabled: group.settled
         // AMLL wrapper CSS transition opacity 0.4s
         NumberAnimation {
             duration: 400
@@ -54,6 +71,7 @@ Item {
     // filter unset）：悬停歌词视口时归零，Behavior 0.4s 双向过渡恢复
     property real blur: view.hoverBlurOff ? 0 : blurTarget
     Behavior on blur {
+        enabled: group.settled
         // AMLL wrapper CSS transition filter 0.4s
         NumberAnimation {
             duration: 400
@@ -62,6 +80,7 @@ Item {
     }
     property real highlight: highlightTarget
     Behavior on highlight {
+        enabled: group.settled
         // AMLL 亮度层：点亮 300ms / 熄灭 450ms ease-out（写入目标前先设时长）
         NumberAnimation {
             duration: group.highlightDuration
@@ -69,24 +88,35 @@ Item {
         }
     }
 
-    // 远行模糊走组级 layer.effect（MultiEffect），等价 AMLL 对整个行包装盒
-    // （含副行）施加 CSS filter blur 的语义。不走 GlyphPose.blur：宿主 pose
-    // quad = inkBounds ± (blur×3+2)（GlyphRun.cpp:2247），而模糊档位的实际
-    // 烘焙支撑 ≈ 3×qRound(8×density)/density ≈ blur×3.6（dpr1.25 时 28.8px
-    // vs 22.6px）——mask 尾部在 quad 边缘仍非零，被 quad 几何硬切成贯穿行宽
-    // 的直边亮带（2026-11-15 实测「已播放行辉光有明显边界」根因）。层模糊的
-    // 衰减自然收敛，无结构性直边。
-    // 钳制与增益：AMLL base 端 blur = 1+distance（已播行 +1）不封顶，钳制
-    // min(5,·) 在 DOM 渲染端（lyric-group.ts:184）——在此复刻同语义，避免远
-    // 行无界。CSS blur(B) 的 σ = B/2；MultiEffect 的核虽标称 radius =
-    // blur×blurMax，但同标称值的视觉溶解宽度远窄于 CSS 高斯（2026-11-15
-    // 实测 1:1 映射被评「太弱且各行无梯度」），×2.5 增益恢复 CSS px 观感。
+    // 远行模糊走组级 layer.effect，等价 AMLL 对整个行包装盒（含副行）施加
+    // CSS filter blur 的语义。不走 GlyphPose.blur：宿主 pose quad = inkBounds
+    // ± (blur×3+2)（GlyphRun.cpp:2247），烘焙支撑更宽，mask 尾部被 quad 几何
+    // 硬切成贯穿行宽的直边亮带（2026-11-15 实测）。
+    // 核与 GPU 路径同口径：可分离高斯（shaders/blur.frag 两遍），σ = AMLL
+    // 渲染端钳制 min(5, blur) 逻辑 px（lyric-group.ts:184）——与 glyph.frag
+    // 一致，GPU 接管前后观感不跳变。旧 MultiEffect（×2.5 增益）的溶解形状
+    // 与高斯不同，切歌时先原生后 GPU 会看到模糊强度突变。
+    // sourceRect 四周外扩 3σ 上限（效果项随之放大）：尾部不被组边界硬切
+    readonly property real blurSigma: Math.min(5, Math.max(0, group.blur))
+    readonly property real blurPad: 15
     layer.enabled: group.blur > 0.02
     layer.smooth: true
-    layer.effect: MultiEffect {
-        blurEnabled: true
-        blurMax: 16
-        blur: Math.min(5, group.blur) * 2.5 / 16
+    layer.sourceRect: Qt.rect(-blurPad, -blurPad, width + blurPad * 2, height + blurPad * 2)
+    layer.effect: ShaderEffect {
+        property var source
+        readonly property vector2d direction: Qt.vector2d(1, 0)
+        readonly property vector2d logicalSize: Qt.vector2d(width, height)
+        readonly property real sigma: group.blurSigma
+        fragmentShader: Qt.resolvedUrl("../../shaders/blur.frag.qsb")
+        layer.enabled: true
+        layer.smooth: true
+        layer.effect: ShaderEffect {
+            property var source
+            readonly property vector2d direction: Qt.vector2d(0, 1)
+            readonly property vector2d logicalSize: Qt.vector2d(width, height)
+            readonly property real sigma: group.blurSigma
+            fragmentShader: Qt.resolvedUrl("../../shaders/blur.frag.qsb")
+        }
     }
     Rectangle {
         anchors.fill: parent
@@ -111,6 +141,11 @@ Item {
         transformOrigin: Item.Left
         AmlLineView {
             id: mainView
+            // 随组剔除（纯数据标记，不用 visible，见 AmlLineView.culled 注）
+            culled: !group.visible
+            // 从未入屏的行只塑形不栅格化（惰性烘焙，见 AmlLineView.measureOnly）：
+            // 组首次滚入视口那一刻才翻回完整烘焙，入屏当帧出字
+            measureOnly: !group.revealed
             x: 0
             y: 0
             width: inner.width * flow.lineWidthAspect
@@ -132,6 +167,9 @@ Item {
             current: group.groupCore ? group.groupCore.mainLine.isEnabled || group.highlight > 0.001 : false
             highlightAmount: group.highlight
             lineSmooth: lineLayerSmooth
+            // GPU 开关下放：flow.gpuActive = lyricView.gpuEnabled（能力检查 +
+            // 失败锁存已在源头完成），行内再叠加 __sweepCapable 定夺
+            gpuActive: flow.gpuActive
             nonDynamicLyric: view.core ? view.core.isNonDynamic : false
             font: flow.baseFont
             playedColor: flow.textColor
@@ -250,6 +288,7 @@ Item {
             const newHighlight = g.isActive ? 1 : 0;
             group.highlightDuration = newHighlight > group.highlightTarget ? 300 : 450;
             group.highlightTarget = newHighlight;
+            group.settled = true;
         }
         // 扫掠时间：启用且播放中跟随媒体时间；暂停/停用冻结在当前值
         //（AMLL WAAPI 动画随媒体时钟推进、暂停即冻结；disable 后冻结边沿
@@ -280,6 +319,10 @@ Item {
         }
         // 视口外剔除（含边缘渐隐至 0 的组）
         group.visible = (group.opacityTarget > 0.005 || group.opacity > 0.005) && edgeFade > 0.005;
+        // 首次显示之后才解除塑形态，宿主此时才做完整烘焙。顺序不能反：先解除
+        // 的话，行还不可见，宿主仍不栅格化（GlyphRun.cpp:995），白做一次全量构建
+        if (group.visible && !group.revealed)
+            group.revealed = true;
     }
     // 视口边缘渐隐系数（0-1）；由 commitFrame 逐帧落盘
     property real edgeFade: 1

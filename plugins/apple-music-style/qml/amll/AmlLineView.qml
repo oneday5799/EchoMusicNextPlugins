@@ -179,6 +179,59 @@ Item {
                 // 注意 haloSampling=canvas 模式拒收身体模糊，本皮肤用默认 static。
                 "maxBlur": 8
             }] : []
+    // GPU 路径开关（AmlLyricView.gpuEnabled → flow.gpuActive → 各行）：true
+    // 时行可交 GPU；是否真正接管由 gpuDrawn 决定
+    property bool gpuActive: false
+    // 渲染器租约握手（命令式逐帧回写，禁入绑定）：本属性只门控 GlyphRun 的
+    // opacity 与 poses，不触碰任何塑形/栅格状态。__sweepCapable 源自
+    // runMetrics（GlyphRun 下游数据），就绪信号若经绑定回到 runDefinition
+    // 一类的输入会构成 mode↔layout 振荡环（实机 209 次 Binding loop 的根因）
+    // ——只能由渲染器写，绑定图不许有回到 metrics 的边。
+    // 显示用的 GlyphRun 恒为 static 模式：GPU 接管期间它只是 opacity 0，
+    // 交还原生（把本属性翻回 false）的那一帧 pose 立即合法、无需重备。早先
+    // 让显示行自身切 canvas 模式（atlasOnly 隐身），一帧出错后交还时 pose
+    // 被 canvas 模式拒收、metrics 已被 releaseResources 清空，原生再也画不
+    // 出来——「切歌后只剩底部一行」的根因。GPU 的墨改由渲染器集中持有的
+    // 不出画墨源提供（AmlGpuRenderer 文件头）
+    property bool gpuLeaseReady: false
+    // 惰性栅格化开关（本移植新增）：true 时 GlyphRun 只塑形不烘焙
+    //（measurementOnly——行高/基线/簇边界等指标照常同步可用，位图不生成），
+    // 翻回 false 的那一刻宿主才做完整烘焙。从未显示过的行用它省掉构建：
+    // 全量静态构建每行数毫秒，切歌时几百行同时构建会卡死主线程。视口外的
+    // 行无法提前烘焙——宿主只栅格化可见的 GlyphRun（GlyphRun.cpp:995），
+    // 这一份只能在首次入屏时付，之后的重建由宿主静态布局缓存兜底。
+    // 初值必须是 true：调用方把 false 绑进来之前，本组件内的 GlyphRun 已
+    // 建好并送入了 runs——初值 false 的话那一次 rebuild 就是非测量态的全量
+    // 构建（即使行尚不可见也绕不开创建顺序）。需要出字的调用方显式绑 false
+    property bool measureOnly: true
+    // 视口剔除标记（本移植新增，纯数据、不改 Item.visible）：true = 所在组已被
+    // 视口剔除、本帧不画。poses 绑定据此对视口外的行返回空——否则滚动时整页
+    // 行跟着 poseAnchor 重算 pose，而它们根本不画。不必再给行视图绑
+    // visible：组的可见性变化本来就经 Qt 递归传到每行 GlyphRun 的
+    // itemChange(ItemVisibleHasChanged)——隐藏即 releaseResources、再显示即
+    // 重建（GlyphRun.cpp:2509）；行自身再翻一次只会多出一对释放/重建。
+    // GPU 的墨不随剔除作废：墨源由渲染器集中持有，不在组的可见性链上
+    //（AmlGpuRenderer 文件头）
+    property bool culled: false
+    // GPU 实际接管条件 = 开关开且租约就绪。塑形一致性（__sweepCapable）由
+    // 渲染器在借租约前把关：不一致的行不借租约、永不接管，保持原生绘制
+    readonly property bool gpuDrawn: gpuActive && gpuLeaseReady
+    // 扫掠不变量（= __sweepPosesCore 头部守卫的声明式版本）：渲染器借租约前
+    // 命令式读取；不满足的过态行永不借出，保持原生绘制——避免「原生已隐
+    // 身 + 渲染器跳过 = 整行消失」。只许 JS 读取
+    readonly property bool __sweepCapable: {
+        if (text.length === 0 || !hasWordTiming)
+            return false;
+        const m = __metricsCache;
+        const graphemes = m ? m.graphemes : [];
+        const bases = clusterBases;
+        if (wordSpans.length === 0 || graphemes.length === 0 || bases.length === 0)
+            return false;
+        const lastG = graphemes[graphemes.length - 1];
+        if ((Number(lastG.start) || 0) + (Number(lastG.length) || 0) !== text.length)
+            return false;
+        return bases.length === graphemes.length;
+    }
 
     function __bez(p: real, x1: real, y1: real, x2: real): real {
         // 三次贝塞尔 (0,0)(x1,y1)(x2,1)(1,1) 的 y(x) 牛顿求解，
@@ -472,6 +525,77 @@ Item {
         }
         return pose;
     }
+    // 强调词逐字动画（宿主 LyricLine::pose 同式，包络 rise/fall 分段）。
+    // 切片路径（__sweepPosesCore）与 GPU 路径（gpuFrameData）共用的唯一实现；
+    // 返回 null = 本簇无强调。
+    // - ex/ey：pose 偏移（宿主语义 = 簇锚点的相对位移，GlyphRun.cpp
+    //   transform.translate(anchor + pose.x/y) 后 scale——切片/GPU 均按此合成）
+    // - escale：围绕簇锚点的缩放
+    // - haloRadius：辉光真实意图半径 = max(1, ceil(em×blurBase×0.15))。切片
+    //   路径在调用侧仍钳到 ≤2：SDK 的 halo tile 按 16px 模糊档采样
+    //   （glyph-run.frag mix(墨, blur16, r/16)），密集 CJK 笔画间覆盖到外扩
+    //   边界仍不衰减，而 pose 四边形按 radius×3+2 外扩（GlyphRun.cpp:2247）
+    //   ——大半径时整个外扩矩形发雾、出现贯穿直边的「背景」（2026-11-15
+    //   行末强调字实测：续 右缘外扩 21px 处亮 +15 后直落背景）。钳小后覆盖
+    //   贴字形、外扩仅 8 逻辑 px、雾尾 ≤+2 亮度不可见，且更贴 AMLL
+    //   text-shadow .1em 的紧贴观感；宿主把 glow 烘进紧贴 rect 的 packed
+    //   纹理（LyricLine.cpp:443，无外扩）同此观感。GPU 路径逐像素环采无此
+    //   限制，直接用意图半径。
+    // - haloOpacity：宿主 shader 合成把 halo 乘 bright.a：辉光随亮色 alpha
+    //   渐入渐出（blurBase×env×brightColor.a）
+    function __glyphEmphasis(span, i): var {
+        if (!animateWords || enabledAt < 0 || !span.em || span.ec <= 0)
+            return null;
+        const charIndex = i - span.eg;
+        if (charIndex < 0 || charIndex >= span.ec)
+            return null;
+        const m = __metricsCache;
+        const rawDu = span.t1 - span.t0;
+        const length = Math.max(1000, rawDu) * (span.last ? 1.2 : 1);
+        const t = animTimeMs - span.t0;
+        const stagger = length / 2.5 / span.ec * charIndex;
+        const phase = Math.min(1, Math.max(0, (t - stagger) / length));
+        const env = phase < 0.5 ? __bez(phase * 2, 0.2, 0.4, 0.58)
+                                : 1 - __bez((phase - 0.5) * 2, 0.3, 0, 0.58);
+        const amount = Math.min(
+                    1.2, __intensity(rawDu / 2000) * 0.6 * (span.last ? 1.6 : 1)) *
+                env;
+        const escale = 1 + 0.1 * amount;
+        // 强调字浮动 = 持久上浮 + 正弦弹跳（AMLL 语义：词级
+        // createFloatAnimation fill:both 持久保持，字符级
+        // emphasize-word-float composite:add 叠加其上，弹跳落点 =
+        // 持久上浮位而非基线——覆盖式写法会让弹跳结束后停留在
+        // 基线，已唱强调字「上浮后回落」）。正弦随字交错时刻起
+        // 浮、带 400ms 提前量（(t−stagger+400)/(length×1.4)），
+        // 另加 .025×amount×scale 的包络推抬（glow offsetY 同式）。
+        // GlyphRun 缩放围绕簇锚点（中点 x、基线 y），AMLL 围绕字盒中心：
+        // 需 (1−scale)×(盒中心−基线) 补偿
+        const centerDy = (m ? m.height / 2 - m.baseline : 0);
+        const floatPhase = Math.min(1, Math.max(0, (t - stagger + 400) / (length * 1.4)));
+        const blurBase = Math.min(
+                    0.8, __intensity(rawDu / 3000) * 0.5 * (span.last ? 1.5 : 1));
+        return {
+            "ex": -em * 0.03 * amount * (span.ec / 2 - charIndex) * escale,
+            "ey": -em * (0.05 * Math.sin(floatPhase * Math.PI)
+                        + 0.025 * amount * escale)
+                    + (1 - escale) * centerDy,
+            "escale": escale,
+            "haloRadius": Math.max(1, Math.ceil(em * blurBase * 0.15)),
+            "haloOpacity": blurBase * env * brightColor.a
+        };
+    }
+    // 覆盖 utf16 位置的租约 fragment（连字/共享范围整体给出：起点对齐或
+    // 区间覆盖均可；无墨迹簇——空白——无 fragment，返回 null 由调用方跳过）
+    function __fragmentFor(fragments, position: int): var {
+        for (let i = 0; i < fragments.length; ++i) {
+            const f = fragments[i];
+            const fs = Number(f.start) || 0;
+            const fl = Number(f.length) || 0;
+            if (fs <= position && position < fs + fl)
+                return f;
+        }
+        return null;
+    }
 
     function __sweepPosesCore(): var {
         if (line.text.length === 0)
@@ -520,16 +644,8 @@ Item {
                         s.maskFrames, line.timeMs, line.maskLineStart, line.maskLineEnd),
                     fade));
         }
-        const em = line.em;
-        // 强调变换不随高亮量衰减（AMLL disable 只倒放 float，辉光/缩放动画
-        // 继续自然播完）；且仅在行启用后起跑（AMLL 字符动画 enable 时才
-        // setCurrentTime 起跑，未启用的 upcoming 行无任何浮起——2026-11-15
-        // 实测「下一句的字提前上浮」根因：包络走全局媒体时钟，行未启用就
-        // 按 400ms 提前量起浮）
-        const empActive = line.animateWords && line.enabledAt >= 0;
-        // GlyphRun 缩放围绕簇锚点（中点 x、基线 y），
-        // AMLL 围绕字盒中心：需 (1−scale)×(盒中心−基线) 补偿
-        const centerDy = m.height / 2 - m.baseline;
+        // 强调数学（含 empActive/centerDy）已提取至 __glyphEmphasis，与 GPU
+        // 路径共用；此处只保留切片分区几何
         // 渐变分区几何：不透明外观切片（色含背景项、a=1）+ 带右暗基底。
         // 宿主 clip 软边 = 以裁剪边为中心、宽 1 footprint（fp = 1/dpr 逻辑px，
         // glyph-run.frag 的 fwidth 渐变）的线性渐变。相邻切片共享边界 b 时，
@@ -578,57 +694,20 @@ Item {
             // 本词的渐变带（AMLL 逐词遮罩）：带心 = 词带位置，带宽 = fade
             const center = centers[span.idx];
             const g0 = center - fade * 0.5, g1 = center + fade * 0.5;
-            // 强调词逐字动画（宿主 LyricLine::pose 同式，包络 rise/fall 分段）
-            let ex = 0, ey = 0, escale = 1, halos = null;
-            if (empActive && span.em && span.ec > 0) {
-                const charIndex = i - span.eg;
-                if (charIndex >= 0 && charIndex < span.ec) {
-                    const rawDu = span.t1 - span.t0;
-                    const length = Math.max(1000, rawDu) * (span.last ? 1.2 : 1);
-                    const t = line.animTimeMs - span.t0;
-                    const stagger = length / 2.5 / span.ec * charIndex;
-                    const phase = Math.min(1, Math.max(0, (t - stagger) / length));
-                    const env = phase < 0.5 ? line.__bez(phase * 2, 0.2, 0.4, 0.58)
-                                            : 1 - line.__bez((phase - 0.5) * 2, 0.3, 0, 0.58);
-                    const amount = Math.min(
-                                1.2, line.__intensity(rawDu / 2000) * 0.6 * (span.last ? 1.6 : 1)) *
-                            env;
-                    escale = 1 + 0.1 * amount;
-                    ex = -em * 0.03 * amount * (span.ec / 2 - charIndex) * escale;
-                    // 强调字浮动 = 持久上浮 + 正弦弹跳（AMLL 语义：词级
-                    // createFloatAnimation fill:both 持久保持，字符级
-                    // emphasize-word-float composite:add 叠加其上，弹跳落点 =
-                    // 持久上浮位而非基线——覆盖式写法会让弹跳结束后停留在
-                    // 基线，已唱强调字「上浮后回落」）。正弦随字交错时刻起
-                    // 浮、带 400ms 提前量（(t−stagger+400)/(length×1.4)），
-                    // 另加 .025×amount×scale 的包络推抬（glow offsetY 同式）
-                    const floatPhase = Math.min(1, Math.max(0, (t - stagger + 400) / (length * 1.4)));
-                    ey = -em * (0.05 * Math.sin(floatPhase * Math.PI)
-                                + 0.025 * amount * escale)
-                            + (1 - escale) * centerDy;
-                    const blurBase = Math.min(
-                                0.8, line.__intensity(rawDu / 3000) * 0.5 * (span.last ? 1.5 : 1));
-                    // 宿主 shader 合成把 halo 乘 bright.a：辉光随亮色 alpha 渐入渐出
-                    const haloOpacity = blurBase * env * line.brightColor.a;
-                    if (haloOpacity > 0.01)
-                        halos = [{
-                                // 半径钳到 ≤2：SDK 的 halo tile 按 16px 模糊档采样
-                                // （glyph-run.frag mix(墨, blur16, r/16)），密集 CJK
-                                // 笔画间覆盖到外扩边界仍不衰减，而 pose 四边形按
-                                // radius×3+2 外扩（GlyphRun.cpp:2247）——大半径时整
-                                // 个外扩矩形发雾、出现贯穿直边的「背景」（2026-11-15
-                                // 行末强调字实测：续 右缘外扩 21px 处亮 +15 后直落
-                                // 背景）。钳小后覆盖贴字形、外扩仅 8 逻辑 px、雾尾
-                                // ≤+2 亮度不可见，且更贴 AMLL text-shadow .1em 的
-                                // 紧贴观感；宿主把 glow 烘进紧贴 rect 的 packed 纹理
-                                // （LyricLine.cpp:443，无外扩）同此观感。强度变化由
-                                // opacity（blurBase×env）承担
-                                "radius": Math.min(2, Math.max(1, Math.ceil(line.em * blurBase * 0.15))),
-                                "opacity": haloOpacity,
-                                "color": Qt.rgba(1, 1, 1, 1)
-                            }];
-                }
-            }
+            // 强调词逐字动画（宿主 LyricLine::pose 同式，包络 rise/fall 分段）。
+            // 数学提取到 __glyphEmphasis 与 GPU 路径共用；halo 半径在切片路径
+            // 仍钳到 ≤2（GPU 路径用真实意图半径，见 __glyphEmphasis 注）
+            const emp = line.__glyphEmphasis(span, i);
+            const ex = emp ? emp.ex : 0;
+            const ey = emp ? emp.ey : 0;
+            const escale = emp ? emp.escale : 1;
+            const halos = emp && emp.haloOpacity > 0.01
+                              ? [{
+                                    "radius": Math.min(2, emp.haloRadius),
+                                    "opacity": emp.haloOpacity,
+                                    "color": Qt.rgba(1, 1, 1, 1)
+                                }]
+                              : null;
             // 簇两端亮度：oL（左缘）≥ oR（右缘，亮度沿 x 递减）
             const oL = 0.5 + (center - x) / fade;
             const oR = 0.5 + (center - x - advance) / fade;
@@ -807,6 +886,110 @@ Item {
         const anchor = line.poseAnchor;
         return __sweepPosesCore();
     }
+    // GPU 路径的每帧行数据（AmlGpuRenderer 在 ticker 提交后收集）。与
+    // __sweepPosesCore 共享头部守卫与带心求值；字形墨盒/uv 来自 lease 形参
+    //（渲染器集中持有的墨源的租约，与本行同文本/字体/换行宽度，canvas 塑形
+    // 与显示行的 static 塑形逐簇同位）的 fragment（rect 定位、anchor = 簇盒
+    // 中点 x/行基线 y，见 GlyphRun.cpp fragment 构造），强调变换复用
+    // __glyphEmphasis。切片分区、暗基底、
+    // halo 16px 档钳制、逐片背景采样全部不需要——遮罩与辉光在
+    // shaders/glyph.frag 逐像素完成，墨色直通 alpha（无叠画 ⇒ 无不透明
+    // 外观，背景估计器不再参与 GPU 行）。行原点/透明度/颜色由渲染器注入
+    //（origin = mapToItem，alpha = 组 opacity×edgeFade，dim/played =
+    // dimColor/brightColor）。返回 null = 行处于过态/塑形未就绪，渲染器
+    // 跳过（此时该行 gpuDrawn 未成立，原生过态绘制照常可见）。
+    function gpuFrameData(lease: var, levelIdx: int): var {
+        if (text.length === 0 || !hasWordTiming)
+            return null;
+        const m = line.__metricsCache;
+        const graphemes = m ? m.graphemes : [];
+        const bases = line.clusterBases;
+        const spans = line.wordSpans;
+        if (spans.length === 0 || graphemes.length === 0 || bases.length === 0)
+            return null;
+        const lastG = graphemes[graphemes.length - 1];
+        if ((Number(lastG.start) || 0) + (Number(lastG.length) || 0) !== line.text.length)
+            return null;
+        if (bases.length !== graphemes.length)
+            return null;
+        const fragments = lease.fragments;
+        if (!fragments || fragments.length === 0)
+            return null;
+        const fade = line.fade;
+        const rest = line.highlightAmount <= 0;
+        const centers = [];
+        for (let i = 0; i < spans.length; ++i) {
+            const s = spans[i];
+            centers.push(rest
+                ? s.x0 - fade * 0.5
+                : MaskAnimator.maskBandCenter(
+                    s.x0, s.x1 - s.x0,
+                    MaskAnimator.evaluateMaskPosition(
+                        s.maskFrames, line.timeMs, line.maskLineStart, line.maskLineEnd),
+                    fade));
+        }
+        const glyphs = [];
+        const seen = new Set();
+        for (let i = 0; i < graphemes.length; ++i) {
+            const g = graphemes[i];
+            const start = Number(g.clusterStart) || 0;
+            if (seen.has(start))
+                continue;
+            seen.add(start);
+            const span = line.__clusterSpan(start);
+            // 纯空白词的簇无墨迹且无遮罩时间线：不发实例
+            if (!span || span.blank)
+                continue;
+            const fragment = line.__fragmentFor(fragments, start);
+            // 空白簇等无 ink fragment：无墨可画
+            if (!fragment)
+                continue;
+            const center = centers[span.idx];
+            const emp = line.__glyphEmphasis(span, i);
+            const escale = emp ? emp.escale : 1;
+            const levels = fragment.levels;
+            const levelIndex = Math.min(levelIdx, levels.length - 1);
+            const level = levels[levelIndex];
+            const rect = level.rect;
+            const anchor = fragment.anchor;
+            // 宿主同式合成：translate(anchor + pose.x/y) · scale(escale) ·
+            // translate(−anchor) ⇒ quad' = anchor + offset + escale×(rect − anchor)
+            const lift = line.__clusterLift(start);
+            const offX = emp ? emp.ex : 0;
+            const offY = lift + (emp ? emp.ey : 0);
+            const rect0 = Number(rect[0]) || 0;
+            const rect1 = Number(rect[1]) || 0;
+            const rect2 = Number(rect[2]) || 0;
+            const rect3 = Number(rect[3]) || 0;
+            const anchorX = Number(anchor[0]) || 0;
+            const anchorY = Number(anchor[1]) || 0;
+            glyphs.push({
+                    "quad": [
+                        anchorX + offX + escale * (rect0 - anchorX),
+                        anchorY + offY + escale * (rect1 - anchorY),
+                        escale * rect2,
+                        escale * rect3
+                    ],
+                    // 遮罩按未缩放文本坐标求值（CSS 先遮后变换语义）
+                    "text": [rect0, rect0 + rect2, rect1, rect1 + rect3],
+                    "uv": level.uv,
+                    // 带心换到行内局部坐标（行前缀 = 连续 x − 行内 x）
+                    "bandCenter": center - (bases[i] - (Number(g.x) || 0)),
+                    "fade": fade,
+                    "alpha": 1,
+                    "haloRadius": emp ? emp.haloRadius : 0,
+                    "haloOpacity": emp && emp.haloOpacity > 0.01 ? emp.haloOpacity : 0,
+                    // 所选 mip 级的图集页下标（渲染器结合租约 token 解析资源
+                    // 并分组 pass）
+                    "page": Number(level.page) || 0
+                });
+        }
+        return {
+            "glyphs": glyphs,
+            // 渲染器在提交成功后回写 gpuLeaseReady 用（见 AmlGpuRenderer 注）
+            "line": line
+        };
+    }
 
     onWordsChanged: __refreshGeometry()
     // 软边宽进入遮罩关键帧（+1.5f/+0.5f 行程补偿与 minOffset 都含 f）：
@@ -823,8 +1006,26 @@ Item {
     GlyphRun {
         id: run
         font: line.font
+        // 惰性栅格化（见 measureOnly 注）。声明在 runs 之前：首次送入 runs
+        // 时宿主即按测量态塑形，创建期不烘焙
+        measurementOnly: line.measureOnly
         runs: line.runDefinition
-        poses: line.visible ? line.__sweepPoses() : []
+        // 显示行恒为 static 模式（haloSampling/maximumRasterScale 保持默认），
+        // GPU 接管期间只是不画（opacity 0）：opacity 不触碰任何准备状态
+        //（GlyphRun 无 opacity 变更钩子），metrics/boundaries/静态图集全程
+        // 存活，随时可交还原生。GPU 的墨来自渲染器集中持有的 canvas 墨源，
+        // 不在此切换模式——canvas 模式的 releaseResources 会清空 metrics，
+        // 且测量态拒收 pose（实机 18:30 振荡、切歌后只剩底行两次事故）
+        opacity: line.gpuDrawn ? 0 : 1
+        // 禁止用 run.ready 门控 poses：ready 随准备周期翻转会让 pose 值在
+        // 扫掠/过态间来回切换 → metrics 重通知 → poses 再求值 = 绑定环
+        //（瞬态校验拒绝由渲染器的连续错误阈值吸收，见其注）。
+        // measurementOnly 守卫必须读宿主属性 run.measurementOnly 而不是
+        // line.measureOnly：测量态下宿主拒收任何 pose（GlyphRun.cpp:2054），
+        // 而本绑定与宿主的 measurementOnly 绑定对同一变化的求值先后并无保证
+        //——先算出 pose 再翻测量态就会被拒。宿主先置标志再发 layoutChanged，
+        // 经此读取即保证两者同序（该标志不随准备周期翻转，不成环）
+        poses: !line.culled && !line.gpuDrawn && !run.measurementOnly ? line.__sweepPoses() : []
         width: line.width
         height: line.textHeight
         onLayoutChanged: line.__refreshGeometry()

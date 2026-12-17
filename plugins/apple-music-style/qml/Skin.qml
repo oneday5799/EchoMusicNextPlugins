@@ -6,6 +6,7 @@ import EchoMusic.Controls
 import EchoMusic.Playback
 import EchoMusic.Theme
 import EchoMusic.PluginSdk
+import "playback-status.mjs" as PlaybackStatus
 
 // Apple Music 风格完整播放页皮肤。
 // 左栏：封面、歌曲信息、进度与播放控制；右栏：宿主原生逐字歌词。
@@ -90,6 +91,42 @@ Item {
     // 绑定内箭头在此安全：filter 在求值期同步执行完，箭头不外逃成延迟回调
     //（V4 不做组件作用域捕获的坑只伤后者，见 AmlGroupView.__backdropAt 注）
     readonly property var qualityModel: root.qualityCatalog.filter(entry => root.viperEnabled || !entry.value.startsWith("viper_"))
+
+    // ===== 宿主快照派生状态（推导在 playback-status.mjs，Node 可单测）=====
+    // 直播流（timelineKind = live）：没有可拖动的时间轴，进度区改显示 LIVE 徽标
+    readonly property bool liveStream: root.player.snapshot.live === true
+    // 收藏按钮：对照宿主 PlaybackLibraryActions::favoriteEnabled/favoriteText——
+    // 曲目不支持收藏、读取/保存进行中一律禁用，文案随状态变化。favoriteKnown
+    // 为 false 是「尚未得知」而非确认未收藏，不能读作未收藏态
+    readonly property var favorite: PlaybackStatus.favoriteState(root.player.snapshot)
+    readonly property string favoriteLabel: {
+        switch (root.favorite.kind) {
+        case "unavailable":
+            return qsTr("此曲目不支持收藏");
+        case "loading":
+            return qsTr("正在读取收藏状态");
+        case "saving":
+            return qsTr("正在保存收藏状态");
+        case "error":
+            return root.player.snapshot.favoriteError;
+        default:
+            return root.favorite.known ? (root.player.snapshot.favorite ? qsTr("取消收藏") : qsTr("收藏")) : qsTr("收藏状态未知");
+        }
+    }
+    // 高潮标记（SDK player.climax，与宿主进度条同源）：行含 start/end 0..1
+    // 比例。模型只以 changed 信号通知（同数量也刷新），读出后交纯函数规整
+    readonly property var climaxModel: root.player.climax
+    property var climaxTicks: []
+    function syncClimaxTicks(): void {
+        const model = root.climaxModel;
+        const rows = [];
+        if (model) {
+            for (let i = 0; i < model.count; ++i)
+                rows.push(model.row(i));
+        }
+        root.climaxTicks = PlaybackStatus.climaxTicks(rows);
+    }
+    onClimaxModelChanged: root.syncClimaxTicks()
 
     function num(value: var, fallback: real, min: real, max: real): real {
         const parsed = Number(value);
@@ -408,8 +445,15 @@ Item {
                 root.pageMotion.finish();
         }
     }
+    Connections {
+        target: root.climaxModel
+        function onChanged(): void {
+            root.syncClimaxTicks();
+        }
+    }
     Component.onCompleted: {
         root.findPageMotion();
+        root.syncClimaxTicks();
         const read = root.plugin.settings.read('lyrics');
         const applyRead = () => {
             if (read.state === EchoPluginOperation.Succeeded)
@@ -434,6 +478,26 @@ Item {
         });
         if (root.coverUrl.length > 0)
             coverSampler.loadImage(root.coverUrl);
+    }
+
+    // 音质弹层开关（见下方 qualityOwner 注）：优先走宿主共享 owner 的
+    // toggle——同目标再次触发即关闭、切换目标保持打开；已发布的 0.1.12 没有
+    // 该方法，回退为同义实现。回退分支必须看 visible 而不是 opened：弹层开着
+    // 时按下徽标属于弹层外按压，Qt 先据此收起（opened 随即变 false、退出过渡
+    // 期间 visible 仍为 true），随后的 clicked 若读 opened 会把弹层重新打开
+    function toggleQualityPopup(): void {
+        const properties = {
+            "anchorItem": qualityBadge
+        };
+        if (typeof qualityOwner.toggle === "function") {
+            qualityOwner.toggle(properties);
+            return;
+        }
+        const surface = qualityOwner.item;
+        if (surface && surface.visible)
+            qualityOwner.close();
+        else
+            qualityOwner.open(properties);
     }
 
     // 无封面时的基础底色，与宿主封面占位观感一致
@@ -804,9 +868,10 @@ Item {
                         spacing: 8
 
                         AmActionButton {
+                            // 状态未知时宿主未给出结论，同宿主一律按未填充显示
                             glyph: root.player.snapshot.favorite ? "heart-filled" : "heart"
-                            label: qsTr("收藏")
-                            enabled: root.page.active && root.player.hasTrack
+                            label: root.favoriteLabel
+                            enabled: root.page.active && root.player.hasTrack && root.favorite.enabled
                             onClicked: root.page.command("favorite", {
                                 "revision": root.player.revision
                             })
@@ -902,6 +967,8 @@ Item {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         height: 12
+                        // 直播流没有可拖动时间轴（同宿主 PlaybackProgress）
+                        visible: !root.liveStream
 
                         Rectangle {
                             id: bar
@@ -911,6 +978,23 @@ Item {
                             height: progressSection.barHeight
                             radius: height / 2
                             color: "#33ffffff"
+                        }
+                        // 高潮标记：落在轨道底色之上、已播填充之下（同宿主
+                        // EchoSlider——标记位于已播区间之下）；几何对照宿主，
+                        // 起止各一枚 2×6px 圆角短竖线，强调色 65%（宿主深色档）
+                        Repeater {
+                            model: root.climaxTicks
+
+                            delegate: Rectangle {
+                                required property real modelData
+
+                                x: modelData * track.width - 1
+                                y: track.height / 2 - 3
+                                width: 2
+                                height: 6
+                                radius: 1
+                                color: Qt.alpha(root.am.accent, 0.65)
+                            }
                         }
                         Rectangle {
                             id: fill
@@ -928,7 +1012,9 @@ Item {
                         anchors.margins: -8
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        enabled: root.page.active && root.player.hasTrack && progressSection.durationMs > 0
+                        visible: !root.liveStream
+                        // 不可定位的源（宿主 seekable 为 false）不提供拖动
+                        enabled: !root.liveStream && root.page.active && root.player.hasTrack && progressSection.durationMs > 0 && root.player.snapshot.seekable !== false
                         onContainsMouseChanged: {
                             // 重新进入时打断弹簧：Behavior 从当前高度过渡到悬停态（旧版冻结 --fill-h）
                             if (containsMouse)
@@ -968,12 +1054,46 @@ Item {
                             progressSection.springSettle();
                         }
                     }
+                    // 悬停/拖动预览（对照宿主 PlaybackProgress 的滑块提示）：
+                    // 「目标时间 / 总时长」，该时间点有歌词时再追加一行歌词预览。
+                    // 锚点沿轨道跟随指针，拖动时跟随拖动目标；预览不动播放时钟
+                    EchoToolTip {
+                        id: seekTip
+                        parent: track
+                        delay: 0
+                        dismissOnPress: false
+                        horizontalAlignment: Text.AlignHCenter
+                        requestedVisible: (progressArea.containsMouse || progressSection.dragging) && progressArea.enabled
+                        // 悬停坐标取自 MouseArea 自身（hoverEnabled）：拖动期间以闩住的
+                        // 拖动目标为准，不读指针
+                        readonly property real previewFraction: progressSection.dragging ? progressSection.dragFraction : progressArea.fractionAt(progressArea.mouseX)
+                        readonly property real previewMs: previewFraction * progressSection.durationMs
+                        property string lyricPreview: ""
+                        function updateLyrics(): void {
+                            lyricPreview = requestedVisible ? lyrics.previewTextAt(Math.round(previewMs)) : "";
+                        }
+                        onPreviewMsChanged: updateLyrics()
+                        onRequestedVisibleChanged: updateLyrics()
+                        text: root.formatTime(previewMs) + " / " + root.formatTime(progressSection.durationMs) + (lyricPreview.length ? "\n" + lyricPreview : "")
+                        anchorPosition: previewFraction
+                    }
+                    // 歌词晚到/切换时仍在悬停，同步刷新预览片段。与宿主同构作
+                    // 兄弟项：EchoToolTip 是 QtObject，没有可承载子对象的默认属性
+                    Connections {
+                        target: seekTip.requestedVisible ? lyrics : null
+
+                        function onLyricsChanged(): void {
+                            seekTip.updateLyrics();
+                        }
+                    }
                     RowLayout {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.top: track.bottom
                         anchors.topMargin: 14
                         spacing: 8
+                        // 直播流不显示位置/时长（同宿主：时间行与滑块一并让位给徽标）
+                        visible: !root.liveStream
 
                         Label {
                             text: root.formatTime(progressSection.dragging || progressSection.seekPending ? progressSection.shownFraction * progressSection.durationMs : root.player.positionMs)
@@ -1004,102 +1124,121 @@ Item {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: qualityPopup.opened ? qualityPopup.close() : qualityPopup.open()
+                                    onClicked: root.toggleQualityPopup()
                                 }
                             }
                             // 音质弹层：视觉与交互对照宿主 PlaybackOptionsPopup 的
                             // quality 行（EchoFloatingSurface 玻璃面板、mutedSurface
                             // 选中底、EchoTag 彩色徽标、check 勾选），锚定徽标上方
                             // 居中（旧插件 .amms-quality-popup 同方向）。选择即切换
-                            // page.command('quality') 并收起（旧插件 selectQuality 语义）
-                            EchoAnchoredPopup {
-                                id: qualityPopup
-                                anchorItem: qualityBadge
-                                preferredWidth: 208
-                                maximumHeight: 420
-                                preferAbove: true
-                                alignEnd: false
-                                showArrow: false
-                                sideOffset: 8
-                                padding: 6
-                                implicitHeight: qualityContents.implicitHeight + topPadding + bottomPadding
-                                onOpened: qualityScroll.contentY = 0
-                                contentItem: Flickable {
-                                    id: qualityScroll
-                                    clip: true
-                                    contentWidth: width
-                                    contentHeight: qualityContents.implicitHeight
-                                    boundsBehavior: Flickable.StopAtBounds
-                                    flickableDirection: Flickable.VerticalFlick
-                                    ScrollBar.vertical: EchoPopupScrollBar {
-                                        surface: qualityPopup
-                                        view: qualityScroll
-                                        resourceActive: qualityPopup.visible
-                                    }
-                                    ColumnLayout {
-                                        id: qualityContents
-                                        width: qualityScroll.width
-                                        spacing: 0
-                                        Repeater {
-                                            model: root.qualityModel
-                                            delegate: EchoActionButton {
-                                                id: option
-                                                required property var modelData
-                                                // 选中态 = 生效音质（同宿主 effectiveQuality 比对；
-                                                // 播放云盘时 effectiveQuality='cloud'，目录档全不选）
-                                                readonly property bool selected: root.quality === option.modelData.value
-                                                Layout.fillWidth: true
-                                                implicitHeight: 36
-                                                padding: 0
-                                                leftPadding: 10
-                                                rightPadding: 10
-                                                hoverEnabled: true
-                                                background: Rectangle {
-                                                    radius: Theme.controlRadius
-                                                    color: option.selected ? Theme.floating.mutedSurface : option.hovered ? Theme.floating.hover : "transparent"
-                                                }
-                                                contentItem: RowLayout {
-                                                    spacing: 8
-                                                    EchoTextTagRow {
+                            // page.command('quality') 并收起（旧插件 selectQuality 语义）。
+                            // 承载走宿主共享弹窗约定（docs/appearance.md「共享弹窗触发」）：
+                            // EchoPopupLoader 只持有配方，首次打开才实例化，关闭过渡结束后
+                            // 释放整棵 QObject 树；播放页收起或窗口隐藏时随 hostAlive 自动
+                            // 关闭。开关入口见 root.toggleQualityPopup()
+                            EchoPopupLoader {
+                                id: qualityOwner
+                                hostItem: root
+                                sourceComponent: Component {
+                                    EchoAnchoredPopup {
+                                        id: qualityPopup
+                                        anchorItem: qualityBadge
+                                        preferredWidth: 208
+                                        maximumHeight: 420
+                                        preferAbove: true
+                                        alignEnd: false
+                                        showArrow: false
+                                        sideOffset: 8
+                                        padding: 6
+                                        implicitHeight: qualityContents.implicitHeight + topPadding + bottomPadding
+                                        onOpened: qualityScroll.contentY = 0
+                                        // 徽标隐去（直播流、无音质标签）后弹层失去锚点，随之收起
+                                        Connections {
+                                            target: qualityBadge
+
+                                            function onVisibleChanged(): void {
+                                                if (!qualityBadge.visible)
+                                                    qualityOwner.close();
+                                            }
+                                        }
+                                        contentItem: Flickable {
+                                            id: qualityScroll
+                                            clip: true
+                                            contentWidth: width
+                                            contentHeight: qualityContents.implicitHeight
+                                            boundsBehavior: Flickable.StopAtBounds
+                                            flickableDirection: Flickable.VerticalFlick
+                                            ScrollBar.vertical: EchoPopupScrollBar {
+                                                surface: qualityPopup
+                                                view: qualityScroll
+                                                resourceActive: qualityPopup.visible
+                                            }
+                                            ColumnLayout {
+                                                id: qualityContents
+                                                width: qualityScroll.width
+                                                spacing: 0
+                                                Repeater {
+                                                    model: root.qualityModel
+                                                    delegate: EchoActionButton {
+                                                        id: option
+                                                        required property var modelData
+                                                        // 选中态 = 生效音质（同宿主 effectiveQuality 比对；
+                                                        // 播放云盘时 effectiveQuality='cloud'，目录档全不选）
+                                                        readonly property bool selected: root.quality === option.modelData.value
                                                         Layout.fillWidth: true
-                                                        Layout.minimumWidth: 0
-                                                        text: option.modelData.label
-                                                        font: Theme.font(13, Theme.semiboldWeight)
-                                                        lineHeight: 20
-                                                        color: option.selected ? Theme.floating.accentText : Theme.floating.text
-                                                    }
-                                                    EchoTag {
-                                                        Layout.fillWidth: false
-                                                        Layout.fillHeight: false
-                                                        Layout.minimumWidth: Math.ceil(implicitWidth)
-                                                        Layout.maximumWidth: Math.ceil(implicitWidth)
-                                                        Layout.alignment: Qt.AlignVCenter
-                                                        colors: Theme.floating
-                                                        text: option.modelData.tag
-                                                        tone: EchoTag.Custom
-                                                        customTone: option.modelData.color
-                                                    }
-                                                    EchoIcon {
-                                                        Layout.fillWidth: false
-                                                        Layout.fillHeight: false
-                                                        name: "check"
-                                                        opacity: option.selected ? 1 : 0
-                                                        Layout.preferredWidth: 14
-                                                        Layout.minimumWidth: 14
-                                                        Layout.maximumWidth: 14
-                                                        Layout.preferredHeight: 14
-                                                        Layout.minimumHeight: 14
-                                                        Layout.maximumHeight: 14
-                                                        color: Theme.floating.accentText
+                                                        implicitHeight: 36
+                                                        padding: 0
+                                                        leftPadding: 10
+                                                        rightPadding: 10
+                                                        hoverEnabled: true
+                                                        background: Rectangle {
+                                                            radius: Theme.controlRadius
+                                                            color: option.selected ? Theme.floating.mutedSurface : option.hovered ? Theme.floating.hover : "transparent"
+                                                        }
+                                                        contentItem: RowLayout {
+                                                            spacing: 8
+                                                            EchoTextTagRow {
+                                                                Layout.fillWidth: true
+                                                                Layout.minimumWidth: 0
+                                                                text: option.modelData.label
+                                                                font: Theme.font(13, Theme.semiboldWeight)
+                                                                lineHeight: 20
+                                                                color: option.selected ? Theme.floating.accentText : Theme.floating.text
+                                                            }
+                                                            EchoTag {
+                                                                Layout.fillWidth: false
+                                                                Layout.fillHeight: false
+                                                                Layout.minimumWidth: Math.ceil(implicitWidth)
+                                                                Layout.maximumWidth: Math.ceil(implicitWidth)
+                                                                Layout.alignment: Qt.AlignVCenter
+                                                                colors: Theme.floating
+                                                                text: option.modelData.tag
+                                                                tone: EchoTag.Custom
+                                                                customTone: option.modelData.color
+                                                            }
+                                                            EchoIcon {
+                                                                Layout.fillWidth: false
+                                                                Layout.fillHeight: false
+                                                                name: "check"
+                                                                opacity: option.selected ? 1 : 0
+                                                                Layout.preferredWidth: 14
+                                                                Layout.minimumWidth: 14
+                                                                Layout.maximumWidth: 14
+                                                                Layout.preferredHeight: 14
+                                                                Layout.minimumHeight: 14
+                                                                Layout.maximumHeight: 14
+                                                                color: Theme.floating.accentText
+                                                            }
+                                                        }
+                                                        onClicked: {
+                                                            root.page.command("quality", {
+                                                                "value": option.modelData.value
+                                                            });
+                                                            qualityPopup.close();
+                                                        }
+                                                        Accessible.name: option.modelData.label
                                                     }
                                                 }
-                                                onClicked: {
-                                                    root.page.command("quality", {
-                                                        "value": option.modelData.value
-                                                    });
-                                                    qualityPopup.close();
-                                                }
-                                                Accessible.name: option.modelData.label
                                             }
                                         }
                                     }
@@ -1111,6 +1250,12 @@ Item {
                             font: Theme.font(12, Theme.mediumWeight)
                             color: "#80ffffff"
                         }
+                    }
+                    // 直播流：时间轴与时间行一并让位给 LIVE 徽标（同宿主
+                    // PlaybackProgress 的 live 分支，徽标在原滑板位置居中）
+                    AmLiveStatus {
+                        anchors.centerIn: parent
+                        visible: root.liveStream
                     }
                 }
 
@@ -1203,6 +1348,7 @@ Item {
         LyricFlow {
             id: lyrics
             page: root.page
+            plugin: root.plugin
             anchors.fill: parent
             fontSize: root.lyricFontSize
             baseFont: root.lyricFont
@@ -1258,6 +1404,101 @@ Item {
                 height: 18
                 name: actionButton.glyph
                 color: "#ccffffff"
+            }
+        }
+    }
+
+    // 直播徽标（对照宿主 PlaybackLiveStatus；该组件需要 PlaybackService，插件
+    // 拿不到，按同一视觉与状态口径自绘）：已播放时长 + LIVE + 状态点。
+    // 状态色：异常红 / 缓冲黄 / 正常绿；暂停时 LIVE 与状态点压暗、脉冲停演
+    component AmLiveStatus: Item {
+        id: live
+
+        readonly property string status: PlaybackStatus.liveStatus(root.player.snapshot)
+        readonly property bool idle: status === "normal" && !root.player.playing
+        readonly property color statusColor: status === "error" ? "#ef4444" : status === "buffering" ? "#eab308" : "#22c55e"
+        readonly property string statusText: status === "error" ? qsTr("播放异常") : status === "buffering" ? qsTr("正在缓冲") : idle ? qsTr("已暂停") : qsTr("正常播放")
+        // 状态点脉冲值：独立持有，不动状态点自身的 opacity 绑定
+        property real pulseValue: 1
+
+        implicitWidth: liveRow.implicitWidth
+        implicitHeight: Math.max(16, liveRow.implicitHeight)
+        Accessible.role: Accessible.StaticText
+        Accessible.name: qsTr("直播状态：%1").arg(statusText)
+
+        HoverHandler {
+            id: liveHover
+        }
+        EchoToolTip {
+            parent: live
+            requestedVisible: liveHover.hovered
+            text: qsTr("直播 · %1").arg(live.statusText)
+        }
+        RowLayout {
+            id: liveRow
+            anchors.centerIn: parent
+            // 三格等高（同宿主），避免嵌套布局各自取整导致基线不齐
+            height: parent.height
+            spacing: 6
+
+            Label {
+                text: root.formatTime(root.player.positionMs)
+                font: Theme.font(12, Theme.mediumWeight)
+                lineHeightMode: Text.FixedHeight
+                lineHeight: font.pixelSize * 1.5
+                verticalAlignment: Text.AlignVCenter
+                color: root.am.secondaryText
+                Layout.fillHeight: true
+                Layout.rightMargin: 2
+            }
+            Label {
+                text: "LIVE"
+                font: Theme.spacedFont(12, Theme.semiboldWeight, 0.6)
+                lineHeightMode: Text.FixedHeight
+                lineHeight: font.pixelSize * 1.5
+                verticalAlignment: Text.AlignVCenter
+                color: live.statusColor
+                opacity: live.idle ? 0.45 : 1
+                Layout.fillHeight: true
+            }
+            Item {
+                implicitWidth: 6
+                implicitHeight: 6
+                Layout.fillHeight: true
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 6
+                    height: 6
+                    radius: 3
+                    color: live.statusColor
+                    opacity: live.idle ? 0.35 : pulse.running ? live.pulseValue : 1
+                }
+            }
+        }
+        // 脉冲随宿主「减少动态效果」停演，异常态常亮（同宿主口径）；徽标隐去
+        // 时不占动画节拍
+        SequentialAnimation {
+            id: pulse
+            running: live.visible && !live.idle && live.status !== "error" && root.motion
+            loops: Animation.Infinite
+
+            NumberAnimation {
+                target: live
+                property: "pulseValue"
+                from: 1
+                to: live.status === "buffering" ? 0.3 : 0.45
+                duration: live.status === "buffering" ? 500 : 1200
+                easing.type: Easing.BezierSpline
+                easing.bezierCurve: [0.42, 0, 0.58, 1, 1, 1]
+            }
+            NumberAnimation {
+                target: live
+                property: "pulseValue"
+                to: 1
+                duration: live.status === "buffering" ? 500 : 1200
+                easing.type: Easing.BezierSpline
+                easing.bezierCurve: [0.42, 0, 0.58, 1, 1, 1]
             }
         }
     }
