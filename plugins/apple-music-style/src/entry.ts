@@ -9,6 +9,9 @@ export function activate(ctx: EchoPluginContext) {
     title: 'Apple Music Style',
     description: '双栏布局：左侧封面与播放控制，右侧插件自绘的 AMLL 风格逐字歌词。',
     component: 'qml/Skin.qml',
+    // 宿主 ≥ 支持 ui.lyricsPage.hostBackground 时在正文下方继续绘制它自己的播放页背景；
+    // 皮肤根项保持透明，是否露出由 followHostBackground 设置决定（旧宿主忽略）
+    keepsHostBackground: true,
     titlebar: 'host',
     tools: 'host',
     preview: 'preview.jpg',

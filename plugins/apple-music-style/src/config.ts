@@ -6,6 +6,7 @@ export interface SkinSettings {
   enableSpring: boolean;
   fadeWidth: number;
   alignPosition: number;
+  followHostBackground: boolean;
 }
 
 export const SKIN_ID = 'apple-music';
@@ -22,6 +23,9 @@ export const DEFAULT_SETTINGS: SkinSettings = {
   // 设置面板可调回 0..100 全域
   fadeWidth: 30,
   alignPosition: 35,
+  // 默认关闭：沿用皮肤自绘的封面取色底。开启需宿主支持
+  // ui.lyricsPage.hostBackground（旧宿主忽略，观感不变）
+  followHostBackground: false,
 };
 
 const NUMBER_SETTINGS: Record<string, [number, number]> = {
@@ -31,7 +35,7 @@ const NUMBER_SETTINGS: Record<string, [number, number]> = {
   alignPosition: [0, 100],
 };
 
-const BOOLEAN_SETTINGS = ['enableBlur', 'enableScale', 'enableSpring'];
+const BOOLEAN_SETTINGS = ['enableBlur', 'enableScale', 'enableSpring', 'followHostBackground'];
 
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -72,6 +76,7 @@ export function normalizeSettings(value: unknown): SkinSettings {
     enableSpring: source.enableSpring !== false,
     fadeWidth: clamp(number('fadeWidth', DEFAULT_SETTINGS.fadeWidth), 0, 100),
     alignPosition: clamp(number('alignPosition', DEFAULT_SETTINGS.alignPosition), 0, 100),
+    followHostBackground: source.followHostBackground === true,
   };
 }
 

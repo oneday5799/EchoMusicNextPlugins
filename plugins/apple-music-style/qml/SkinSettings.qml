@@ -88,6 +88,34 @@ ColumnLayout {
 
     spacing: 14
 
+    RowLayout {
+        Layout.fillWidth: true
+        spacing: 14
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 4
+
+            Label {
+                text: qsTr("跟随宿主背景")
+                font: Theme.font(13, 700)
+                color: Theme.floating.text
+            }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("开启后皮肤背景跟随宿主设置。")
+                font: Theme.font(12, Theme.regularWeight)
+                color: Theme.floating.secondaryText
+                wrapMode: Text.Wrap
+            }
+        }
+        EchoSwitch {
+            checked: settingsRoot.configuration.values.followHostBackground === true
+            Accessible.name: qsTr("跟随宿主背景")
+            onToggled: settingsRoot.patch("followHostBackground", checked)
+        }
+    }
+
     // 增强对比度设置已移除（2026-11-15）：多种实现方案均无法达到预期观感，
     // AMLL 基线的明暗比本身已足够
     RowLayout {

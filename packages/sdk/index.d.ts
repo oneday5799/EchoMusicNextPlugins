@@ -538,6 +538,9 @@ declare module 'echo:plugin-sdk' {
     component: string;
     titlebar?: 'host' | 'none';
     tools?: 'host' | 'none';
+    /** Keep the host background behind transparent skin content. Defaults to false.
+     * Declare ui.lyricsPage.hostBackground when the skin depends on it. */
+    keepsHostBackground?: boolean;
     settingsComponent?: string;
     defaults?: Record<string, JsonValue>;
     validate?: (values: Record<string, JsonValue>) => boolean | { errors?: string[] };
@@ -3103,6 +3106,50 @@ declare module 'echo:plugin-sdk' {
     readonly changed: QtSignal;
     readonly closed: QtSignal;
     close(): void;
+  }
+  export interface EchoPluginTouchpadStatus {
+    readonly declared: boolean;
+    readonly supported: boolean;
+    readonly devicePresent: boolean;
+    readonly available: boolean;
+    readonly reading: boolean;
+    readonly reason: string;
+  }
+  export interface EchoPluginTouchpadContact {
+    readonly id: number;
+    readonly x: number;
+    readonly y: number;
+    readonly tip: boolean;
+    readonly confident: boolean;
+  }
+  export interface EchoPluginTouchpadFrame {
+    readonly contacts: readonly EchoPluginTouchpadContact[];
+    readonly widthMm?: number;
+    readonly heightMm?: number;
+  }
+  /** Incremental movement in pad fractions (positive right/down) and distance ratio. */
+  export interface EchoPluginTouchpadGesture {
+    readonly phase: 'begin' | 'update' | 'end' | 'cancel';
+    readonly dx: number;
+    readonly dy: number;
+    readonly scale: number;
+  }
+  export interface TouchpadSubscriptionOptions {
+    onError?: (message: string) => void;
+  }
+  export interface EchoPluginTouchpad {
+    getStatus(): EchoPluginTouchpadStatus;
+    subscribeGesture(
+      callback: (gesture: EchoPluginTouchpadGesture) => void | Promise<void>,
+      options?: TouchpadSubscriptionOptions,
+    ): EchoPluginRegistration | null;
+    subscribe(
+      callback: (frame: EchoPluginTouchpadFrame) => void | Promise<void>,
+      options?: TouchpadSubscriptionOptions,
+    ): EchoPluginRegistration | null;
+  }
+  export interface EchoPluginInput {
+    readonly touchpad: EchoPluginTouchpad;
   }
   export interface EchoPluginClipboard {
     /** Requires clipboardRead. Rejects text above 1 MiB UTF-8 without truncation. */
@@ -6287,6 +6334,7 @@ declare module 'echo:plugin-sdk' {
     refresh(): EchoPluginOperation<AppIconSnapshot>;
   }
   export interface EchoPluginContext {
+    readonly input: EchoPluginInput;
     readonly clipboard: EchoPluginClipboard;
     readonly sharing: EchoPluginSharing;
     readonly assets: EchoPluginAssets;

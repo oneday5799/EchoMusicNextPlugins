@@ -40,8 +40,6 @@ Item {
     property color unplayedColor: Qt.rgba(1, 1, 1, 0.15)
     // 背景均色估计（Skin 复刻宿主模糊封面合成链算出）：扫掠切片色注入背景项
     property color backdropColor: "#000000"
-    // v10 逐像素背景估计（Skin.backdropSample）；null 时行视图回退均色
-    property var backdropSampler: null
     // 0..1，歌词对齐高度比例（AMLL alignPosition，默认 0.35）
     property real focusPosition: 0.35
     // 0..1，软边宽度系数（AMLL wordFadeWidth 默认 0.5；本皮肤默认 0.3——
@@ -133,10 +131,31 @@ Item {
             core.setPageVisible(false);
         }
     }
-    onWidthChanged: if (core)
-        core.setSize(width, height)
-    onHeightChanged: if (core)
-        core.setSize(width, height)
+    // 拖窗期间的排版冻结：宿主在行宽变化时整行重排并重烘焙字形，resize 每步
+    // 都要付一次全量重排（实测 paint 峰值 285ms/步）。松手 150ms 后一次性
+    // 补上最终尺寸，拖动期间排版保持不动
+    property bool resizing: false
+    // 冻结期内到达的重建请求（见 scheduleRebuild）
+    property bool rebuildPending: false
+    onWidthChanged: flow.deferSize()
+    onHeightChanged: flow.deferSize()
+    Timer {
+        id: resizeSettle
+        interval: 150
+        onTriggered: {
+            flow.resizing = false;
+            if (flow.core)
+                flow.core.setSize(flow.width, flow.height);
+            if (flow.rebuildPending) {
+                flow.rebuildPending = false;
+                flow.scheduleRebuild();
+            }
+        }
+    }
+    function deferSize(): void {
+        resizing = true;
+        resizeSettle.restart();
+    }
     onFontSizeChanged: flow.syncConfig()
     onFocusPositionChanged: flow.syncConfig()
     onWordFadeChanged: flow.syncConfig()
@@ -310,6 +329,13 @@ Item {
     // 会让整页行视图（及其字形塑形）反复销毁重建。统一推迟到下一轮事件
     // 循环，同一轮内的多次信号合并为一次
     function scheduleRebuild(): void {
+        // 拖窗期间不重建：宿主歌词模型在尺寸变化中会被重新激活并连续重置
+        // （实测一次真机拖拽内两轮 static↔scrollable 翻转，每轮 50–86ms 外加
+        // 入场 reveal），冻结期把请求记账，落定时一次性补做
+        if (resizing) {
+            rebuildPending = true;
+            return;
+        }
         rebuildTimer.restart();
     }
     // 未同步歌词的静态列快照。保留 filtered 行（占位：行高 0 且不可见），
@@ -489,9 +515,27 @@ Item {
     readonly property bool gpuActive: lyricView.gpuEnabled
     AmlLyricView {
         id: lyricView
-        anchors.fill: parent
+        x: 0
+        y: 0
         flow: flow
         plugin: flow.plugin
+    }
+    // 拖窗期间冻结整块歌词视口：行宽随父变化会让宿主整行重排并重烘焙字形，
+    // 每个 WM_SIZE 付一次就是拖动掉帧（实测 paint 峰值 ~300ms/步）。Binding
+    // 停用期间尺寸保持不动，松手 150ms 后一次性跟上
+    Binding {
+        target: lyricView
+        property: "width"
+        value: flow.width
+        when: !flow.resizing
+        restoreMode: Binding.RestoreNone
+    }
+    Binding {
+        target: lyricView
+        property: "height"
+        value: flow.height
+        when: !flow.resizing
+        restoreMode: Binding.RestoreNone
     }
     Label {
         anchors.centerIn: parent

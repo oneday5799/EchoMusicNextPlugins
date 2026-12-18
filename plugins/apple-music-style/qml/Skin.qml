@@ -41,8 +41,8 @@ Item {
     // 云盘项同宿主置顶）。宿主未向插件公开逐曲可用性（enabled/reason/文件大小）
     // 与云盘命中信息，因此弹层无禁用态、CLD 恒显示（无云盘文件时宿主 setQuality
     // 静默忽略）。viper 三档随宿主「蝰蛇音质」开关过滤（playback 域
-    // viperQualityEnabled，白名单键；与 backgroundRhythm 同用 settings.host
-    // 授权，无新增授权流程；授权被拒时不过滤）。切换走 page.command('quality')
+    // viperQualityEnabled，白名单键；settings.host 授权，无新增授权流程；
+    // 授权被拒时不过滤）。切换走 page.command('quality')
     // ——宿主白名单命令，无需 capability
     // 弹层 viper 档过滤开关（Component.onCompleted 经 settings.read('playback')
     // 与 observe 写入，默认开启兜底）
@@ -89,7 +89,7 @@ Item {
             "color": "#7C3AED"
         }]
     // 绑定内箭头在此安全：filter 在求值期同步执行完，箭头不外逃成延迟回调
-    //（V4 不做组件作用域捕获的坑只伤后者，见 AmlGroupView.__backdropAt 注）
+    //（V4 对绑定内箭头不做组件作用域捕获，只有引用组件属性/外部作用域才会踩坑）
     readonly property var qualityModel: root.qualityCatalog.filter(entry => root.viperEnabled || !entry.value.startsWith("viper_"))
 
     // ===== 宿主快照派生状态（推导在 playback-status.mjs，Node 可单测）=====
@@ -189,7 +189,10 @@ Item {
             // 默认 30：AMLL wordFadeWidth 0.5 收窄至 0.3（慢音节尾字宽灰带，
             // 2026-11-16 用户确认；与 src/config.ts DEFAULT_SETTINGS 同步）
             "fadeWidth": root.num(root.configuration.values.fadeWidth, 30, 0, 100),
-            "alignPosition": root.num(root.configuration.values.alignPosition, 35, 0, 100)
+            "alignPosition": root.num(root.configuration.values.alignPosition, 35, 0, 100),
+            // 开启后皮肤不画自己的底色，露出宿主在正文下方绘制的播放页背景
+            // （需宿主支持 ui.lyricsPage.hostBackground，旧宿主该注册参数被忽略，观感不变）
+            "followHostBackground": root.configuration.values.followHostBackground === true
         })
 
     // Apple Music 观感固定为深色封面背景上的白色文字，不随主题翻转
@@ -204,8 +207,17 @@ Item {
         accentText: "#ffffff"
     }
 
-    // 旧版 AMLL 字号：clamp(24px, 4.2vh × 缩放, 52px)，vh 取整个页面高度
-    readonly property real lyricFontSize: Math.min(52, Math.max(24, root.height * 0.042 * root.s.fontScale / 100))
+    // 旧版 AMLL 字号：clamp(24px, 4.2vh × 缩放, 52px)，vh 取整个页面高度。
+    // 拖窗期间冻结（见 LyricFlow.resizing）：字号随高度逐帧变会让宿主整行重排
+    // 并重烘焙字形，真机拖拽实测 200–500ms/步；松手 150ms 后一次性跟上
+    property real lyricFontSize: 30
+    Binding {
+        target: root
+        property: "lyricFontSize"
+        value: Math.min(52, Math.max(24, root.height * 0.042 * root.s.fontScale / 100))
+        when: !lyrics.resizing
+        restoreMode: Binding.RestoreNone
+    }
     // 字体必须经宿主 styledFont 构建：宿主引擎里对 QFont 属性读取的副本
     // 直接赋 pixelSize/weight 不生效，会静默回落到 13px/400 的宿主默认字号
     readonly property font lyricFont: Theme.store.styledFont(Theme.store.lyricBaseFont, Math.round(root.lyricFontSize), Math.round(root.s.fontWeight), 0, false, false)
@@ -215,11 +227,10 @@ Item {
     implicitWidth: 960
     implicitHeight: 640
 
-    // ===== 背景：直接复用宿主"封面歌词"模式的模糊封面背景 =====
-    // 渲染器即宿主 EchoMusic.Playback 的 PlaybackBlurredBackground（与内建
-    // 封面歌词页同一 fluid 着色器、同一封面交叉淡化管线）；包裹逻辑对照
-    // 宿主 PlaybackBackground：底色 lyricBackground(封面主色) 500ms 渐变、
-    // 磨砂/透明度材质、模糊未就绪或无封面时只显示底色四边形。
+    // ===== 背景：单层材质底色四边形（对照宿主 PlaybackBackground 的无场景态）=====
+    // 宿主的模糊封面场景由它自己的 PlaybackService 驱动，插件侧拿不到该类型
+    // （page.player 是 EchoPluginPlayer 包装），因此不复用其渲染器，只对照
+    // 包裹逻辑：底色 lyricBackground(封面主色) 500ms 渐变、磨砂/透明度材质。
     readonly property bool hostFrosted: Theme.store.windowFrosted
     readonly property real hostMaterialOpacity: 1 - Theme.store.transparency / 100
     readonly property color hostCoverColor: root.player.snapshot.coverColor ?? "#20242c"
@@ -253,27 +264,9 @@ Item {
                        root.hostDisplayedBaseColor.g * bo + g.g * (1 - bo),
                        root.hostDisplayedBaseColor.b * bo + g.b * (1 - bo), 1);
     }
-    // ===== 背景逐像素估计器（v10，直接抓宿主渲染结果）=====
-    // 可见背景 = 皮肤 bgLoader 里的宿主 PlaybackBlurredBackground 输出四边形
-    // （模糊封面网格 + 晕影 + ×0.5 压暗 + ×BO），以 alpha=BO 叠在皮肤渐变底
-    // #20242c→#12151b 上，故可见背景 = 四边形输出 + grad·(1−BO)。
-    // v9 曾在 JS 逐级复刻渲染链（grade→盒模糊→Coons 网格逆映射→晕影），其中
-    // 网格逆映射无法离线验证，采样落点偏移会把封面饱和色直接烘进切片墨色
-    // （所见"暗端取封面色"）。v10 不再复刻：grabToImage 直接抓宿主组件的
-    // 渲染结果并由 GPU 降到 48×24，Canvas 只做像素读回——模糊/网格/晕影/
-    // 压暗/换曲交叉淡化全部真实，复刻只剩一句渐变透出。LUT 只在抓取回调
-    // （异步、绑定外）写入，__sampleBg 纯读，poses 绑定求值期不再有属性
-    // 写入，绑定环随之消失。
+    // 封面均值纹理：background-preprocess + 盒模糊链的输出，供 coverAvgColor
+    // 取均值（渐变带切片色的背景项，见 backdropColor / AmlLineView.__sweepPoses）
     property var __blurTex: null
-    property var __bgLut: null
-    property bool __bgGrabDirty: true
-    property bool __bgFadeActive: false
-    property var __bgGrabResult: null
-    // 律动推进时相位持续变化，按 400ms 步进跟进重抓
-    readonly property bool __bgRhythmMoving: root.hostRhythmActive && root.player.playing
-    onWidthChanged: root.__scheduleBgGrab()
-    onHeightChanged: root.__scheduleBgGrab()
-    onHostMaterialOpacityChanged: root.__scheduleBgGrab()
 
     // background-preprocess 全链：grade（一次 8bit 钳制）+ 8 道盒模糊
     function __buildBlurChain(d) {
@@ -319,72 +312,6 @@ Item {
         }
         root.__blurTex = tex;
     }
-    // 抓取调度：脏标记 + 30ms 合并窗（封面/尺寸/透明度变化、换曲补抓）
-    function __scheduleBgGrab() {
-        root.__bgGrabDirty = true;
-        bgGrabKick.restart();
-    }
-    // 抓取宿主 bgLoader 的渲染结果（真实模糊封面合成）。ready 才抓（纹理链
-    // 就绪）；grabToImage 第二参数由 GPU 直接降到 48×24，结果由 Image 元素
-    // 中转读回像素（见 bgGrabImg/bgLutCanvas）。
-    // 两个踩坑记录：grab 结果 url 是 "itemgrabber:#N" 内存 scheme，
-    // Canvas.loadImage 不认（静默挂起），必须走 Image 元素（QQuickPixmap
-    // 支持该 scheme）；activeArtwork.texture 是不可见 live:false RGBA16F
-    // ShaderEffectSource，抓出全零，故抓可见的合成四边形本身——fluid 的
-    // ×0.5×BO 压暗与换曲交叉淡化已烘入，__fillBgLut 仅补渐变透出。
-    function __captureBg() {
-        const item = bgLoader.item;
-        if (!item || item.ready !== true || root.width <= 0 || root.height <= 0)
-            return;
-        item.grabToImage(function (result) {
-            if (!result)
-                return;
-            root.__bgGrabResult = result;
-        }, Qt.size(48, 24));
-    }
-    // 像素 → LUT：合成四边形抓取已含模糊/网格/晕影/压暗/淡化与抖动，
-    // 补渐变透出项 grad·(1−BO)（bg 四边形 alpha=BO，皮肤渐变底自下透出）。
-    function __fillBgLut(d) {
-        const LW = 48, LH = 24;
-        const lut = new Float32Array(LW * LH * 3);
-        const gw = 1 - root.hostMaterialOpacity;
-        for (let iy = 0; iy < LH; ++iy) {
-            const t = (iy + 0.5) / LH;
-            const gr = (32 + (18 - 32) * t) / 255, gg = (36 + (21 - 36) * t) / 255, gb = (44 + (27 - 44) * t) / 255;
-            for (let ix = 0; ix < LW; ++ix) {
-                const o = (iy * LW + ix) * 3, p = (iy * LW + ix) * 4;
-                lut[o] = d[p] / 255 + gr * gw;
-                lut[o + 1] = d[p + 1] / 255 + gg * gw;
-                lut[o + 2] = d[p + 2] / 255 + gb * gw;
-            }
-        }
-        root.__bgLut = lut;
-        root.__bgGrabDirty = false;
-    }
-    function __sampleBg(fx, fy) {
-        // 纯读：LUT 由抓取回调异步填写，绑定求值期不触发任何属性写入
-        const lut = root.__bgLut;
-        if (!lut)
-            return null;
-        const LW = 48, LH = 24;
-        const gx = Math.min(LW - 1.001, Math.max(0, fx * (LW - 1)));
-        const gy = Math.min(LH - 1.001, Math.max(0, fy * (LH - 1)));
-        const x0 = Math.floor(gx), y0 = Math.floor(gy);
-        const ax = gx - x0, ay = gy - y0, x1 = x0 + 1, y1 = y0 + 1;
-        const o00 = (y0 * LW + x0) * 3, o10 = (y0 * LW + x1) * 3, o01 = (y1 * LW + x0) * 3, o11 = (y1 * LW + x1) * 3;
-        return [(lut[o00] * (1 - ax) + lut[o10] * ax) * (1 - ay) + (lut[o01] * (1 - ax) + lut[o11] * ax) * ay,
-                (lut[o00 + 1] * (1 - ax) + lut[o10 + 1] * ax) * (1 - ay) + (lut[o01 + 1] * (1 - ax) + lut[o11 + 1] * ax) * ay,
-                (lut[o00 + 2] * (1 - ax) + lut[o10 + 2] * ax) * (1 - ay) + (lut[o01 + 2] * (1 - ax) + lut[o11 + 2] * ax) * ay];
-    }
-    // LyricFlow→AmlLineView 的每片背景项入口：条目坐标 → 皮肤分数 → LUT 采样
-    function backdropSample(item, x, y) {
-        const p = item.mapToItem(root, x, y);
-        return root.__sampleBg(p.x / Math.max(1, root.width), p.y / Math.max(1, root.height));
-    }
-    // 背景律动取宿主歌词设置 backgroundRhythm（settings.host 授权后经 read/observe 同步）
-    property bool hostRhythm: false
-    readonly property bool hostRhythmActive: root.hostBlurActive && root.hostRhythm && root.motion
-    property real hostPhase: 0
     // 宿主播放页开合动效源：PlaybackPageMotion.hostOpacity 与宿主 chrome 同曲线。
     // 皮肤全幅不透明，不跟随则退出过渡期间画面静止到弹层销毁，观感为无动画。
     // 经 objectName 在场景树定位宿主 motion（backdropScene → playbackPageMotion）；
@@ -454,16 +381,6 @@ Item {
     Component.onCompleted: {
         root.findPageMotion();
         root.syncClimaxTicks();
-        const read = root.plugin.settings.read('lyrics');
-        const applyRead = () => {
-            if (read.state === EchoPluginOperation.Succeeded)
-                root.hostRhythm = read.result.backgroundRhythm === true;
-        };
-        read.completed.connect(applyRead);
-        applyRead();
-        root.plugin.settings.observe('apple-music-style-background-rhythm', 'lyrics', values => {
-            root.hostRhythm = values.backgroundRhythm === true;
-        });
         // 弹层 viper 档过滤开关（宿主 playback.viperQualityEnabled；关闭时宿主
         // 弹层直接隐藏三档，此处同语义——隐藏而非禁用）
         const viperRead = root.plugin.settings.read('playback');
@@ -503,6 +420,7 @@ Item {
     // 无封面时的基础底色，与宿主封面占位观感一致
     Rectangle {
         anchors.fill: parent
+        visible: !root.s.followHostBackground
         gradient: Gradient {
             GradientStop {
                 position: 0
@@ -517,24 +435,11 @@ Item {
     // 与宿主一致：只显示一个最终背景四边形，避免叠加 alpha 累积
     Rectangle {
         anchors.fill: parent
-        visible: !(bgLoader.item && bgLoader.item.ready)
+        visible: !root.s.followHostBackground
         color: root.hostFrosted ? Qt.rgba(0, 0, 0, 0.55) : Theme.withAlpha(root.hostDisplayedBaseColor, root.hostMaterialOpacity)
     }
-    Loader {
-        id: bgLoader
-        anchors.fill: parent
-        active: root.hostBlurActive
-        sourceComponent: PlaybackBlurredBackground {
-            anchors.fill: parent
-            coverSource: root.player.coverUrl
-            rhythm: root.hostRhythmActive
-            phase: root.hostPhase
-            baseColor: root.hostDisplayedBaseColor
-            backgroundOpacity: root.hostMaterialOpacity
-        }
-    }
     // 封面采样：32×32 降采样 ≡ 宿主 Image sourceSize(32,32)，onPaint 里构建
-    // grade+盒模糊纹理（回退均色 backdropColor 的输入；LUT 走 bgLoader 实抓）
+    // grade+盒模糊纹理（回退均色 backdropColor 的输入）
     Canvas {
         id: coverSampler
         visible: false
@@ -544,10 +449,6 @@ Item {
         onSampleUrlChanged: {
             root.coverSampled = false;
             root.__blurTex = null;
-            root.__bgLut = null;
-            // 换曲交叉淡化（500ms）期间补抓，避免 LUT 停在旧封面/中途淡化态
-            root.__bgFadeActive = true;
-            bgFadeStop.restart();
             if (sampleUrl.length > 0)
                 loadImage(sampleUrl);
         }
@@ -560,7 +461,6 @@ Item {
             ctx.drawImage(coverSampler.sampleUrl, 0, 0, 32, 32);
             const d = ctx.getImageData(0, 0, 32, 32).data;
             root.__buildBlurChain(d);
-            root.__scheduleBgGrab();
             // 回退用全局均色：模糊纹理均值（已含 grade+模糊，语义同宿主合成）
             let r = 0, g = 0, b = 0;
             const tex = root.__blurTex;
@@ -574,88 +474,6 @@ Item {
             root.coverSampled = true;
         }
     }
-    // 背景抓取降采样画布：bgLoader 渲染结果 → 48×24 像素（LUT 数据源）
-    // 背景抓取读回：grab 结果（itemgrabber: 内存 scheme）由 Image 元素加载
-    // （Canvas.loadImage 不认该 scheme），就绪后触发降采样画布取像素填 LUT
-    Image {
-        id: bgGrabImg
-        visible: false
-        cache: false
-        source: root.__bgGrabResult ? root.__bgGrabResult.url : ""
-        onStatusChanged: {
-            if (bgGrabImg.status === Image.Ready)
-                bgLutCanvas.requestPaint();
-            else if (bgGrabImg.status === Image.Error)
-                console.warn('[bg-grab] Image 读回失败 ' + bgGrabImg.source);
-        }
-    }
-    Canvas {
-        id: bgLutCanvas
-        visible: false
-        width: 48
-        height: 24
-        onPaint: {
-            if (!root.__bgGrabResult || bgGrabImg.status !== Image.Ready)
-                return;
-            const ctx = bgLutCanvas.getContext('2d');
-            ctx.clearRect(0, 0, 48, 24);
-            try {
-                ctx.drawImage(bgGrabImg, 0, 0, 48, 24);
-                root.__fillBgLut(ctx.getImageData(0, 0, 48, 24).data);
-                root.__bgGrabResult = null;
-            } catch (e) {
-                // getImageData 一并守卫：此前只有 drawImage 在 try 内，读回
-                // 抛出会让本回调夭折——脏位未清、LUT 永不填充，切片永久回退
-                // 均色常量。保留 __bgGrabResult 供 pacer 下一拍重试
-                console.warn('[bg-grab] 读回异常: ' + e);
-            }
-        }
-    }
-    // 抓取节奏：30ms 合并窗处理突发失效；400ms 步进跟进律动相位与换曲淡化
-    Timer {
-        id: bgGrabKick
-        interval: 30
-        onTriggered: root.__captureBg()
-    }
-    Timer {
-        id: bgGrabPacer
-        // 心跳自愈：脏位/律动/换曲淡化期间 400ms 跟进，其余可见期每 1.5s
-        // 重抓一次（48×24 GPU 读回开销可忽略）。没有心跳时任何一次性链路
-        // 失败都会把错误内容定格到会话结束：pacer 以「脏位‖律动‖淡化」为
-        // 运行条件，若淡化窗内末次抓取读回失败，脏位虽留但淡化窗关闭且无
-        // 律动时定时器停摆，LUT 永久停在淡化中间态/旧封面——2026-11-15
-        // 实测长会话切片把陈旧估计烘进字迹（用户报「渐变带出现主题色」、
-        // 静止行行尾染成封面暖色），全新会话即恢复，与此结构洞吻合。
-        // 不再要求 !!__blurTex：LUT 抓的是宿主合成四边形，与皮肤自有模糊
-        // 链无关（coverSampler 失败不应连带禁掉逐像素估计）
-        interval: root.__bgGrabDirty || root.__bgRhythmMoving || root.__bgFadeActive ? 400 : 1500
-        onIntervalChanged: if (running)
-            restart()
-        repeat: true
-        running: root.visible && root.hostBlurActive
-        onTriggered: root.__captureBg()
-    }
-    // 换曲交叉淡化补抓窗口（500ms 淡化 + 余量）
-    Timer {
-        id: bgFadeStop
-        interval: 1200
-        onTriggered: root.__bgFadeActive = false
-    }
-    // 与宿主 PlaybackBackground 一致：律动相位按 30fps 上限推进
-    FrameAnimation {
-        running: root.hostRhythmActive && bgLoader.item && bgLoader.item.ready && root.player.playing && Theme.store.motionEnabled
-        property real accumulated: 0
-        onRunningChanged: accumulated = 0
-        onTriggered: {
-            accumulated += Math.min(frameTime, 0.1);
-            if (accumulated >= 1 / 30) {
-                const remainder = accumulated % (1 / 30);
-                root.hostPhase += accumulated - remainder;
-                accumulated = remainder;
-            }
-        }
-    }
-
     // ===== 左栏 =====
     Item {
         id: leftPanel
@@ -1359,8 +1177,6 @@ Item {
             unplayedColor: Qt.rgba(1, 1, 1, 0.15)
             // 背景均色估计：渐变带切片色注入背景项（消除带端明暗边界）
             backdropColor: root.backdropColor
-            // v10 逐像素背景估计器（null 时 AmlLineView 回退 backdropColor 均色）
-            backdropSampler: root.backdropSample
             focusPosition: root.s.alignPosition / 100
             wordFade: root.s.fadeWidth / 100
             blurEnabled: root.s.enableBlur

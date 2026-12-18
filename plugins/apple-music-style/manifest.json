@@ -11,13 +11,14 @@
   "kind": "qml-js",
   "entry": "entry.mjs",
   "requires": {
-    "hostVersion": ">=0.1.12",
+    "hostVersion": ">=0.1.16",
     "sdkVersion": ">=1.0.0 <2.0.0",
     "features": [
       "lifecycle",
       "operations",
       "commands",
       "ui.lyricsPage",
+      "ui.lyricsPage.hostBackground",
       "playback.context",
       "playback.climax",
       "ui.navigation",

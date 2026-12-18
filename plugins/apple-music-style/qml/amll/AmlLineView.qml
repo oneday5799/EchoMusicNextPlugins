@@ -71,10 +71,6 @@ Item {
     // 外观层，颜色须含背景贡献才与半透明未唱字无缝衔接（否则带尾暗端
     // 相对未唱字有 −bg(1−dimA) 的明暗边界）。
     property color backdropColor: "#000000"
-    // v10 逐位置背景估计（Skin.backdropSample 复刻整条背景渲染链）：入参
-    // (行局部 x, 行 y)，返回 [r,g,b] 0..1；null 时回退 backdropColor 均色。
-    // 背景在空间上大幅变化（封面映射+网格形变），均色无法锚定带端。
-    property var backdropAt: null
     // 行视口锚点（调用方按 4px 量化喂入）：雾色在烘焙时按行的当前屏幕位置
     // 采样背景，而 poses 绑定的其余依赖（timeMs/current）在纯滚动
     // 期间都不变——行被滚到新背景区域后雾色会停留在旧位置采的值上（手动
@@ -128,7 +124,7 @@ Item {
     // 单行行盒高度（__refreshGeometry 时随行数折算更新）
     property real rowHeight: em * 1.2
     // 绑定内箭头在此安全：求值期同步消费、箭头只引用自身参数（V4 对绑定内
-    // 箭头不做组件作用域捕获的坑只伤延迟回调，见 AmlGroupView.__backdropAt 注）
+    // 箭头不做组件作用域捕获，只有引用组件属性/外部作用域才会踩坑）
     readonly property bool hasWordTiming: words.some(w => Number(w.t1) !== Number(w.t0))
     // 宿主 LyricLine 的颜色模型：亮色随高亮量从未唱色渐入，
     // 暗色随高亮量提亮。系数 2 为对比度校准（AMLL 原式 ×(1+高亮量) 的暗端
@@ -812,17 +808,9 @@ Item {
                 const tau = tauLin * tauLin * (3 - 2 * tauLin);
                 if (tau <= 0.005)
                     break;      // 余下切片与暗基底同观感
-                // 每片自己的背景项：切片中心行局部 x（= clip 坐标系）取样；
-                // 带端与未唱字衔接的是该片所在位置的背景，而非整行均值
+                // 背景项 = 整行均色 backdropColor（切片不再逐位置取样：背景
+                // 估计器随宿主内部渲染器依赖一并移除，见 Skin.backdropColor）
                 let bgR = bgc.r, bgG = bgc.g, bgB = bgc.b;
-                if (line.backdropAt) {
-                    const bgS = line.backdropAt(li - rowPrefix + pitch * 0.5, y);
-                    if (bgS) {
-                        bgR = bgS[0];
-                        bgG = bgS[1];
-                        bgB = bgS[2];
-                    }
-                }
                 // 不透明外观：两端都锚定背景合成值——暗端 = 暗墨叠背景，亮端 =
                 // 亮墨叠背景（含 bg(1−brightA) 项）。宿主像素 = mix(dim,bright,p)
                 // 以逐像素 alpha 合成到真实背景；亮端缺背景项时高亮渐入/渐出

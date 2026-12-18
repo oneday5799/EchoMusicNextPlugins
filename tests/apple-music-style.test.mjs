@@ -25,6 +25,7 @@ test('skin settings defaults mirror the AMLL alignment default', () => {
     // 2026-11-16 用户确认的形态调校；设置面板 0..100 可调回）
     fadeWidth: 30,
     alignPosition: 35,
+    followHostBackground: false,
   });
 });
 
@@ -206,7 +207,7 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   const config = JSON.parse(await readFile(pluginRoot + 'plugin.config.json', 'utf8'));
   const manifest = JSON.parse(await readFile(pluginRoot + 'manifest.json', 'utf8'));
 
-  // 七项旧设置全部接线到渲染属性（enhanceContrast 已移除）
+  // 八项设置全部接线到渲染属性（enhanceContrast 已移除）
   for (const key of [
     'fontScale',
     'fontWeight',
@@ -215,8 +216,24 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     'enableSpring',
     'fadeWidth',
     'alignPosition',
+    'followHostBackground',
   ])
     assert.ok(skin.includes(`"${key}"`), `Skin.qml missing setting ${key}`);
+  // 跟随宿主背景：注册位恒为 true（宿主 AppearanceEntry.keepsHostBackground 是
+  // CONSTANT，运行时改不了），开关只在皮肤侧决定是否盖住宿主那一层
+  assert.ok(
+    entry.includes('keepsHostBackground: true'),
+    'registerSkin 必须声明 keepsHostBackground，否则宿主不保留背景层',
+  );
+  assert.equal(
+    (skin.match(/visible: !root\.s\.followHostBackground/g) || []).length,
+    2,
+    '皮肤两层底色矩形都要受开关门控（基础渐变底 + 最终材质四边形）',
+  );
+  assert.ok(
+    skinSettings.includes('patch("followHostBackground", checked)'),
+    '设置面板必须提供跟随宿主背景开关',
+  );
   assert.ok(skin.includes('LyricFlow {'), '右栏必须使用 AMLL 歌词流');
   assert.ok(skin.includes('sublineOpacity: 0.56'));
   assert.ok(!skin.includes('enhanceContrast'), '增强对比度设置已整体移除');
@@ -251,9 +268,13 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     '皮肤注册标题须为 Apple Music Style（换肤卡片与设置页头共用）',
   );
   assert.ok(!skin.includes('EchoPluginLyricsView'), '不再依赖宿主原生歌词视图');
-  // 播放页背景直接复用宿主“封面歌词”模式的渲染器与材质语义
-  assert.ok(skin.includes('import EchoMusic.Playback'), '背景必须导入宿主 Playback 模块');
-  assert.ok(skin.includes('PlaybackBlurredBackground'), '背景必须复用宿主模糊封面渲染器');
+  // 背景不得依赖宿主内部组件：PlaybackBlurredBackground 的
+  // required property PlaybackService playback / pulseSource 无法由插件 SDK 的
+  // EchoPluginPlayer 满足（0.1.16 实测每次装载刷 5 条未初始化警告，且 ready
+  // 永不成立、抓取链全程空转）。皮肤只画单层材质底色四边形
+  assert.ok(skin.includes('import EchoMusic.Playback'), '动效/配置类型仍需宿主 Playback 模块');
+  assert.ok(!skin.includes('PlaybackBlurredBackground'), '不得实例化宿主内部背景组件');
+  assert.ok(!skin.includes('grabToImage'), '背景不再有渲染结果抓取链');
   assert.ok(skin.includes('lyricBackground'), '底色必须走宿主 lyricBackground(封面主色)');
   assert.ok(!skin.includes('blurMax: 64'), '不再手搓封面模糊');
   assert.ok(
@@ -261,26 +282,15 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     '未唱色必须用调暗后的 15% 白（2026-11-16 观感校准）',
   );
   assert.ok(!skin.includes('Qt.rgba(1, 1, 1, 0.2)'), '未唱色不得回退宿主默认 20% 白');
-  // 背景律动跟随宿主 backgroundRhythm：read/observe 同步 + 30fps 相位推进
-  assert.ok(skin.includes("settings.read('lyrics')"));
-  assert.ok(skin.includes('settings.observe('));
-  assert.ok(skin.includes('backgroundRhythm'));
-  assert.ok(skin.includes('hostPhase'));
-  // 背景估计 LUT 抓取链必须自愈：pacer 心跳不再以「脏位‖律动‖淡化」为运行
-  // 条件（一次性读回失败会把淡化中间态定格到会话结束，切片烘进旧封面色），
-  // 且 getImageData 与 drawImage 同在 try 守卫内（读回抛出不得夭折填充回调）
-  assert.ok(
-    skin.includes('onIntervalChanged: if (running)'),
-    'bgGrabPacer 心跳必须随条件切换间隔（脏位/律动/淡化 400ms，静息 1.5s 自愈）',
-  );
-  assert.ok(
-    /running: root\.visible && root\.hostBlurActive(?!\s*&&)/.test(skin),
-    'bgGrabPacer 必须常驻可见期（不得再以脏位为运行前提）',
-  );
-  assert.ok(
-    /try \{[^}]*__fillBgLut\(ctx\.getImageData/s.test(skin),
-    'getImageData 必须在 try 守卫内（抛出不得夭折 LUT 填充）',
-  );
+  // 逐像素背景 LUT 与背景律动随该依赖一并删除（宿主 lyrics 设置组也未暴露
+  // backgroundRhythm 键，读取恒为 undefined），切片背景项只有 backdropColor
+  assert.ok(!skin.includes("settings.read('lyrics')"), '不再有 lyrics 组读取');
+  assert.ok(!skin.includes('backgroundRhythm'), '不再有宿主律动跟随');
+  assert.ok(!skin.includes('hostPhase'), '不再有背景相位推进帧循环');
+  assert.ok(!skin.includes('__bgLut'), '不再有背景 LUT');
+  assert.ok(!flow.includes('backdropSampler'), 'LyricFlow 不再挂背景采样回调');
+  assert.ok(!group.includes('backdropSampler'), '组视图不再挂背景采样回调');
+  assert.ok(skin.includes("settings.read('playback')"), '弹层 viper 档仍须读宿主 playback 组');
 
   // LyricFlow 瘦身为宿主适配器：核心创建/时间推送/歌词数据/跳转
   assert.ok(flow.includes('import "amll/base/player.mjs" as AmlPlayer'));
@@ -294,6 +304,41 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   );
   assert.ok(flow.includes('setLinePosYSpringParams'), 'posY 弹簧参数 m0.9/d15/k90');
   assert.ok(flow.includes('seekToGroup'));
+  // 拖窗期间冻结歌词视口：行宽随父逐帧变化会让宿主整行重排并重烘焙字形，
+  // 每个 WM_SIZE 付一次（实测 paint 峰值 ~300ms/步 = 拖动掉帧）。松手 150ms
+  // 后由 when 门控的 Binding 一次性补上最终尺寸
+  assert.ok(flow.includes('property bool resizing: false'));
+  assert.ok(flow.includes('onWidthChanged: flow.deferSize()'));
+  assert.ok(flow.includes('onHeightChanged: flow.deferSize()'));
+  assert.ok(
+    /Binding \{[\s\S]{0,120}property: "width"[\s\S]{0,120}when: !flow\.resizing/.test(flow),
+    '歌词视图宽度必须由 when 门控的 Binding 驱动（冻结期尺寸不变）',
+  );
+  assert.ok(
+    /Binding \{[\s\S]{0,160}property: "height"[\s\S]{0,160}when: !flow\.resizing/.test(flow),
+    '歌词视图高度必须由 when 门控的 Binding 驱动',
+  );
+  assert.ok(
+    !/AmlLyricView \{\n        id: lyricView\n        anchors\.fill/.test(flow),
+    '歌词视图不得 anchors.fill（否则冻结期间尺寸仍随父变化）',
+  );
+  assert.ok(
+    flow.includes('flow.core.setSize(flow.width, flow.height)'),
+    '落定后必须把最终尺寸补进编排核心',
+  );
+  // 宿主歌词模型在尺寸变化中会被重新激活并连续重置（实测一次真机拖拽内两轮
+  // static↔scrollable 重建，每轮 50–86ms 外加入场 reveal）：冻结期的重建请求
+  // 必须记账，落定后补做一次
+  assert.ok(flow.includes('rebuildPending = true'), '拖窗期间的重建请求须记账推迟');
+  assert.ok(flow.includes('rebuildPending = false'), '落定后须补做被推迟的重建');
+  // 帧循环同样停摆（宿主每个 WM_SIZE 强制一次同步 sync，逐帧 pose/弹簧落盘
+  // 会让歌词子树在每次强制重绘里整片重建）
+  assert.ok(
+    view.includes(
+      'running: flow.live && lyricView.core !== null && flow.scrollable && !flow.resizing',
+    ),
+    '拖窗期间必须暂停歌词帧循环',
+  );
   // 短时值接缝裁剪（对照宿主 LyricTimeline::rebuild）：源数据每行尾词时长
   // 普遍越过下一行开始 ~300ms，不裁会让「唱完不熄灭」的上一行在锚点重建与
   // 常规更替中都被判为仍在演唱（点击下一行后上一行持续高亮，2026-11-15 实测）
@@ -511,6 +556,7 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     'graphics.glyphAtlases',
     'settings.host',
     'playback.climax',
+    'ui.lyricsPage.hostBackground',
   ])
     assert.ok(manifest.requires.features.includes(feature), `manifest missing ${feature}`);
   assert.ok(
@@ -523,8 +569,8 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   );
   assert.equal(
     manifest.requires.hostVersion,
-    '>=0.1.12',
-    'playback.climax feature 须搭配 hostVersion >=0.1.12',
+    '>=0.1.16',
+    'ui.lyricsPage.hostBackground 自宿主 0.1.16 起提供 ⇒ hostVersion 下限提至 >=0.1.16',
   );
 
   // GPU 主文本渲染接线（宿主 0.1.7 图形栈）：GlyphRun atlasOnly 借租约 ink
@@ -866,8 +912,8 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   );
   assert.equal(
     (flow.match(/flow\.scheduleRebuild\(\)/g) || []).length,
-    6,
-    '四个模型信号 + 偏移/同步形态变化共六处须走合并重建',
+    7,
+    '四个模型信号 + 偏移/同步形态变化 + 拖窗落定补做，共七处须走合并重建',
   );
   assert.ok(
     !/function on(ModelReset|DataChanged|RowsInserted|RowsRemoved)\(\): void \{\s+flow\.rebuild\(\)/.test(

@@ -31,7 +31,10 @@ var DEFAULT_SETTINGS = {
   // （2026-11-16 实机逐点测量确认渲染=设计=AMLL，属形态调校；用户确认收窄）。
   // 设置面板可调回 0..100 全域
   fadeWidth: 30,
-  alignPosition: 35
+  alignPosition: 35,
+  // 默认关闭：沿用皮肤自绘的封面取色底。开启需宿主支持
+  // ui.lyricsPage.hostBackground（旧宿主忽略，观感不变）
+  followHostBackground: false
 };
 var NUMBER_SETTINGS = {
   fontScale: [50, 200],
@@ -39,7 +42,7 @@ var NUMBER_SETTINGS = {
   fadeWidth: [0, 100],
   alignPosition: [0, 100]
 };
-var BOOLEAN_SETTINGS = ["enableBlur", "enableScale", "enableSpring"];
+var BOOLEAN_SETTINGS = ["enableBlur", "enableScale", "enableSpring", "followHostBackground"];
 function validateSettings(values) {
   if (!values || typeof values !== "object" || Array.isArray(values)) {
     return { errors: ["皮肤设置必须是 JSON 对象"] };
@@ -68,6 +71,9 @@ function activate(ctx) {
     title: "Apple Music Style",
     description: "双栏布局：左侧封面与播放控制，右侧插件自绘的 AMLL 风格逐字歌词。",
     component: "qml/Skin.qml",
+    // 宿主 ≥ 支持 ui.lyricsPage.hostBackground 时在正文下方继续绘制它自己的播放页背景；
+    // 皮肤根项保持透明，是否露出由 followHostBackground 设置决定（旧宿主忽略）
+    keepsHostBackground: true,
     titlebar: "host",
     tools: "host",
     preview: "preview.jpg",

@@ -275,10 +275,13 @@ Item {
         }
     }
     // 帧循环：推进核心并提交视觉。运行条件 = 页面活跃 + 已同步歌词
-    //（静态路径无需帧循环）。核心内部钳制单帧 delta（MAX_FRAME_DELTA）
+    //（静态路径无需帧循环）+ 不在拖窗（见 LyricFlow.resizing：宿主每个
+    // WM_SIZE 都强制一次同步重绘，逐帧的 pose/弹簧落盘会让歌词子树在每次
+    // 强制重绘里整片重新 sync，真机拖拽实测 100 步/秒、单步 200ms+）
+    // 核心内部钳制单帧 delta（MAX_FRAME_DELTA）
     FrameAnimation {
         id: ticker
-        running: flow.live && lyricView.core !== null && flow.scrollable
+        running: flow.live && lyricView.core !== null && flow.scrollable && !flow.resizing
         onTriggered: {
             const c = core;
             if (!c)

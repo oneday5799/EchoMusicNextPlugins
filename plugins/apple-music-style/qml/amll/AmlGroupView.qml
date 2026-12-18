@@ -175,7 +175,6 @@ Item {
             playedColor: flow.textColor
             unplayedColor: flow.unplayedColor
             backdropColor: flow.backdropColor
-            backdropAt: flow.backdropSampler ? __backdropAt : null
             // 4px 量化视口锚点（组 spring 位置即视口 y）：滚动/跟随移动超过
             // 步长即重烘焙雾色
             poseAnchor: Math.round(group.y * 0.25)
@@ -223,13 +222,6 @@ Item {
         // 与 AMLL DOM 的 ResizeObserver 等价：测得自然高度即上报
         if (view.core && view.core.currentLyricGroups.length > index && naturalHeight > 0)
             view.core.setGroupMeasured(index, width, naturalHeight)
-    }
-    // 逐位置背景估计回调。注意不可写成绑定内联箭头函数：QML V4 引擎
-    // （Qt 6.12）对绑定内箭头不做组件作用域捕获，调用时 flow/mainView 均
-    // 解析为 undefined 并抛 TypeError，poses 绑定整体中断 → 行无 pose 不渲染
-    // （2026-11-13 实测根因）。方法函数的作用域在定义处绑定，不受影响。
-    function __backdropAt(x: real, y: real): var {
-        return flow.backdropSampler(mainView, x, y)
     }
     // 每帧提交：读弹簧当前值 + revision 变化检测（由 AmlLyricView 的帧循环驱动）
     function commitFrame(): void {

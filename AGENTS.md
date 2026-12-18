@@ -63,6 +63,11 @@
 
 4. 测试：`npm test`（`test` 脚本已通过 `tests/helpers/register-echo-sdk.mjs` 把 `echo:plugin-sdk` 指到本地
    测试桩）；新插件应配套 `tests/<id>.test.mjs`。提交前 `npm run check` 与 `npm test` 全绿。
+   `check` 里的 `tests/helpers/qml-lint.mjs` 是 QML 属性门：只拦 `Could not find property` 与语法错误
+   （宿主对前者直接判加载失败，日志里是 `Type X unavailable` 的嵌套链，且含 file URL 的行会被脱敏；
+   tsc / prettier / npm test 全抓不到），范围限自研插件——上游官方插件里 qmllint 会对宿主未声明的
+   复合类型误报。它需要 `qmllint`（PATH / `QT_ROOT_DIR` / `qtpaths` / 指向 Qt bin 的 `ECHO_QSB`），
+   找不到即 exit 1，不会静默放行。
 
 ## 发布流程：test → GitHub Releases → main
 
@@ -118,7 +123,7 @@
 
 | 文件                                           | 增量                                                                                                                                              |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `package.json`                                 | `test` 脚本预加载 `tests/helpers/register-echo-sdk.mjs`                                                                                           |
+| `package.json`                                 | `test` 脚本预加载 `tests/helpers/register-echo-sdk.mjs`；`check` 链加入 `node tests/helpers/qml-lint.mjs`                                         |
 | `tsconfig.json`、`packages/tools/packages.mjs` | `allowImportingTsExtensions: true`，允许源码用 `.ts` 后缀做相对导入                                                                               |
 | `packages/tools/packages.mjs`                  | `ECHO_MINIFY=1` 压缩入口模块                                                                                                                      |
 | `packages/tools/README.md`                     | `ECHO_MINIFY` 说明段                                                                                                                              |
