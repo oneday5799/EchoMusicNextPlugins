@@ -52,13 +52,16 @@ export function generateWordKeyframes(words, lineStart, lineEnd, fadeWidth) {
   // 行时长 1ms 下限防除零：AMLL 的 totalFadeDuration 无下限，仅在 WAAPI
   // duration 处设同款 max(…,1)（animator-web.ts:84）
   const total = Math.max(lineEnd - lineStart, 1);
+  // 前置宽度累加和：widthsBefore[i] = Σ walkWords[0..i-1].width。原实现每轮
+  // slice(0,i).reduce(...) 会在每次重排里额外产生 i 个临时数组，前缀和逐字等价
+  const widthsBefore = [0];
+  for (let i = 0; i < walkWords.length; ++i)
+    widthsBefore.push(widthsBefore[i] + walkWords[i].width);
   for (let targetIndex = 0; targetIndex < walkWords.length; ++targetIndex) {
     const targetWord = walkWords[targetIndex];
     // AMLL generateWordKeyframes：前置累加宽度（有词即 +f——words[0] 存在
     // 时恒真，等价于游标起点整体左移一个带宽）
-    const widthBeforeSelf =
-      walkWords.slice(0, targetIndex).reduce((a, b) => a + b.width, 0) +
-      (walkWords[0] ? fadeWidth : 0);
+    const widthBeforeSelf = widthsBefore[targetIndex] + fadeWidth;
     const minOffset = -(targetWord.width + fadeWidth);
     const initialPos = -widthBeforeSelf - targetWord.width - fadeWidth;
     const config = { minOffset, fadeWidth, total, wordCount: walkWords.length };

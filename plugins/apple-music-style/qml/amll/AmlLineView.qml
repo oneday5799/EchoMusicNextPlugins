@@ -71,12 +71,6 @@ Item {
     // 外观层，颜色须含背景贡献才与半透明未唱字无缝衔接（否则带尾暗端
     // 相对未唱字有 −bg(1−dimA) 的明暗边界）。
     property color backdropColor: "#000000"
-    // 行视口锚点（调用方按 4px 量化喂入）：雾色在烘焙时按行的当前屏幕位置
-    // 采样背景，而 poses 绑定的其余依赖（timeMs/current）在纯滚动
-    // 期间都不变——行被滚到新背景区域后雾色会停留在旧位置采的值上（手动
-    // 调整进度、滚轮滚动后非当前行颜色不对的根因）。绑定经此读取锚点，
-    // 移动超过量化步长即整体重烘焙，静止时零开销。
-    property real poseAnchor: 0
     // 0..1，软边宽度系数（AMLL wordFadeWidth，无钳制，下限 0.0001）。
     // 本皮肤默认 0.3：AMLL 默认 0.5 的 0.6 字宽线性软边在慢音节尾字上
     // 形成宽灰带（2026-11-16 实机逐点测量确认渲染=设计=AMLL，属形态
@@ -202,7 +196,7 @@ Item {
     property bool measureOnly: true
     // 视口剔除标记（本移植新增，纯数据、不改 Item.visible）：true = 所在组已被
     // 视口剔除、本帧不画。poses 绑定据此对视口外的行返回空——否则滚动时整页
-    // 行跟着 poseAnchor 重算 pose，而它们根本不画。不必再给行视图绑
+    // 行跟着滚动重算 pose，而它们根本不画。不必再给行视图绑
     // visible：组的可见性变化本来就经 Qt 递归传到每行 GlyphRun 的
     // itemChange(ItemVisibleHasChanged)——隐藏即 releaseResources、再显示即
     // 重建（GlyphRun.cpp:2509）；行自身再翻一次只会多出一对释放/重建。
@@ -465,12 +459,9 @@ Item {
         }
         return null;
     }
-    function __clusterLift(start: int): real {
-        const span = line.__clusterSpan(start);
-        if (!span)
-            return 0;
-        const index = line.wordSpans.indexOf(span);
-        return line.lifts[index] ?? 0;
+    // span.idx 建 spans 时即写入且从不重排（与 lifts 同源同序），无需再 indexOf 反查
+    function __spanLift(span: var): real {
+        return span ? (line.lifts[span.idx] ?? 0) : 0;
     }
     function __flatPoses(): var {
         if (line.text.length === 0)
@@ -571,7 +562,9 @@ Item {
         // 另加 .025×amount×scale 的包络推抬（glow offsetY 同式）。
         // GlyphRun 缩放围绕簇锚点（中点 x、基线 y），AMLL 围绕字盒中心：
         // 需 (1−scale)×(盒中心−基线) 补偿
-        const centerDy = (m ? m.height / 2 - m.baseline : 0);
+        const centerDy = m
+                ? ((Number(m.height) || 0) / 2 - (Number(m.baseline) || 0))
+                : 0;
         const floatPhase = Math.min(1, Math.max(0, (t - stagger + 400) / (length * 1.4)));
         const blurBase = Math.min(
                     0.8, __intensity(rawDu / 3000) * 0.5 * (span.last ? 1.5 : 1));
@@ -687,11 +680,11 @@ Item {
             const advance = Number(g.advance) || 0;
             const x = bases[i] ?? 0;              // 连续文本坐标簇左缘
             const rowPrefix = x - gx;             // 所在行的行前缀（clip 用行内局部坐标）
-            const y = line.__clusterLift(start);
             const span = line.__clusterSpan(start);
             // 纯空白词的簇无墨迹且无遮罩时间线：不发 pose（宿主按空墨渲染）
             if (!span || span.blank)
                 continue;
+            const y = line.__spanLift(span);
             // 本词的渐变带（AMLL 逐词遮罩）：带心 = 词带位置，带宽 = fade
             const center = centers[span.idx];
             const g0 = center - fade * 0.5, g1 = center + fade * 0.5;
@@ -752,9 +745,7 @@ Item {
                         "start": start,
                         "y": y,
                         "opacity": 1,
-                        "color": line.dimColor,
-                        // 行局部 x 中心：模糊注入时换算不透明外观需按簇位置取背景
-                        "__bgx": x - rowPrefix + advance * 0.5
+                        "color": line.dimColor
                     };
                 if (ex !== 0 || ey !== 0 || escale !== 1) {
                     pose.x = ex;
@@ -874,9 +865,6 @@ Item {
     // 半透明墨令同 pose 溶解显著加重的实测现象）——二者均为 pose.blur 路径
     // 的补偿，随该路径一并移除。
     function __sweepPoses(): var {
-        // 经此读取 poseAnchor 注册绑定依赖：行移动时重烘焙，雾色背景采样
-        // 始终对应当前屏幕位置（见 poseAnchor 注释）
-        const anchor = line.poseAnchor;
         return __sweepPosesCore();
     }
     // GPU 路径的每帧行数据（AmlGpuRenderer 在 ticker 提交后收集）。与
@@ -947,7 +935,7 @@ Item {
             const anchor = fragment.anchor;
             // 宿主同式合成：translate(anchor + pose.x/y) · scale(escale) ·
             // translate(−anchor) ⇒ quad' = anchor + offset + escale×(rect − anchor)
-            const lift = line.__clusterLift(start);
+            const lift = line.__spanLift(span);
             const offX = emp ? emp.ex : 0;
             const offY = lift + (emp ? emp.ey : 0);
             const rect0 = Number(rect[0]) || 0;
@@ -988,9 +976,10 @@ Item {
     // 软边宽进入遮罩关键帧（+1.5f/+0.5f 行程补偿与 minOffset 都含 f）：
     // 设置变更时随几何一并重建
     onFadeWidthChanged: __refreshGeometry()
-    // 塑形结果异步晚于 words 到达（换行/宽度变化都会触发重排）：
-    // metrics 落地时必须重建几何，否则 clusterBases/wordSpans 永远停在旧文本上
-    onRunMetricsChanged: __refreshGeometry()
+    // metrics 的宿主 NOTIFY 就是 layoutChanged（GlyphRun.h:23），不存在独立的
+    // metricsChanged；几何重建统一挂在下方 run 的 onLayoutChanged 一处。
+    // 早先这里另有 onRunMetricsChanged，与它同源同事件，会让 __refreshGeometry
+    // （行内最重的 JS，实测 21–41ms）在每次重排上跑两遍。
     onAnimTimeMsChanged: refreshLifts()
     onDisabledAtChanged: refreshLifts()
     onAnimateWordsChanged: refreshLifts()

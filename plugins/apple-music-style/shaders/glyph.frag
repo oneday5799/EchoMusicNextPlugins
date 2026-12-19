@@ -56,9 +56,11 @@ float blurredCoverage(vec2 uv)
 void main()
 {
     float cov = blurredCoverage(vUv);
-    // 逐像素带遮罩：带心 bandCenter、软边宽 fade，与原生切片路径同式
+    // 逐像素带遮罩：带心 bandCenter、软边宽 fade。方向与原生切片路径同式：
     // o = 0.5 + (bandCenter − textX)/fade（AmlLineView.__sweepPosesCore 的 oL/oR）
     // ⇒ 带左（扫掠已过 = 已唱）为满亮，带右（未唱）为暗端。
+    // 剖面不同式（有意保留）：原生把每片切片的 o 过一遍 smoothstep 后再平铺
+    // 该片颜色，GPU 直接线性逐像素插值——两端点值一致，中段灰带宽度略有出入。
     // 早先写成 (textX − (center − fade/2))/fade，把两端贴反：同一行同一帧
     // 原生画 dimColor、GPU 画 brightColor（2026-12-20 红/蓝对照实测：原生
     // hist 全暗分支、GPU 整行取 vPlayed）。三条恒等判据的浮点舍入分歧

@@ -83,8 +83,10 @@ Item {
     // 宿主 32 任务队列 → 准备被拒 → 无墨（18:18 事故）
     readonly property int candidateBudget: 4
     // 租约连续错误锁存阈值：准备窗口期的校验拒绝是瞬态的（一两个 changed
-    // 内自愈），连续超过阈值才认定持久失败
-    readonly property int leaseErrorStreakLimit: 20
+    // 内自愈），连续超过阈值才认定持久失败。
+    // 10 是历史等效值：早先每份错误报告会在 changed 闭包与 leaseReported 里
+    // 各推进一次计数，>20 实际约 11 份就锁存；计数合并为单点后阈值取 10
+    readonly property int leaseErrorStreakLimit: 10
     // 提交连续失败阈值：切歌/页面重建的代际切换会让本帧租约页失效（暂态），
     // 连续超过阈值才认定持久失败。绝不因一次切歌就永久回退
     readonly property int submitStreakLimit: 30
@@ -206,7 +208,8 @@ Item {
     property EchoGpuResource instanceBuffer: null
     property EchoGpuResource sampler: null
     property EchoGpuResource pipeline: null
-    // setup() 是否已完成（graphics 作用域重建后置回 false 以重建资源）
+    // setup() 是否已完成。仅 dispose() 置回 false：宿主 graphics 作用域换掉时
+    // 本渲染器不会自动重建资源，失败即按视图生命周期锁存（见 AmlLyricView.gpuFail）
     property bool setupDone: false
     function setup(): void {
         const gpu = plugin.graphics;
@@ -413,11 +416,8 @@ Item {
         if (entry.dead || tornDown || failure.length > 0)
             return;
         if (entry.error.length > 0) {
-            entry.streak = entry.streak + 1;
-            if (entry.streak > leaseErrorStreakLimit) {
-                fail(entry.error);
-                return;
-            }
+            // 计数与锁存只在 changed 闭包一处做（早先这里也 +1 并判阈值，同一
+            // 份报告推进 2，锁存提前一半）；此处只处理错误带来的预算收缩
             // 墨池超限：收缩窗口预算，本行重借时窗口随之收窄
             if (entry.error.indexOf("budget") >= 0)
                 texelBudget = Math.max(GpuLeases.POOL_TEXELS * 0.05, texelBudget * 0.5);

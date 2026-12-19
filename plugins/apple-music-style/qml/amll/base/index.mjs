@@ -11,7 +11,6 @@ export {
 } from './consts.mjs';
 export { bezier, clamp01 } from './easing.mjs';
 export { FocusController } from './focus.mjs';
-export { isCJK } from './is-cjk.mjs';
 export { InterludeDots } from './interlude.mjs';
 export { LayoutCalculator } from './layout.mjs';
 export { LyricLineCore, LyricLineGroupCore } from './line-group.mjs';

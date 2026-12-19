@@ -72,7 +72,8 @@ export class ScrollInteractionEngine {
      */
     this.interruptedState = {
       hadInertia: false,
-      hadTimer: false,
+      /** 触摸前是否处于「滚轮已输入、空闲 150ms 尚未到」的待结束窗口 */
+      wheelPendingIdle: false,
       wasInteracting: false,
     };
 
@@ -98,7 +99,7 @@ export class ScrollInteractionEngine {
 
   endInteraction() {
     this.isInteracting = false;
-    this.clearTimers();
+    this.stopInertia();
     this.scrollEndTime = this.now();
   }
   //#endregion
@@ -113,13 +114,13 @@ export class ScrollInteractionEngine {
   beginTouch(x, y, ts) {
     // 记录被打断的既有状态
     this.interruptedState.hadInertia = this.inertiaActive;
-    this.interruptedState.hadTimer =
+    this.interruptedState.wheelPendingIdle =
       this.lastInputType === 'wheel' &&
       this.isInteracting &&
       ts - this.lastInputTime < WHEEL_IDLE_TIMEOUT_MS;
     this.interruptedState.wasInteracting = this.isInteracting;
 
-    this.clearTimers();
+    this.stopInertia();
 
     const state = this.touchState;
     state.startY = y;
@@ -175,9 +176,9 @@ export class ScrollInteractionEngine {
     const state = this.touchState;
 
     if (!state.isIntentConfirmed) {
-      const { hadInertia, hadTimer, wasInteracting } = this.interruptedState;
+      const { hadInertia, wheelPendingIdle, wasInteracting } = this.interruptedState;
 
-      if (hadInertia || hadTimer || wasInteracting) {
+      if (hadInertia || wheelPendingIdle || wasInteracting) {
         this.endInteraction();
       }
 
@@ -206,9 +207,9 @@ export class ScrollInteractionEngine {
     const state = this.touchState;
 
     if (!state.isIntentConfirmed) {
-      const { hadInertia, hadTimer, wasInteracting } = this.interruptedState;
+      const { hadInertia, wheelPendingIdle, wasInteracting } = this.interruptedState;
 
-      if (hadInertia || hadTimer || wasInteracting) {
+      if (hadInertia || wheelPendingIdle || wasInteracting) {
         this.endInteraction();
       }
 
@@ -228,7 +229,7 @@ export class ScrollInteractionEngine {
    */
   wheel(deltaY, isPixelMode) {
     const now = this.now();
-    this.clearTimers();
+    this.stopInertia();
     this.lastInputType = 'wheel';
     this.lastInputTime = now;
     this.startInteraction('wheel');
@@ -324,7 +325,7 @@ export class ScrollInteractionEngine {
    * @param {number} [targetOffset]
    */
   resetScroll(targetOffset = 0) {
-    this.clearTimers();
+    this.stopInertia();
     this.scrollEndTime = undefined;
 
     this.isInteracting = false;
@@ -338,9 +339,9 @@ export class ScrollInteractionEngine {
   }
 
   /**
-   * 停止惯性动画并清理临时状态
+   * 终止惯性滚动。滚轮空闲不走定时器，由 tick 按时钟判定，这里无需清理
    */
-  clearTimers() {
+  stopInertia() {
     this.inertiaActive = false;
   }
 }

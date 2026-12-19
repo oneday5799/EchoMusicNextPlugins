@@ -17,9 +17,6 @@ import { SeekDetector } from './seek-detector.mjs';
 import { getPosYSpringPolicy } from './spring.mjs';
 import { TimelineController } from './timeline.mjs';
 
-/** 活跃窗口向前后两端扩展保留亮度层副本的缓冲行数 */
-const BRIGHTNESS_WINDOW_LINES = 2;
-
 const defaultWallClock = () =>
   typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
 
@@ -122,7 +119,7 @@ class LyricDataManager {
     let checkDuet = false;
 
     for (const line of this.processedLines) {
-      if (line.words.length > 1) checkNonDynamic = false;
+      if ((line.words || []).length > 1) checkNonDynamic = false;
       if (line.isDuet) checkDuet = true;
     }
 
@@ -680,16 +677,8 @@ export class LyricPlayerCore {
     visual.latestIndex = snapshot.latestHighlightedIndex ?? snapshot.scrollToIndex;
     visual.isNarrowViewport = this.size[0] <= 1024;
 
-    // 计算亮度层副本的保留区间。该区间需完整覆盖当前焦点行与所有高亮行，并向前后各扩展 2 行。
-    // 其中向上扩展确保离开高亮时的淡出过渡动画完整播放，向下扩展则为即将高亮的行预先构建所需副本
-    let windowEarliest = snapshot.scrollToIndex;
-    let windowLatest = snapshot.scrollToIndex;
-    for (const index of snapshot.highlightedGroups) {
-      if (index < windowEarliest) windowEarliest = index;
-      if (index > windowLatest) windowLatest = index;
-    }
-    const brightnessWindowFrom = windowEarliest - BRIGHTNESS_WINDOW_LINES;
-    const brightnessWindowTo = windowLatest + BRIGHTNESS_WINDOW_LINES;
+    // AMLL 同名公式里的 inBrightnessWindow（亮度层副本窗口 ±2 行）不移植：
+    // 渲染层亮层由 isActive/highlight 推导，该值在 QML 与测试里都无消费方
 
     // 遍历 LayoutCalculator 算出的排版信息并应用视觉效果
     const activeCount = result.lineCount;
@@ -712,7 +701,6 @@ export class LyricPlayerCore {
         isActive,
         this.resolveOpacity(i, isInViewport, snapshot),
         this.resolveBlurLevel(i, isActive, isInViewport, snapshot),
-        i >= brightnessWindowFrom && i <= brightnessWindowTo,
       );
 
       // 应用阶梯式的动画延迟
@@ -751,22 +739,23 @@ export class LyricPlayerCore {
   /**
    * 按距焦点的行距推导模糊档位
    * @param {number} index 歌词行索引
-   * @param {boolean} isFocused 该目标是否为当前焦点
+   * @param {boolean} isActive 该目标是否落在整段激活区间内（见 resolveIsActive）
    * @param {boolean} isInViewport 该目标是否在可视区域内
    */
-  resolveBlurLevel(index, isFocused, isInViewport, snapshot) {
+  resolveBlurLevel(index, isActive, isInViewport, snapshot) {
     if (!this.enableBlur) return 0;
 
     // 视口外不施加模糊
     if (!isInViewport) return 0;
 
-    // 用户触摸滑动期间和对焦目标不施加模糊
-    if (this.scrollState.isTouchScrolled || isFocused) return 0;
+    // 用户触摸滑动期间和整段激活区间（高亮集 ∪ [scrollToIndex, latestIndex)，
+    // 见 resolveIsActive）不施加模糊。调用点传的是 isActive，不是「焦点那一行」
+    if (this.scrollState.isTouchScrolled || isActive) return 0;
 
     // 当前行（最近高亮行；高亮被间奏/曲末清空后回退到 scrollToIndex =
-    // 最后演唱行）任何时候都不得模糊：清空态下 isFocused 不再覆盖它，
-    // 1 + distance 在 distance=0 时会给它留下 1 档模糊（2026-11-15 浏览态
-    // 实测当前行发虚）。有意偏离 AMLL 同名公式（其保留该 1 档）
+    // 最后演唱行）任何时候都不得模糊：清空态且该行不在高亮集时 isActive
+    // 不再覆盖它，1 + distance 在 distance=0 时会给它留下 1 档模糊
+    // （2026-11-15 浏览态实测当前行发虚）。有意偏离 AMLL 同名公式（其保留该 1 档）
     if (index === this.visualFrame.latestIndex) return 0;
 
     const scrollToIndex = snapshot.scrollToIndex;

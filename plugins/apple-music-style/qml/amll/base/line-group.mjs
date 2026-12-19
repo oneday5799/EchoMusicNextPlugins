@@ -7,7 +7,6 @@
  */
 
 import { LyricLineRenderMode } from './consts.mjs';
-import { isCJK } from './is-cjk.mjs';
 import { Spring } from './spring.mjs';
 
 /**
@@ -40,10 +39,6 @@ export class LyricLineCore {
     /** @type {number} LyricLineRenderMode */
     this.renderMode = LyricLineRenderMode.SOLID;
 
-    // AMLL 镜像字段：亮度层窗口（焦点行 ±2 行）。渲染层的亮层由 isActive/
-    // highlight 驱动，此字段当前无消费方（QML/测试均未读），保留镜像形状
-    this.inBrightnessWindow = true;
-
     /** 行是否处于高亮（启用）状态 */
     this.isEnabled = false;
     // AMLL 镜像字段：启用时携带的媒体时间。QML 扫掠用组级 sweepTime 时钟，
@@ -69,7 +64,6 @@ export class LyricLineCore {
    * @param {number} blur
    * @param {number} delayMs 阶梯延迟
    * @param {number} mode LyricLineRenderMode
-   * @param {boolean} inBrightnessWindow
    */
   setTransform(
     scale = this.scale,
@@ -77,14 +71,12 @@ export class LyricLineCore {
     blur = this.blur,
     delayMs = 0,
     mode = LyricLineRenderMode.SOLID,
-    inBrightnessWindow = true,
   ) {
     this.scale = scale;
     this.opacity = opacity;
     this.blur = blur;
     this.delay = delayMs;
     this.renderMode = mode;
-    this.inBrightnessWindow = inBrightnessWindow;
 
     if (this.player?.getEnableSpring() ?? true) {
       this.scaleSpring.setTargetPosition(scale);
@@ -127,27 +119,12 @@ export class LyricLineCore {
     this.isEnabled = false;
     this.revision++;
   }
-
-  /**
-   * 判定歌词是否可以应用强调辉光效果（AMLL shouldEmphasize 语义）。
-   * 条件：单词时长 ≥ 1s 且（CJK 或长度 2~7）
-   * @param {{ word: string, startTime: number, endTime: number }} word
-   */
-  static shouldEmphasize(word) {
-    if (isCJK(word.word)) return word.endTime - word.startTime >= 1000;
-
-    return (
-      word.endTime - word.startTime >= 1000 &&
-      word.word.trim().length <= 7 &&
-      word.word.trim().length > 1
-    );
-  }
 }
 
 /**
  * 歌词组核心状态（AMLL LyricLineGroupBase 的无背景行版本）
  *
- * 持有纵向位移弹簧与组级视觉目标（isActive/opacity/blur/亮度窗口），
+ * 持有纵向位移弹簧与组级视觉目标（isActive/opacity/blur），
  * 并把渲染模式与缩放目标下发给主行。
  */
 export class LyricLineGroupCore {
@@ -167,13 +144,6 @@ export class LyricLineGroupCore {
     this.isActive = false;
     this.opacity = 1;
     this.blur = 0;
-
-    /**
-     * AMLL 镜像字段：指示当前歌词组是否处于亮度层活跃窗口内（焦点行与高亮行
-     * 向前后各扩展 2 行）。渲染层的亮层由 isActive/highlight 驱动，此字段
-     * 当前无消费方（QML/测试均未读），保留镜像形状
-     */
-    this.inBrightnessWindow = true;
 
     /** 离散视觉目标的版本号 */
     this.revision = 0;
@@ -198,9 +168,8 @@ export class LyricLineGroupCore {
    * @param {boolean} isActive
    * @param {number} opacity
    * @param {number} blur
-   * @param {boolean} inBrightnessWindow
    */
-  setTransform(top, immediate, delayMs, isActive, opacity, blur, inBrightnessWindow) {
+  setTransform(top, immediate, delayMs, isActive, opacity, blur) {
     // 离散目标（组透明度/模糊/高亮量）经版本号被渲染层消费，仅在值真正
     // 变化时 bump：排版事件（滚动/测量/尺寸变化）每帧重算布局，无差别
     // bump 会让 AmlGroupView 的 Behavior 过渡反复从当前值重启
@@ -211,7 +180,6 @@ export class LyricLineGroupCore {
     this.isActive = isActive;
     this.opacity = opacity;
     this.blur = blur;
-    this.inBrightnessWindow = inBrightnessWindow;
 
     this.setLineTransformations(delayMs);
 
@@ -242,7 +210,7 @@ export class LyricLineGroupCore {
       mainScale = SCALE_ASPECT;
     }
 
-    this.mainLine.setTransform(mainScale, 1, 0, delayMs, renderMode, this.inBrightnessWindow);
+    this.mainLine.setTransform(mainScale, 1, 0, delayMs, renderMode);
   }
 
   /**

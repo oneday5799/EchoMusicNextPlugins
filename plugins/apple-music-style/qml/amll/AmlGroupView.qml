@@ -178,9 +178,6 @@ Item {
             playedColor: flow.textColor
             unplayedColor: flow.unplayedColor
             backdropColor: flow.backdropColor
-            // 4px 量化视口锚点（组 spring 位置即视口 y）：滚动/跟随移动超过
-            // 步长即重烘焙雾色
-            poseAnchor: Math.round(group.y * 0.25)
             fadeWidth: flow.wordFade
             animateWords: flow.scaleEnabled && flow.motion
         }
@@ -216,11 +213,7 @@ Item {
 
     onNaturalHeightChanged: reportMeasure()
     onWidthChanged: reportMeasure()
-    Component.onCompleted: {
-        lastRevision = -1
-        lastLineRevision = -1
-        reportMeasure()
-    }
+    Component.onCompleted: reportMeasure()
     function reportMeasure(): void {
         // 与 AMLL DOM 的 ResizeObserver 等价：测得自然高度即上报
         if (view.core && view.core.currentLyricGroups.length > index && naturalHeight > 0)
@@ -323,7 +316,11 @@ Item {
     }
     property real bakeWaitSince: 0
     property bool wasGpuDrawn: false
-    // 这一行现在需不需要原生字形墨
+    // 这一行现在需不需要原生字形墨。
+    // 非纯函数：会推进 wasGpuDrawn / bakeWaitSince 并扣减视图侧的每帧烘焙预算，
+    // 因此每帧至多调用一次、禁止移入绑定（多调一次就会凭空吃掉 bakePerFrame
+    // 名额，或把宽限期重置成当帧使该行永不烘焙 → 空行）。唯一入口是
+    // AmlLyricView.commitFrame 里 group.visible && !group.revealed 的短路调用。
     function needsNativeInk(): bool {
         const g = group.groupCore;
         if (!g)
