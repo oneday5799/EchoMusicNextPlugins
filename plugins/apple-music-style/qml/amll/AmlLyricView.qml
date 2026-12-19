@@ -38,6 +38,22 @@ Item {
     // 等待测量齐备的上限（毫秒）：行高通常同步可得，超时只兜底异步晚到
     readonly property int entranceWaitMs: 250
 
+    // ---- 原生字形烘焙只为「看得见的墨」付钱 ----
+    // 每行首次完整栅格化实测 14–98ms，落位首帧一次性放行视口内 5–10 行就是
+    // 113–297ms 的主线程独占（切歌与大幅跳转掉帧的大头）。而 GPU 通路实测
+    // 137–408ms 内接管这些行，接管后原生墨根本不显示——那笔烘焙是白付的。
+    // 于是：正在唱的行当帧必烘；GPU 在画的行不烘；GPU 没覆盖到的按宽限 +
+    // 每帧一行的预算补齐，软件渲染 / GPU 失败 / 交还原生都走补齐，不留空白。
+    readonly property int bakeGraceMs: 700
+    readonly property int bakePerFrame: 1
+    property int bakeBudget: 0
+    function takeBakeSlot(): bool {
+        if (bakeBudget <= 0)
+            return false;
+        bakeBudget--;
+        return true;
+    }
+
     // ---- GPU 主文本渲染（宿主 0.1.7 图形栈）----
     // 失败锁存（spectrum-visualizer Layer.qml 同模式）：任何 GPU 侧失败
     // （能力不可用/资源创建失败/租约错误/提交被拒）即整体卸载渲染器回
@@ -47,6 +63,9 @@ Item {
     readonly property bool gpuEnabled: !gpuFailed && flow && flow.scrollable && plugin
             && plugin.graphics && plugin.graphics.capabilities
             && plugin.graphics.capabilities.state !== "unavailable"
+    // GPU 通路当下真的在画吗：加载器已实例化且能力可用。行视图据此决定要不要
+    // 再付一次原生字形烘焙（见 AmlGroupView 的 revealed 条件）
+    readonly property bool gpuLive: gpuRenderer.active && gpuEnabled
     function gpuFail(reason: string): void {
         if (!gpuFailed) {
             gpuFailed = true;
@@ -334,6 +353,7 @@ Item {
             revealStarted = Date.now();
         }
         const started = Date.now();
+        lyricView.bakeBudget = lyricView.bakePerFrame;
         for (let i = 0; i < groupsRepeater.count; ++i) {
             const g = groupsRepeater.itemAt(i);
             if (g)

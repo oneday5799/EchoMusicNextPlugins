@@ -487,6 +487,19 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
       line.includes('solidBrightColor: nonDynamicLyric ?'),
     '全局逐行歌词走全 alpha 播放色（明暗由组透明度承担）',
   );
+  // 整行单 pose 的两个分支（无逐词时序 / 塑形未就绪）不得把 alpha 带两遍：
+  // 宿主 glyph-run.frag 末尾 fragColor = result × (opacity × clip × pose.opacity)，
+  // result 的 alpha 已含 pose.color.alpha，再写一遍就是平方（实机署名行 0.15→0.0225，
+  // 比同屏其他行暗一个量级）
+  const flatPoses = /function __flatPoses\(\): var \{[\s\S]*?\n    \}/.exec(line);
+  const transPoses = /function __transitionalPoses\(\): var \{[\s\S]*?\n    \}/.exec(line);
+  assert.ok(flatPoses && transPoses, '缺少 __flatPoses/__transitionalPoses');
+  for (const pose of [flatPoses[0], transPoses[0]])
+    assert.ok(
+      pose.includes('"opacity": 1,') &&
+        !/\"opacity\": (?:line\.)?solid(?:Bright|Dim)Color\.a/.test(pose),
+      '整行单 pose 的 opacity 必须是 1，alpha 只由 color 携带一次',
+    );
   assert.ok(
     line.includes('layer.enabled: current && hasWordTiming'),
     '活动行必须离屏合成（逐 draw 行链 ρ 使切片叠画泄漏）',
@@ -928,10 +941,25 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   // 栅格化，白做一次全量构建
   assert.ok(
     group.indexOf('group.visible = (group.opacityTarget > 0.005') <
-      group.indexOf('if (group.visible && !group.revealed)') &&
+      group.indexOf('if (group.visible && !group.revealed') &&
       group.indexOf('group.revealed = true;') >
-        group.indexOf('if (group.visible && !group.revealed)'),
-    'AmlGroupView 须先显示再解除塑形态',
+        group.indexOf('if (group.visible && !group.revealed'),
+    'AmlGroupView 须先显示再解除塑形形态（宿主只栅格化可见的 GlyphRun）',
+  );
+  // 原生字形烘焙只为「当帧真的需要墨」的行付钱：正在唱的行必烘，GPU 在画的不烘，
+  // GPU 交还的行立刻补烘（否则整行空白），GPU 没覆盖的按宽限 + 每帧预算补齐
+  assert.ok(
+    group.includes('if (g.mainLine.isEnabled)') &&
+      group.includes('if (!view.gpuLive)') &&
+      group.includes('if (mainView.gpuDrawn)') &&
+      group.includes('if (group.wasGpuDrawn)') &&
+      group.includes('view.bakeGraceMs'),
+    'needsNativeInk 须含四条放行判据（唱行必烘 / GPU 在画不烘 / 交还立刻补 / 宽限后按预算补）',
+  );
+  assert.ok(
+    view.includes('readonly property bool gpuLive') &&
+      view.includes('lyricView.bakeBudget = lyricView.bakePerFrame'),
+    '视图须暴露 gpuLive 并每帧重置烘焙预算',
   );
   // 剔除是纯数据标记，不必再绑行视图的 visible：组的可见性变化本来就经 Qt
   // 递归传到每行 GlyphRun 的 itemChange（隐藏即 releaseResources，canvas 模式

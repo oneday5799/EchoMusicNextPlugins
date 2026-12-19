@@ -314,10 +314,44 @@ Item {
         }
         // 视口外剔除（含边缘渐隐至 0 的组）
         group.visible = (group.opacityTarget > 0.005 || group.opacity > 0.005) && edgeFade > 0.005;
-        // 首次显示之后才解除塑形态，宿主此时才做完整烘焙。顺序不能反：先解除
-        // 的话，行还不可见，宿主仍不栅格化（GlyphRun.cpp:995），白做一次全量构建
-        if (group.visible && !group.revealed)
+        // 首次显示之后才解除塑形形态，宿主此时才做完整烘焙。顺序不能反：先解除
+        // 的话，行还不可见，宿主仍不栅格化（GlyphRun.cpp:995），白做一次全量构建。
+        // 每行首次烘焙实测 14–98ms，一次性放行视口内全部行就是切歌那 113–297ms
+        // 的单帧独占，故只为「当帧真的需要原生墨」的行付这笔钱
+        if (group.visible && !group.revealed && group.needsNativeInk())
             group.revealed = true;
+    }
+    property real bakeWaitSince: 0
+    property bool wasGpuDrawn: false
+    // 这一行现在需不需要原生字形墨
+    function needsNativeInk(): bool {
+        const g = group.groupCore;
+        if (!g)
+            return false;
+        // 正在唱的行必须当帧出字，不等 GPU
+        if (g.mainLine.isEnabled)
+            return true;
+        // GPU 通路不在场（软件渲染 / 失败锁存 / 未启用）：照常烘焙，按帧限流
+        if (!view.gpuLive)
+            return view.takeBakeSlot();
+        if (mainView.gpuDrawn) {
+            group.wasGpuDrawn = true;
+            group.bakeWaitSince = 0;
+            return false;
+        }
+        // GPU 把这行交还原生了：不立刻补墨就是整行空白
+        if (group.wasGpuDrawn) {
+            group.wasGpuDrawn = false;
+            return true;
+        }
+        // 还没被 GPU 覆盖：先给宽限期，超时后按每帧一行的预算补齐
+        if (group.bakeWaitSince <= 0) {
+            group.bakeWaitSince = Date.now();
+            return false;
+        }
+        if (Date.now() - group.bakeWaitSince < view.bakeGraceMs)
+            return false;
+        return view.takeBakeSlot();
     }
     // 视口边缘渐隐系数（0-1）；由 commitFrame 逐帧落盘
     property real edgeFade: 1

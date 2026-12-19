@@ -476,19 +476,24 @@ Item {
         if (line.text.length === 0)
             return [];
         // 未逐词的行整行同色：激活行点亮，静止行未唱色；
-        // 全局逐行歌词用全 alpha 播放色（明暗由组透明度承担）
+        // 全局逐行歌词用全 alpha 播放色（明暗由组透明度承担）。
+        // opacity 必须留 1：宿主 glyph-run.frag 末尾是
+        // fragColor = result × (opacity × clipCoverage × pose.opacity)，而 result 的
+        // alpha 已含 pose.color.alpha —— 这里再写颜色 alpha 就是乘两次（未唱色
+        // 0.15 变 0.0225，署名行比同屏其他行暗一个量级，2026-12-20 实机）
         return [{
                 "key": "line",
-                "opacity": line.solidBrightColor.a,
+                "opacity": 1,
                 "color": line.solidBrightColor
             }];
     }
     function __transitionalPoses(): var {
         // 换行复用/首帧时塑形指标还是旧文本：整行单 pose（无 start，任意布局合法）。
-        // 若仍按旧簇序号逐簇发 pose，会被提供方整体拒收并回退默认全亮一帧
+        // 若仍按旧簇序号逐簇发 pose，会被提供方整体拒收并回退默认全亮一帧。
+        // opacity 同样留 1，理由见 __flatPoses
         return [{
                 "key": "line",
-                "opacity": line.solidDimColor.a,
+                "opacity": 1,
                 "color": line.solidDimColor
             }];
     }
