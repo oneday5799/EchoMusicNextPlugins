@@ -697,7 +697,7 @@ Item {
                         // 评论/分享已由 entry 经 parts.contribute 上移到宿主右缘
                         // 歌词工具列（qml/SideActions.qml），对齐旧 web 版布局
                         AmActionButton {
-                            glyph: "list"
+                            glyph: "dots"
                             label: qsTr("更多外观")
                             enabled: root.page.active
                             onClicked: root.plugin.ui.lyricsPage.openSkins()

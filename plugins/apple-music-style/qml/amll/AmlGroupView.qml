@@ -96,12 +96,15 @@ Item {
     // 渲染端钳制 min(5, blur) 逻辑 px（lyric-group.ts:184）——与 glyph.frag
     // 一致，GPU 接管前后观感不跳变。旧 MultiEffect（×2.5 增益）的溶解形状
     // 与高斯不同，切歌时先原生后 GPU 会看到模糊强度突变。
-    // sourceRect 四周外扩 3σ 上限（效果项随之放大）：尾部不被组边界硬切
+    // 不外扩 layer.sourceRect：Qt 把源矩形整体映射回 item 矩形，外扩就是各向
+    // 异性缩放——45px 高的行外扩 15px 竖向只剩 0.6 倍，字被压扁。2026-11-12 在
+    // AmlLineView 上记过同一条教训，这次是拖窗与大幅跳转后整行矮胖的根因（跳转
+    // 时一批组同时重烘焙 + 模糊过渡翻 layer，源矩形重算、FBO 重建，旧纹理按新
+    // 矩形映射即现形）。模糊尾部改由组自身的 em 内缩吸收：inner 已让出左右各
+    // 1em、上下各 0.4em，σ≤5 的 3σ 尾量落在盒内
     readonly property real blurSigma: Math.min(5, Math.max(0, group.blur))
-    readonly property real blurPad: 15
     layer.enabled: group.blur > 0.02
     layer.smooth: true
-    layer.sourceRect: Qt.rect(-blurPad, -blurPad, width + blurPad * 2, height + blurPad * 2)
     layer.effect: ShaderEffect {
         property var source
         readonly property vector2d direction: Qt.vector2d(1, 0)

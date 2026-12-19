@@ -5,39 +5,62 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 // 宿主 AppearanceHost 把皮肤加载期的任何 QML 警告判为「加载失败」并下线皮肤。
-// 实机教训：LyricFlow 里给 onWidthChanged 写了两遍处理器（新加的紧挨着原有的），
-// Qt 报 "Property value set multiple times" → "Type LyricFlow unavailable"，整张
-// 皮肤起不来。qmllint 退出码 0 不报，qmlscene 解析不了宿主内置模块（EchoMusic.*
-// 编进 exe，-I 指不到），只能在这里静态拦。
+// 实机教训两次，形态不同：
+//   1) LyricFlow 里 onWidthChanged 紧挨着写了两遍；
+//   2) AmlGroupView 已有的 onWidthChanged: reportMeasure() 之后隔了一行注释和一条
+//      property 声明，又写了第二个 onWidthChanged —— 第一版扫描器只认「紧邻」，
+//      这个形态直接漏判，装机才炸出 "Type LyricFlow unavailable"。
+// Qt 报 "Property value set multiple times"。qmllint 退出码 0 不报，qmlscene 解析不了
+// 宿主内置模块（EchoMusic.* 编进 exe，-I 指不到），只能在这里静态拦。
 //
-// 判据刻意保守：只抓「同一缩进、同名信号、两条声明之间没有代码」——重复粘贴或
-// 忘了删旧处理器就是这个形态。兄弟对象各写一次 onTriggered（多个 Timer）之间必然
-// 隔着对象声明与闭合，不会被误报。
+// 判据：按花括号栈确定「当前对象」，同一对象内同名信号处理器声明两次即重复。
+// 兄弟对象各写一次 onTriggered（多个 Timer）落在各自的作用域里，不会误报；
+// 嵌套对象里的同名声明属于内层对象，也不算。
 const PLUGIN_ROOT = fileURLToPath(new URL('../plugins/', import.meta.url));
 const DECL = /^( {4,})on([A-Z]\w*(?:Changed)?):/;
+// 对象/成员声明行：`Foo {`、`foo: Bar {`、`onXChanged: {`、裸 `{`
+const OPENER = /\{\s*$/;
 
-export function adjacentDuplicateHandlers(source) {
+export function duplicateHandlers(source) {
   const dups = [];
   const lines = source.split(/\r?\n/);
-  let prev = null; // { indent, name, line }
+  // 栈顶 = 当前所属对象的作用域 id；每开一个块分配新 id
+  let nextId = 1;
+  let stack = [{ id: 0, indent: -1 }];
+  const seen = new Map(); // scopeId -> Map(signal -> firstLine)
   for (let idx = 0; idx < lines.length; idx++) {
     const raw = lines[idx];
     const trimmed = raw.trim();
-    if (!trimmed) continue;
-    if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) continue;
-    const m = DECL.exec(raw);
-    if (!m) {
-      // 纯花括号行属于上一条声明的块体，不切断相邻关系；真代码行才重置
-      if (!/^[{}]+$/.test(trimmed)) prev = null;
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*'))
       continue;
+
+    const m = DECL.exec(raw);
+    if (m) {
+      const scope = stack[stack.length - 1];
+      const name = `on${m[2]}`;
+      let perScope = seen.get(scope.id);
+      if (!perScope) {
+        perScope = new Map();
+        seen.set(scope.id, perScope);
+      }
+      if (perScope.has(name)) dups.push({ signal: name, first: perScope.get(name), line: idx + 1 });
+      else perScope.set(name, idx + 1);
     }
-    const entry = { indent: m[1].length, name: m[2], line: idx + 1 };
-    if (prev && prev.indent === entry.indent && prev.name === entry.name)
-      dups.push({ signal: `on${entry.name}`, first: prev.line, second: entry.line });
-    prev = entry;
+
+    // 花括号净增减决定作用域进出；一行内配对的（对象字面量、`})`）净值为 0
+    const delta = (raw.match(/\{/g) || []).length - (raw.match(/\}/g) || []).length;
+    if (delta > 0) {
+      // 一行开多个块（罕见）按净数压栈
+      for (let k = 0; k < delta; k++) stack.push({ id: nextId++, indent: -1 });
+    } else if (delta < 0) {
+      for (let k = 0; k < -delta && stack.length > 1; k++) stack.pop();
+    }
   }
   return dups;
 }
+
+// 兼容旧名字：等价于 duplicateHandlers（不再要求相邻）
+export const adjacentDuplicateHandlers = duplicateHandlers;
 
 async function qmlFiles(dir, out = []) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
@@ -49,48 +72,59 @@ async function qmlFiles(dir, out = []) {
   return out;
 }
 
-test('插件 QML 不得出现紧邻的同名信号处理器声明', async () => {
+test('插件 QML 同一对象内不得重复声明同名信号处理器', async () => {
   const files = await qmlFiles(PLUGIN_ROOT);
   assert.ok(files.length > 30, `应扫描到插件 QML（实际 ${files.length}）`);
   const problems = [];
   for (const file of files) {
-    for (const d of adjacentDuplicateHandlers(await readFile(file, 'utf8')))
+    for (const d of duplicateHandlers(await readFile(file, 'utf8')))
       problems.push(
-        `${path.relative(PLUGIN_ROOT, file)}: ${d.signal} 重复声明（第 ${d.first} 与 ${d.second} 行）`,
+        `${path.relative(PLUGIN_ROOT, file)}: ${d.signal} 重复声明（第 ${d.first} 与 ${d.line} 行）`,
       );
   }
   assert.deepEqual(
     problems,
     [],
-    `紧邻重复的 onChanged 会让皮肤判加载失败：\n${problems.join('\n')}`,
+    `同一对象内重复的 onChanged 会让皮肤判加载失败：\n${problems.join('\n')}`,
   );
 });
 
-test('扫描器：抓紧邻重复，不误报兄弟对象与注释分隔', () => {
+test('扫描器：抓非相邻重复（第二次实机事故的确切形态）', () => {
+  // 中间隔着注释 + 一条 property 声明，不再是「紧邻」
   assert.deepEqual(
-    adjacentDuplicateHandlers(
-      ['Item {', '    onWidthChanged: {', '    }', '    onWidthChanged: root.a = 2', '}'].join(
-        '\n',
-      ),
-    ),
-    [{ signal: 'onWidthChanged', first: 2, second: 4 }],
-  );
-  assert.deepEqual(
-    adjacentDuplicateHandlers(
+    duplicateHandlers(
       [
         'Item {',
+        '    onWidthChanged: reportMeasure()',
+        '    // SPIKE comment line',
+        '    property int padProbe: 0',
         '    onWidthChanged: {',
+        '        padProbe += 1',
         '    }',
-        '    // 注释行不算代码',
-        '    onWidthChanged: root.a = 2',
         '}',
       ].join('\n'),
     ),
-    [{ signal: 'onWidthChanged', first: 2, second: 5 }],
+    [{ signal: 'onWidthChanged', first: 2, line: 5 }],
   );
-  // 两个兄弟 Timer 各写 onTriggered：中间隔着对象声明，不是重复
+  // 中间隔着别的信号声明，仍属同一对象
   assert.deepEqual(
-    adjacentDuplicateHandlers(
+    duplicateHandlers(
+      [
+        'Item {',
+        '    onWidthChanged: 1',
+        '    onHeightChanged: 2',
+        '    onWidthChanged: 3',
+        '}',
+      ].join('\n'),
+    ),
+    [{ signal: 'onWidthChanged', first: 2, line: 4 }],
+  );
+});
+
+test('扫描器：不误报兄弟对象、嵌套对象与注释分隔', () => {
+  // 两个兄弟 Timer 各写 onTriggered：各自作用域，不是重复
+  assert.deepEqual(
+    duplicateHandlers(
       [
         'Item {',
         '    Timer {',
@@ -104,16 +138,44 @@ test('扫描器：抓紧邻重复，不误报兄弟对象与注释分隔', () =>
     ),
     [],
   );
-  // 同层不同信号、嵌套层同名都不算
+  // 嵌套对象里的同名声明属于内层
   assert.deepEqual(
-    adjacentDuplicateHandlers(
+    duplicateHandlers(
       [
         'Item {',
         '    onWidthChanged: 1',
-        '    onHeightChanged: 2',
         '    Item {',
         '        onWidthChanged: 3',
         '    }',
+        '}',
+      ].join('\n'),
+    ),
+    [],
+  );
+  // 一行内配对的块（对象字面量 / 立即调用）不改变作用域
+  assert.deepEqual(
+    duplicateHandlers(
+      ['Item {', '    onWidthChanged: 1', '    property var s: ({ a: 1 })', '}'].join('\n'),
+    ),
+    [],
+  );
+  // 同层不同信号不算重复
+  assert.deepEqual(
+    duplicateHandlers(
+      ['Item {', '    onWidthChanged: 1', '    onHeightChanged: 2', '}'].join('\n'),
+    ),
+    [],
+  );
+  // Connections 里的 function onX 不是成员声明，不参与判定
+  assert.deepEqual(
+    duplicateHandlers(
+      [
+        'Item {',
+        '    Connections {',
+        '        target: t',
+        '        function onWidthChanged(): void { a() }',
+        '    }',
+        '    onWidthChanged: 1',
         '}',
       ].join('\n'),
     ),

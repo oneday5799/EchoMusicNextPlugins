@@ -56,11 +56,15 @@ float blurredCoverage(vec2 uv)
 void main()
 {
     float cov = blurredCoverage(vUv);
-    // 逐像素带遮罩：带心 bandCenter、软边宽 fade，带左缘起线性升至满亮。
-    // 三条数学恒等判据的浮点舍入分歧（切片消失 bug 根因）在连续求值下
-    // 从结构上不存在。
+    // 逐像素带遮罩：带心 bandCenter、软边宽 fade，与原生切片路径同式
+    // o = 0.5 + (bandCenter − textX)/fade（AmlLineView.__sweepPosesCore 的 oL/oR）
+    // ⇒ 带左（扫掠已过 = 已唱）为满亮，带右（未唱）为暗端。
+    // 早先写成 (textX − (center − fade/2))/fade，把两端贴反：同一行同一帧
+    // 原生画 dimColor、GPU 画 brightColor（2026-12-20 红/蓝对照实测：原生
+    // hist 全暗分支、GPU 整行取 vPlayed）。三条恒等判据的浮点舍入分歧
+    // （切片消失 bug 根因）在连续求值下仍不存在。
     float fade = max(vMask.z, 1e-4);
-    float m = clamp((vMask.x - (vMask.y - fade * 0.5)) / fade, 0.0, 1.0);
+    float m = clamp((vMask.y + fade * 0.5 - vMask.x) / fade, 0.0, 1.0);
     vec3 ink = mix(vDim.rgb, vPlayed.rgb, m);
     float body = cov * mix(vDim.a, vPlayed.a, m) * vAlpha.x * vAlpha.y;
     vec3 pm = srgbToLinear(ink) * body;

@@ -470,6 +470,23 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     '带内颜色映射必须过 smoothstep（可见过渡压成窄边，慢音节上不再形成线性灰面）',
   );
   assert.ok(line.includes('brightColor'), '已唱样必须从未唱色渐入');
+  // 取色方向（2026-12-20 用户二次裁决定稿）：已唱段=已播色、未唱段=未播色，
+  // 不做反转。dimColor 直接由 unplayedColor 求 alpha，brightColor 由它向
+  // playedColor 渐入；切片分区与 GPU 帧的 dim/played 槽都读这两个属性
+  assert.ok(
+    line.includes('dimColor: Qt.rgba(unplayedColor.r') &&
+      line.includes('unplayedColor.r + (playedColor.r - unplayedColor.r) * highlightAmount'),
+    '已唱段必须渐入 playedColor、未唱段必须取 unplayedColor（不得再引入反转层）',
+  );
+  assert.ok(
+    !/__playedInk|__unplayedInk/.test(line),
+    '反转层已撤销：残留 __playedInk/__unplayedInk 说明两端又被交换过一次',
+  );
+  assert.ok(
+    line.includes('solidDimColor: nonDynamicLyric ?') &&
+      line.includes('solidBrightColor: nonDynamicLyric ?'),
+    '全局逐行歌词走全 alpha 播放色（明暗由组透明度承担）',
+  );
   assert.ok(
     line.includes('layer.enabled: current && hasWordTiming'),
     '活动行必须离屏合成（逐 draw 行链 ρ 使切片叠画泄漏）',
@@ -477,6 +494,17 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   assert.ok(
     !line.includes('layer.sourceRect'),
     '禁用 sourceRect 外扩：外扩区域会被缩放映射回 item 矩形（行压扁、右移，2026-11-12 实测）',
+  );
+  // 同一条陷阱在组级模糊层上重演过一次（2026-12-20：拖窗与大幅跳转后整行矮胖，
+  // 根因是源矩形四周外扩 15px ⇒ 45px 高的行竖向只剩 0.6 倍）。门必须同时盯住
+  // AmlGroupView，只盯行视图会漏。先剥整行注释，免得解释性文字自己触发关键字
+  const groupCode = group
+    .split('\n')
+    .filter((l) => !l.trim().startsWith('//'))
+    .join('\n');
+  assert.ok(
+    !groupCode.includes('layer.sourceRect') && !groupCode.includes('blurPad'),
+    '组级模糊层同样禁用 sourceRect 外扩（各向异性映射把字压扁，模糊尾部由 em 内缩吸收）',
   );
   // AMLL fade 语义：软边 = 单行行盒高 × fadeWidth（下限 0.0001），
   // 移除宿主的 em×1.2 与 [0.05, 1] 钳制
@@ -533,6 +561,8 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     '收藏态必须只切换爱心填充字形',
   );
   assert.ok(!skin.includes('actionButton.active'), '收藏态不得改变按钮背景或图标颜色');
+  // 更多外观按钮用宿主内置横向三点图标（dots：24×24 内 y=12 的 x=5/12/19 三点）
+  assert.ok(skin.includes('glyph: "dots"'), '更多外观按钮必须用宿主 dots 图标');
 
   // 封面投影：对照旧插件 .amms-cover-img 双层 box-shadow（12/40 + 2/8），
   // 用宿主 EchoSurfaceShadow（SDF 环带，不画源矩形）；无封面占位不投影
@@ -834,6 +864,28 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   assert.ok(
     frag.includes('srgbToLinear') && frag.includes('vec4(pm, outA)'),
     '片元着色器须线性化输出预乘 alpha（spectrum 同口径）',
+  );
+  // 扫掠方向门：GPU 着色器与原生切片必须把两端贴在带的同一侧。实机事故
+  // 2026-12-20 红/蓝对照：着色器原写 (textX − (center − fade/2))/fade，把带右
+  // 判成满亮 ⇒ 同一行同一帧原生画 dimColor、GPU 画 brightColor（整行反色），
+  // 表现为「切歌首帧整行已播色，GPU 接管后变了个样」
+  const maskExpr = /float m = clamp\(([^;]*)\)/.exec(frag);
+  assert.ok(maskExpr, '片元着色器须逐像素求带遮罩 m');
+  assert.ok(
+    maskExpr[1].indexOf('vMask.y') >= 0 &&
+      maskExpr[1].indexOf('vMask.y') < maskExpr[1].indexOf('vMask.x'),
+    `遮罩 m 必须由「带心 − 像素 x」求出（带左=扫掠已过=满亮），实际：${maskExpr[1]}`,
+  );
+  assert.ok(
+    frag.includes('mix(vDim.rgb, vPlayed.rgb, m)') &&
+      frag.includes('mix(vDim.a, vPlayed.a, m)') &&
+      renderer.includes('frame.dim = [line.dimColor') &&
+      renderer.includes('frame.played = [line.brightColor'),
+    'm=1 侧须取 vPlayed=brightColor（已唱侧），与原生 o=1 全亮分支同向；槽位喂反即两头错',
+  );
+  assert.ok(
+    line.includes('const oL = 0.5 + (center - x) / fade'),
+    '原生侧亮度公式须保持 0.5 + (带心 − 簇左缘)/软边（着色器方向的对照基准）',
   );
 
   // ---- 切歌入场（实机：切歌后 4−16 秒才出字，且先只在底部露出两行、上方
