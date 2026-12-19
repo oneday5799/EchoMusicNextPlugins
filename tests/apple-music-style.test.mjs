@@ -175,7 +175,6 @@ test('AMLL base modules are dependency-free ES modules consumable from QML and N
     'gpu-leases',
     'index',
     'interlude',
-    'is-cjk',
     'layout',
     'line-group',
     'mask-animator',
@@ -500,6 +499,20 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
         !/\"opacity\": (?:line\.)?solid(?:Bright|Dim)Color\.a/.test(pose),
       '整行单 pose 的 opacity 必须是 1，alpha 只由 color 携带一次',
     );
+  // 同一条乘法适用于扫掠切片路径的每个分支（全亮/全暗/交叉/暗基底）：
+  // 宿主 fragColor 的 pose.opacity 与 pose.color.alpha 相乘，任一处再带一遍
+  // alpha 就是平方。halo 描述子的 opacity 是辉光档位、不是行墨，是唯一例外
+  const sweepPoses = /function __sweepPosesCore\(\): var \{[\s\S]*?\n    \}/.exec(line);
+  assert.ok(sweepPoses, '缺少 __sweepPosesCore');
+  const sweepOpacity = [...sweepPoses[0].matchAll(/"opacity":\s*([^,\n]+)/g)].map((m) =>
+    m[1].trim(),
+  );
+  assert.ok(
+    sweepOpacity.length >= 4 &&
+      sweepOpacity.every((v) => v === '1' || v === 'emp.haloOpacity') &&
+      !sweepOpacity.some((v) => /\.a\b/.test(v)),
+    `扫掠 pose 的 opacity 只能是 1（halo 档位除外），实际：${sweepOpacity.join(' | ')}`,
+  );
   assert.ok(
     line.includes('layer.enabled: current && hasWordTiming'),
     '活动行必须离屏合成（逐 draw 行链 ρ 使切片叠画泄漏）',
@@ -960,6 +973,22 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     view.includes('readonly property bool gpuLive') &&
       view.includes('lyricView.bakeBudget = lyricView.bakePerFrame'),
     '视图须暴露 gpuLive 并每帧重置烘焙预算',
+  );
+  // 预算必须「只减不增、扣完即拒」，且 needsNativeInk 只在两个出口调用它：
+  // 同一帧被调用两次（移进绑定 / 加了一个 onRunLayoutChanged 触发点）就会
+  // 白扣一格，或把 bakeWaitSince 重置成当帧使宽限永不到期 → 该行走原生却
+  // 拿不到名额，整行空白直到 GPU 接管
+  assert.ok(
+    /function takeBakeSlot\(\): bool \{[^}]*if \(bakeBudget <= 0\)\s*return false;[^}]*bakeBudget--;\s*return true;/.test(
+      view,
+    ),
+    'takeBakeSlot 须先判 budget<=0 再自减（否则每帧多烘任意行，首帧 reveal 实测翻倍）',
+  );
+  const bakeCalls = (group.match(/view\.takeBakeSlot\(\)/g) ?? []).length;
+  assert.equal(
+    bakeCalls,
+    2,
+    `needsNativeInk 只应有「唱行必烘」与「宽限后按预算补」两处取名额调用（实际 ${bakeCalls}）`,
   );
   // 剔除是纯数据标记，不必再绑行视图的 visible：组的可见性变化本来就经 Qt
   // 递归传到每行 GlyphRun 的 itemChange（隐藏即 releaseResources，canvas 模式

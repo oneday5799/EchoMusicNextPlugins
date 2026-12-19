@@ -15,7 +15,6 @@ import {
   Spring,
   TimelineController,
   getPosYSpringPolicy,
-  isCJK,
 } from '../plugins/apple-music-style/qml/amll/base/index.mjs';
 
 function approx(actual, expected, epsilon = 1e-3, message) {
@@ -756,31 +755,6 @@ test('LayoutReasonStrategyMap and line core mirrors AMLL semantics', () => {
   assert.equal(LayoutReasonStrategyMap[LayoutReason.ContinuousScroll].snapPosY, true);
   assert.equal(LayoutReasonStrategyMap[LayoutReason.Seek].resetInterlude, true);
   assert.equal(LayoutReasonStrategyMap[LayoutReason.RebuildView].snapPosY, false);
-
-  // shouldEmphasize：CJK 长音节 ≥1s；非 CJK 2~7 字符且 ≥1s
-  assert.equal(LyricLineCore.shouldEmphasize({ word: '梦', startTime: 0, endTime: 1200 }), true);
-  assert.equal(LyricLineCore.shouldEmphasize({ word: '梦', startTime: 0, endTime: 900 }), false);
-  assert.equal(
-    LyricLineCore.shouldEmphasize({ word: 'o', startTime: 0, endTime: 1200 }),
-    false,
-    '单字符不强调',
-  );
-  assert.equal(
-    LyricLineCore.shouldEmphasize({ word: 'oh', startTime: 0, endTime: 1200 }),
-    true,
-    '2~7 字符且 ≥1s 应强调',
-  );
-  assert.equal(LyricLineCore.shouldEmphasize({ word: 'yeah', startTime: 0, endTime: 1200 }), true);
-  assert.equal(
-    LyricLineCore.shouldEmphasize({
-      word: 'supercalifragilistic',
-      startTime: 0,
-      endTime: 1200,
-    }),
-    false,
-  );
-  assert.equal(isCJK('你好'), true);
-  assert.equal(isCJK('hello'), false);
 });
 
 test('Spring defers parameter updates behind a delay', () => {

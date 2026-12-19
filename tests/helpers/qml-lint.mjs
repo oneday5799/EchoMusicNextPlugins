@@ -61,6 +61,12 @@ const files = readdirSync(pluginsDir)
   .filter((name) => !official.has(name) && statSync(join(pluginsDir, name)).isDirectory())
   .flatMap((name) => qmlFiles(join(pluginsDir, name)));
 
+if (files.length === 0) {
+  // 目录改名或整体被过滤掉时，零文件会让下面的判定无条件绿灯——门本身没跑
+  console.error('qml-lint: 没有找到任何自研 QML 文件，属性门未运行——请勿当作绿灯。');
+  process.exit(1);
+}
+
 const tool = findQmllint();
 if (!tool) {
   console.error(
@@ -71,6 +77,14 @@ if (!tool) {
 }
 
 const run = spawnSync(tool, files, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+if (run.error || run.status === null) {
+  // 启动失败或被信号杀掉（maxBuffer 溢出 / OOM）时输出为空，不能算无问题
+  console.error(
+    `qml-lint: qmllint 未能正常结束（${run.error ? run.error.message : `signal ${run.signal}`}）` +
+      `，共 ${files.length} 个自研 QML 文件未校验——请勿当作绿灯。`,
+  );
+  process.exit(1);
+}
 const output = `${run.stdout || ''}${run.stderr || ''}`;
 const fatal = output.split('\n').filter((line) => FATAL.some((pattern) => pattern.test(line)));
 const rel = (line) => line.replace(repoRoot + '/', '').replace(/\\/g, '/');
