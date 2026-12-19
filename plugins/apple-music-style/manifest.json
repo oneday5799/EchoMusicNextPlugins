@@ -33,5 +33,9 @@
   },
   "capabilities": ["lyricsPage", "navigation", "hostSettings", "graphics"],
   "contexts": ["main"],
-  "tags": ["播放页", "歌词", "皮肤"]
+  "tags": ["播放页", "歌词", "皮肤"],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/apple-music-style-v1.0.2/apple-music-style-1.0.2.echomod",
+    "sha256": "933fb34fc2b7671c3e7cfe8a6a99e5717d5ac9720f4af3b51e21371c40c05bfa"
+  }
 }
