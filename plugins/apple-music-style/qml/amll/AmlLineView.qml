@@ -531,8 +531,9 @@ Item {
     //   行末强调字实测：续 右缘外扩 21px 处亮 +15 后直落背景）。钳小后覆盖
     //   贴字形、外扩仅 8 逻辑 px、雾尾 ≤+2 亮度不可见，且更贴 AMLL
     //   text-shadow .1em 的紧贴观感；宿主把 glow 烘进紧贴 rect 的 packed
-    //   纹理（LyricLine.cpp:443，无外扩）同此观感。GPU 路径逐像素环采无此
-    //   限制，直接用意图半径。
+    //   纹理（LyricLine.cpp:443，无外扩）同此观感。GPU 路径同样钳到 ≤2：
+    //   环采没有 tile 雾尾，但大半径会把最外环画在字形轮廓外，读作比字大一
+    //   圈的描边（见 gpuFrameData 的 haloRadius 注）。
     // - haloOpacity：宿主 shader 合成把 halo 乘 bright.a：辉光随亮色 alpha
     //   渐入渐出（blurBase×env×brightColor.a）
     function __glyphEmphasis(span, i): var {
@@ -689,8 +690,8 @@ Item {
             const center = centers[span.idx];
             const g0 = center - fade * 0.5, g1 = center + fade * 0.5;
             // 强调词逐字动画（宿主 LyricLine::pose 同式，包络 rise/fall 分段）。
-            // 数学提取到 __glyphEmphasis 与 GPU 路径共用；halo 半径在切片路径
-            // 仍钳到 ≤2（GPU 路径用真实意图半径，见 __glyphEmphasis 注）
+            // 数学提取到 __glyphEmphasis 与 GPU 路径共用；halo 半径两条路径都钳到
+            // ≤2（见 __glyphEmphasis 注）。
             const emp = line.__glyphEmphasis(span, i);
             const ex = emp ? emp.ex : 0;
             const ey = emp ? emp.ey : 0;
@@ -958,7 +959,11 @@ Item {
                     "bandCenter": center - (bases[i] - (Number(g.x) || 0)),
                     "fade": fade,
                     "alpha": 1,
-                    "haloRadius": emp ? emp.haloRadius : 0,
+                    // 半径与切片路径同钳（见 __glyphEmphasis 注）：GPU 逐像素环采
+                    // 虽无宿主 tile 的整矩形发雾，但意图半径（em×0.12，40px 字号
+                    // ≈5px）仍会把 3 环采的最外环画在字形轮廓之外，读作「比字大一
+                    // 圈的高亮描边」（2026-12-20 用户实测行末强调字）。
+                    "haloRadius": emp ? Math.min(2, emp.haloRadius) : 0,
                     "haloOpacity": emp && emp.haloOpacity > 0.01 ? emp.haloOpacity : 0,
                     // 所选 mip 级的图集页下标（渲染器结合租约 token 解析资源
                     // 并分组 pass）

@@ -2,7 +2,8 @@
 // AMLL 扫掠主文本 GPU 渲染——片元着色器。
 // 逐像素带遮罩（CSS mask 线性渐变的精确等价）取代宿主 pose 切片 + 外伸
 // 近似；墨色直通 alpha（无切片叠画 ⇒ 不再需要不透明外观与背景估计锚定）；
-// 辉光 = 覆盖率 8 tap 环采（半径即真实意图半径，无宿主 16px 档钳制）。
+// 辉光 = 覆盖率三环（0.4r/0.8r/1.2r）加权环采（半径由宿主侧钳到 ≤2 逻辑
+// px，与切片路径同档），随扫掠带遮罩渐入。
 // 工作目标为线性预乘 RGBA（gpu-glyph-atlases.md「普通覆盖直接乘线性前
 // 景色」；spectrum.frag 同口径 fragColor = vec4(rgb*alpha, alpha)）：
 // 实例色以 sRGB 分量到达（Qt.color），先在 sRGB 域做带内插值（与 QML
@@ -70,17 +71,27 @@ void main()
     vec3 ink = mix(vDim.rgb, vPlayed.rgb, m);
     float body = cov * mix(vDim.a, vPlayed.a, m) * vAlpha.x * vAlpha.y;
     vec3 pm = srgbToLinear(ink) * body;
-    // 辉光：以亮色向外 8 tap 环采覆盖率的低频项；半径用真实意图半径
-    // （逻辑 px），摆脱宿主 pose 四边形外扩直边与 16px 模糊档钳制。
+    // 辉光：向外环采覆盖率的低频项；半径是宿主侧已钳到 ≤2 逻辑 px 的意图半径，
+    // 与切片路径同档（宿主另有 pose 四边形外扩直边与 16px 模糊档钳制）。
+    // 单半径 8 tap 是 8 份不衰减的偏移副本——笔画外缘留下一圈比字形大出
+    // radius 的硬边描边（2026-12-20 用户实测「播放行末尾关键字高亮描边」：
+    // 句尾词 blurBase 额外 ×1.5，半径最大最显眼）。CSS text-shadow .1em 是
+    // 高斯剖面，中心亮向外衰减，故按 0.4r/0.8r/1.2r 三环加权（权重和 1，
+    // 峰值亮度不变）；半径本身由宿主侧钳到 ≤2，见上一条。
+    // 另乘带遮罩 m：切片路径的 halo 随每片切片自身的颜色走（未唱片是暗色
+    // halo，几乎不可见），原先无条件取亮色会在扫掠还没到的字上先画亮环。
     float glow = 0.0;
-    if (vAlpha.z > 0.01 && vAlpha.w > 0.003) {
+    if (vAlpha.z > 0.01 && vAlpha.w > 0.003 && m > 0.0) {
         vec2 t = vTexel * vAlpha.z;
         float g = 0.0;
         for (int k = 0; k < 8; ++k) {
             float ang = 0.78539816 * float(k);
-            g += coverage(vUv + vec2(cos(ang), sin(ang)) * t);
+            vec2 dir = vec2(cos(ang), sin(ang)) * t;
+            g += 0.5 * coverage(vUv + dir * 0.4);
+            g += 0.3 * coverage(vUv + dir * 0.8);
+            g += 0.2 * coverage(vUv + dir * 1.2);
         }
-        glow = g * 0.125 * vAlpha.w;
+        glow = g * 0.125 * vAlpha.w * m;
     }
     float outA = body + glow * (1.0 - body);
     pm += srgbToLinear(vPlayed.rgb) * (glow * (1.0 - body));

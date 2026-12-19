@@ -868,6 +868,55 @@ test('视口剔除与滚回（整曲全借）：稳态不产生任何租约变�
   assert.equal(h.surface.frames.length, submits + 2, '稳态每帧恰一次提交、无清屏');
 });
 
+// 实机「字体粗细调完毫无反应」（2026-12-20）：字重只改 QFont，CJK 下 advance
+// 宽度几乎不变，失效判定只看 text/width 时租约永不作废——宿主按新字体重备的
+// 墨永远进不来（暂停态 849→900 逐像素相同）。字体必须参与比较，且比较得按值：
+// QML 每次读 line.font 都返回新的值包装，比引用会让每帧都判定过期、让位风暴。
+test('字体变化作废借出的墨：改字重后让位重借，同值换绑不抖动', async (t) => {
+  const h = await createHarness(t, { count: 12 });
+  const { renderer } = h;
+  h.takeOver();
+  const sig = renderer.leases.get(0).font;
+  assert.ok(typeof sig === 'string' && sig.length > 0, '借入时记下字体签名');
+
+  const imports = h.surface.imports.length;
+  const disposes = h.disposes();
+  for (const line of h.view.lines) line.font = { pixelSize: 48 };
+  for (let i = 0; i < 10; ++i) {
+    h.tick();
+    assertNoBlankFrame(h);
+  }
+  assert.equal(h.surface.imports.length, imports, '同值字体换绑不得重借');
+  assert.equal(h.disposes(), disposes);
+
+  for (const line of h.view.lines) line.font = { pixelSize: 48, weight: 300 };
+  h.tick();
+  assert.equal(renderer.phase, renderer.phasePreparing, '字重变了要让位重借');
+  h.takeOver();
+  assert.notEqual(renderer.leases.get(0).font, sig, '重借后记的是新字体签名');
+  assert.equal(drawnLines(h).length, 12, '新墨就绪后照常全量接管：字体变化不能把行留在原生');
+  assertNoBlankFrame(h);
+  assert.ok(h.disposes() > disposes, '过期租约按让位纪律交还');
+});
+
+// 回归：把失效判定退回「只比 text/width」（修掉之前的样子）——同一场景下渲染器
+// 毫无反应，租约一直带着旧字体，屏幕上永远是旧字重
+function staleIgnoresFont(source) {
+  return source.replace(/\n\s*\|\|\s*entry\.font !== fontSignature\(line\.font\);/, ';');
+}
+
+test('回归（字体不参与失效判定）：改字重不重借，行一直用旧墨', async (t) => {
+  const h = await createHarness(t, { count: 12, patch: staleIgnoresFont });
+  const { renderer } = h;
+  h.takeOver();
+  const imports = h.surface.imports.length;
+
+  for (const line of h.view.lines) line.font = { pixelSize: 48, weight: 300 };
+  for (let i = 0; i < 20; ++i) h.tick();
+  assert.equal(h.surface.imports.length, imports, '旧版：字重变了也不重借');
+  assert.equal(renderer.phase, renderer.phaseLive, '旧版：状态机根本不知道墨已过期');
+});
+
 test('全部行滚出视口（live）：只清屏一次，其后不提交；滚回当帧即画', async (t) => {
   const h = await createHarness(t, { count: 12 });
   const { renderer } = h;

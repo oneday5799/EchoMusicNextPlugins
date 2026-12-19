@@ -914,6 +914,42 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     '原生侧亮度公式须保持 0.5 + (带心 − 簇左缘)/软边（着色器方向的对照基准）',
   );
 
+  // 辉光剖面门（实机 2026-12-20「句尾关键字比字形大出一圈高亮描边」）：单一半
+  // 径的等权环采 = 8 份不衰减的偏移副本，笔画外缘留下硬边描边。要多半径加权
+  // （向外衰减，对齐 CSS text-shadow 的高斯剖面）且随带遮罩渐入（未唱侧不画亮
+  // 环）；权重和为 1 保证峰值亮度与改动前一致。
+  const glowBlock = /float glow = 0\.0;([\s\S]*?)float outA/.exec(frag);
+  assert.ok(glowBlock, '片元着色器须有独立的辉光段');
+  const glowRadii = [...glowBlock[1].matchAll(/dir \* ([\d.]+)/g)].map((mm) => Number(mm[1]));
+  const glowWeights = [...glowBlock[1].matchAll(/g \+= ([\d.]+) \* coverage/g)].map((mm) =>
+    Number(mm[1]),
+  );
+  assert.ok(
+    glowRadii.length >= 2 && new Set(glowRadii).size === glowRadii.length,
+    `辉光须按多个半径取样（向外衰减），不能是单半径等权：${glowRadii}`,
+  );
+  assert.ok(
+    glowWeights.length === glowRadii.length &&
+      Math.abs(glowWeights.reduce((a, b) => a + b, 0) - 1) < 1e-9,
+    `环采权重须与半径一一对应且和为 1（峰值亮度不变）：${glowWeights}`,
+  );
+  assert.match(
+    glowBlock[1],
+    /glow = [\s\S]*\* m;/,
+    '辉光须随带遮罩 m 渐入：扫掠未到的字不画亮环（切片路径的 halo 随切片颜色走）',
+  );
+  // 半径档位门：意图半径 = ceil(em×blurBase×0.15)，40px 字号可到 5px，最外环
+  // 落在字形轮廓之外，读作「比字大出一圈」的描边。切片路径 2026-11-15 已钳到
+  // ≤2，GPU 路径必须同档，否则两条路径的句尾强调字观感分叉。
+  const sliceRadius = /"radius": Math\.min\((\d+), emp\.haloRadius\)/.exec(line);
+  const gpuRadius = /"haloRadius": emp \? Math\.min\((\d+), emp\.haloRadius\)/.exec(line);
+  assert.ok(sliceRadius && gpuRadius, '两条路径的 halo 半径都须显式钳档');
+  assert.strictEqual(
+    gpuRadius[1],
+    sliceRadius[1],
+    `GPU 环采半径档位须与切片路径一致（切片 ${sliceRadius[1]}，GPU ${gpuRadius[1]}）`,
+  );
+
   // ---- 切歌入场（实机：切歌后 4−16 秒才出字，且先只在底部露出两行、上方
   // 大片空白）----
   // 1) 组创建即不可见：创建期可见会让每行 GlyphRun 在构造时做完整字形烘焙，

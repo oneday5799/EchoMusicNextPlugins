@@ -289,9 +289,21 @@ Item {
             // 行已销毁
         }
     }
-    // 借出时的墨与显示行是否仍一致：文本/换行宽度变了，墨就作废
+    // 备墨只取决于这些字体字段——宿主 styledUiFont 也是按它们重建 QTextLayout
+    // （UiTypography.cpp:9）。QML 的 font 是值包装，没有可靠的相等比较，取签名。
+    function fontSignature(f: var): string {
+        if (!f)
+            return "";
+        return f.family + "|" + f.pixelSize + "|" + f.pointSize + "|" + f.weight + "|"
+                + (f.bold ? 1 : 0) + "|" + (f.italic ? 1 : 0) + "|" + f.letterSpacing;
+    }
+    // 借出时的墨与显示行是否仍一致：文本/换行宽度/字体变了，墨就作废。
+    // 字体必须参与比较：字重只改 QFont，CJK 下 advance 宽度几乎不变，早先只比
+    // text/width 时「字体粗细」调完毫无反应——实机 2026-12-20 暂停态同一行
+    // 849→900 逐像素相同（ink 5045/5045），而重借后 300→900 是 2939→6582。
     function entryStale(entry: var, line: var): bool {
-        return !line || entry.text !== line.text || entry.width !== line.width;
+        return !line || entry.text !== line.text || entry.width !== line.width
+                || entry.font !== fontSignature(line.font);
     }
     function leaseErrorText(): string {
         // importGlyphAtlas null 无直接错误串：引用 graphics.errorMessage 兜底
@@ -571,6 +583,8 @@ Item {
             "streak": 0,
             "text": line.text,
             "width": line.width,
+            // 武装墨源时用的字体签名（entryStale 的第三项）
+            "font": fontSignature(line.font),
             "dead": false
         };
         const pending = entry;
