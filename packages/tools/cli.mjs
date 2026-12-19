@@ -28,7 +28,7 @@ echo-plugin check-published [--root <repository>] [--repo <github-url>] [--scope
 echo-plugin check-index [--root <repository>]
 echo-plugin check-sdk [--host <executable>]
 echo-plugin sdk-sync --host <executable>
-echo-plugin test-host [package.echomod] --host <executable> [--runtime-test <executable>] [--suite all|ui|startup|favorites|websocket|climax|dynamic-cover|management|lyrics|sharing|dialogs|graphics] [--root <repository>]`;
+echo-plugin test-host [package.echomod] --host <executable> [--runtime-test <executable>] [--suite all|ui|startup|favorites|websocket|climax|dynamic-cover|appearance|management|lyrics|sharing|dialogs|graphics|touchpad] [--root <repository>]`;
 
 try {
   const { positionals, values } = parseArgs({
@@ -149,14 +149,22 @@ try {
           'websocket',
           'climax',
           'dynamic-cover',
+          'appearance',
           'management',
           'lyrics',
           'sharing',
           'dialogs',
           'graphics',
+          'touchpad',
         ].includes(values.suite)
       )
         throw new Error('Unknown host test suite');
+      const touchpadTests = [
+        'nativeTouchpadAccessAndPlatformStatus',
+        'touchpadHybridFramesAndGestures',
+        'touchpadSubscriptionsAndRetirement',
+        'photoWallNativeTouchpad',
+      ];
       const dynamicCoverTests = [
         'pluginDynamicCoverPresentation',
         'pluginOptionalBusinessResponses',
@@ -194,6 +202,12 @@ try {
         'outboundWebSocketHostProxy',
         'localWebSocketUpgradeBinaryPingAndLimits',
         'localWebSocketConfiguredLimits',
+      ];
+      const appearanceTests = [
+        'appearanceProductionThemeSkinAndMini',
+        'appearanceSkinHostBackground',
+        'appearanceWallpaperHostBackground',
+        'appearanceNativeFallbackRetirement',
       ];
       const compositionTests = [
         'pluginClipboardReadsSubscriptionsAndRevocation',
@@ -239,7 +253,7 @@ try {
         'uiPartMountsReplaceAndRetire',
         'uiPartsProductionPlaybackAndMini',
         'uiPartInstanceStylesAndLeasesStayBounded',
-        'appearanceProductionThemeSkinAndMini',
+        ...appearanceTests,
         'appearanceMaterialsAndRouteLifecycle',
       ];
       const result = await execute(
@@ -250,19 +264,23 @@ try {
           'websocket',
           'climax',
           'dynamic-cover',
+          'appearance',
           'management',
           'lyrics',
           'sharing',
           'dialogs',
           'graphics',
+          'touchpad',
         ].includes(values.suite)
           ? {
               startup: ['processLaunchFlagAcrossPluginScopes'],
               favorites: favoriteTests,
               graphics: graphicsTests,
+              touchpad: touchpadTests,
               websocket: websocketTests,
               climax: ['playbackClimaxReadModelAndEvents'],
               'dynamic-cover': dynamicCoverTests,
+              appearance: appearanceTests,
               management: managementTests,
               lyrics: [
                 'lyricControlsAndProgressSnapping',
@@ -298,6 +316,7 @@ try {
               ...(values.suite === 'ui'
                 ? []
                 : [
+                    ...touchpadTests,
                     ...dynamicCoverTests,
                     ...managementTests,
                     ...graphicsTests,
