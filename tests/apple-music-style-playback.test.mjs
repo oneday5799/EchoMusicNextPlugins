@@ -8,6 +8,7 @@ import {
   favoriteState,
   liveStatus,
   lyricPreviewText,
+  sameArtistRefs,
 } from '../plugins/apple-music-style/qml/playback-status.mjs';
 
 // 从 index 之前最近的对象字面量起点起，按花括号配平截出整块 QML 对象
@@ -139,6 +140,40 @@ test('高潮刻度：坏值行丢弃，止点坏值或倒挂按点处理', () =>
   assert.deepEqual(climaxTicks([{ start: 0.4, end: 0.2 }]), [0.4]);
 });
 
+test('歌手引用判等：id 与 name 逐位比，不可读长度的按空表', () => {
+  assert.equal(sameArtistRefs([], []), true);
+  assert.equal(sameArtistRefs(undefined, []), true);
+  assert.equal(sameArtistRefs([null], [{}]), true);
+  // 宿主侧 id 是数字，SDK 到插件是字符串，同一位歌手必须判为相同
+  assert.equal(sameArtistRefs([{ id: 123, name: 'A' }], [{ id: '123', name: 'A' }]), true);
+  assert.equal(sameArtistRefs([{ id: '1', name: 'A' }], [{ id: '1', name: 'B' }]), false);
+  assert.equal(sameArtistRefs([{ id: '1', name: 'A' }], [{ id: '2', name: 'A' }]), false);
+  assert.equal(sameArtistRefs([{ id: '1', name: 'A' }], []), false);
+  assert.equal(sameArtistRefs([], [{ id: '1', name: 'A' }]), false);
+});
+
+test('歌手引用判等：宿主给的是 QVariantList 的 V4 包装（非数组，只有 length 与下标）', () => {
+  // 真机探针 2026-12-20：type=object isArray=false len=8。只认 Array.isArray 会把
+  // 它读成空表 ⇒ 永远判「相同」⇒ artistRefs 恒空 ⇒ 皮肤退回纯文本。
+  const wrap = (rows) => ({ length: rows.length, ...Object.assign({}, rows) });
+  const likeA = wrap([
+    { id: 1, name: 'A' },
+    { id: 2, name: 'B' },
+  ]);
+  const likeB = wrap([
+    { id: '1', name: 'A' },
+    { id: '2', name: 'B' },
+  ]);
+  assert.equal(Array.isArray(likeA), false, '用例本身须是非数组');
+  assert.equal(sameArtistRefs([], likeA), false);
+  assert.equal(sameArtistRefs(likeA, likeB), true);
+  assert.equal(sameArtistRefs(likeA, wrap([{ id: 1, name: 'A' }])), false);
+  // null / 无 track：按空表，两侧都空判相同（不会误换新引用）
+  assert.equal(sameArtistRefs(likeA, null), false);
+  assert.equal(sameArtistRefs([], null), true);
+  assert.equal(sameArtistRefs('nope', []), true);
+});
+
 test('派生状态模块保持 QML V4 可解析的 ES2016 语法（无 ?./??）', async () => {
   const source = await readFile(
     fileURLToPath(new URL('../plugins/apple-music-style/qml/playback-status.mjs', import.meta.url)),
@@ -146,6 +181,38 @@ test('派生状态模块保持 QML V4 可解析的 ES2016 语法（无 ?./??）'
   );
   assert.ok(!/\?\.|\?\?/.test(source), 'playback-status.mjs 不得使用 ES2020 语法');
   assert.ok(!/from ['"]node:/.test(source), '产物不得依赖 Node 内置模块');
+});
+
+test('+N 溢出菜单：交给宿主 EchoArtistLinks 的 artists 必须是内容稳定的引用', async () => {
+  // 宿主 EchoArtistLinks.qml 在 onArtistsChanged 里 overflowOwner.close()；
+  // player.snapshot 每次读取都是宿主现造的新映射（clock tick 即 snapshotChanged），
+  // 直接绑 snapshot.track.artistLinks 会让弹窗在播放时按 tick 被关掉。
+  const pluginRoot = fileURLToPath(new URL('../plugins/apple-music-style/', import.meta.url));
+  const skin = await readFile(pluginRoot + 'qml/Skin.qml', 'utf8');
+  assert.ok(
+    !/artists:\s*root\.player\.snapshot/.test(skin),
+    'EchoArtistLinks.artists 不得直接绑 snapshot 现造的新数组',
+  );
+  const block = balancedBlock(skin, skin.indexOf('id: artistLinks'));
+  assert.ok(block.length > 0, '未找到 EchoArtistLinks 实例');
+  assert.match(block, /artists:\s*root\.artistRefs\b/, 'artists 须绑到稳定缓存');
+  assert.match(block, /visible:\s*root\.artistRefs\.length\s*>\s*0\b/, '可见性须与同一份缓存一致');
+  assert.ok(
+    skin.includes('if (!PlaybackStatus.sameArtistRefs(root.artistRefs, next))'),
+    '缓存须先按内容判等，再决定是否换新引用',
+  );
+  // 同步只能写在信号处理器里：属性绑定内改别的属性会被宿主判为 Binding loop，
+  // 整份皮肤降级（2026-12-20 真机日志 Skin.qml:138）
+  assert.ok(!/readonly property var artistRefs:\s*\{/.test(skin), 'artistRefs 不得是绑定块');
+  assert.match(skin, /function syncArtistRefs\(\): void\s*\{/, '同步须是可调用函数');
+  assert.ok(
+    skin.includes(
+      'function onSnapshotChanged(): void {\n            root.syncArtistRefs();\n        }',
+    ),
+    '须在 player.snapshotChanged 上同步',
+  );
+  const done = balancedBlock(skin, skin.indexOf('root.findPageMotion();'));
+  assert.ok(done.includes('root.syncArtistRefs();'), '首次装载须播种 artistRefs');
 });
 
 test('播放区接线对照宿主 PlaybackProgress / EchoSlider / PlaybackLiveStatus', async () => {

@@ -62,6 +62,43 @@ export function liveStatus(snapshot) {
   return 'normal';
 }
 
+function listLike(value) {
+  if (!value || typeof value !== 'object') return null;
+  const length = Number(value.length);
+  return Number.isFinite(length) && length >= 0 ? value : null;
+}
+
+/**
+ * 两份歌手引用是否为同一份内容。
+ *
+ * 宿主 EchoArtistLinks 在 artists 变更信号上直接关掉「+N」溢出菜单（菜单项是
+ * 上一次数据的快照，留着会点进错人）。而 player.snapshot 每次读取都是宿主现造
+ * 的新映射，播放时每个 clock tick 都会重发，所以按引用交给宿主会让弹窗一闪即
+ * 收。这里按内容判等，内容没变就保住旧引用。
+ *
+ * 序列按「可读 length + 下标」取，不用 Array.isArray 把关：宿主 SDK 交给插件的
+ * artistLinks 是 QVariantList 的 V4 包装对象（typeof 'object'、Array.isArray 为
+ * false），只认数组会把它读成空表（2026-12-20 真机探针：isArray=false len=8）。
+ *
+ * @param {Array<object>|object} [a] 旧引用；不可读长度的按空表处理
+ * @param {Array<object>|object} [b] 新引用
+ * @returns {boolean} 逐位 id 与 name 相同（各自字符串化：宿主侧 id 是数字，
+ *   SDK 到插件是字符串）且长度相同
+ */
+export function sameArtistRefs(a, b) {
+  const left = listLike(a);
+  const right = listLike(b);
+  const leftCount = left ? left.length : 0;
+  const rightCount = right ? right.length : 0;
+  if (leftCount !== rightCount) return false;
+  for (let i = 0; i < leftCount; ++i) {
+    const x = left[i] || {};
+    const y = right[i] || {};
+    if (String(x.id) !== String(y.id) || String(x.name) !== String(y.name)) return false;
+  }
+  return true;
+}
+
 function appendLine(parts, value) {
   const text = String(value == null ? '' : value);
   if (text.trim().length > 0) parts.push(text);

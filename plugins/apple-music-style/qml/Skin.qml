@@ -127,6 +127,21 @@ Item {
         root.climaxTicks = PlaybackStatus.climaxTicks(rows);
     }
     onClimaxModelChanged: root.syncClimaxTicks()
+    // 歌手「+N」溢出菜单：宿主 EchoArtistLinks 在 artists 变更信号上直接 close()
+    // 菜单（菜单项是上一份数据的快照，留着会点进错人），而 player.snapshot 每次读取
+    // 都是宿主现造的新映射、播放时每个 clock tick 重发一次 —— 直接把
+    // snapshot.track.artistLinks 交给宿主，弹窗就会在播放时按 tick 一闪即收（暂停
+    // 不 tick 才正常）。这里按内容判等：歌手序列没变就保住旧引用。宿主自己的调用点
+    // 拿的是模型里的稳定引用，不会命中这条。
+    // 同步只在 snapshotChanged 里做：写成绑定会在属性求值中改别的属性，宿主判为
+    // Binding loop 并整份皮肤降级（2026-12-20 真机日志 Skin.qml:138）。
+    property var artistRefs: []
+    function syncArtistRefs(): void {
+        const track = root.player.snapshot.track;
+        const next = track ? track.artistLinks : null;
+        if (!PlaybackStatus.sameArtistRefs(root.artistRefs, next))
+            root.artistRefs = next ? next : [];
+    }
 
     function num(value: var, fallback: real, min: real, max: real): real {
         const parsed = Number(value);
@@ -378,9 +393,16 @@ Item {
             root.syncClimaxTicks();
         }
     }
+    Connections {
+        target: root.player
+        function onSnapshotChanged(): void {
+            root.syncArtistRefs();
+        }
+    }
     Component.onCompleted: {
         root.findPageMotion();
         root.syncClimaxTicks();
+        root.syncArtistRefs();
         // 弹层 viper 档过滤开关（宿主 playback.viperQualityEnabled；关闭时宿主
         // 弹层直接隐藏三档，此处同语义——隐藏而非禁用）
         const viperRead = root.plugin.settings.read('playback');
@@ -663,8 +685,8 @@ Item {
                         EchoArtistLinks {
                             id: artistLinks
                             Layout.fillWidth: true
-                            visible: root.player.snapshot.track.artistLinks.length > 0
-                            artists: root.player.snapshot.track.artistLinks
+                            visible: root.artistRefs.length > 0
+                            artists: root.artistRefs
                             font: Theme.font(22, 700)
                             color: "#ccffffff"
                             hoverColor: root.am.text
