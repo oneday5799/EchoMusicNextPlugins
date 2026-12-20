@@ -95,6 +95,11 @@
     {
       "id": "liquid-glass",
       "path": "plugins/liquid-glass"
+    },
+    {
+      "id": "echo-remote-win",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/echo-remote-win"
     }
   ]
 }

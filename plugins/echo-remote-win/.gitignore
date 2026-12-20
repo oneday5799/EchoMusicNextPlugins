@@ -1,0 +1,2 @@
+# 桥接程序是构建产物，不进 Git：打包前先运行 bridge-src/build.ps1 生成。
+bin/
