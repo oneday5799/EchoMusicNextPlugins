@@ -330,7 +330,13 @@ Item {
     function __refreshGeometry(): void {
         // 由整行塑形结果重建词的连续坐标跨度；同一行内词元共享基线 y，
         // 行前缀 = 之前各行横向步进之和
-        const m = line.runMetrics;
+        // 取宿主当前布局，不取 line.runMetrics：本函数由 run.onLayoutChanged 触发，
+        // 宿主在 rebuild() 里先写 metrics 再发信号（GlyphRun.cpp:2018-2044），直读
+        // 必是新一代；而 runMetrics 绑定是同一信号的另一个接收者，与处理器的先后
+        // 无保证。滞后一代时词跨度/簇基/遮罩关键帧全建在旧像素坐标上，而宿主按新
+        // 布局出画——缩窗后旧带心越过新字形右缘，整行读作已唱（实机 2026-12-20
+        // 23:00:44.290 探针 boundAdv 24 / directAdv 46）
+        const m = run.metrics.length > 0 ? run.metrics[0] : null;
         __metricsCache = m;
         const graphemes = m ? m.graphemes : [];
         const rows = [];

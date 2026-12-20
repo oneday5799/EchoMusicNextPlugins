@@ -4,6 +4,7 @@ import test from 'node:test';
 
 import * as GpuFrame from '../plugins/apple-music-style/qml/amll/base/gpu-frame.mjs';
 import * as GpuLeases from '../plugins/apple-music-style/qml/amll/base/gpu-leases.mjs';
+import * as MaskAnimator from '../plugins/apple-music-style/qml/amll/base/mask-animator.mjs';
 
 // AmlGpuRenderer 接管纪律的行为测试：把 QML 里的函数体原样切出来，挂到
 // 一个带组件属性的模拟对象上执行（宿主 surface/租约/墨源/行全部是假对象）。
@@ -1860,4 +1861,71 @@ test('回读行序与预期相反（首行在底）：按相反行序复核，�
   broken.takeOver();
   broken.selfCheck();
   assert.ok(broken.renderer.mistrusted);
+});
+
+// 行几何重建的取数时机。宿主 GlyphRun::rebuild() 先写 d->metrics 再 emit
+// layoutChanged（GlyphRun.cpp:2018-2044），所以「直读 run.metrics」在处理器里
+// 一定是新布局；而组件自己的 readonly property runMetrics 是同一信号的另一个
+// 接收者，与 onLayoutChanged 的先后无保证。实机 2026-12-20 23:00:44.290 探针：
+// 字号 24→46 那一次刷新里绑定值还是上一代（boundAdv 24 / directAdv 46，
+// boundH 32 / directH 61），词跨度、簇基与遮罩关键帧于是全建在旧像素坐标上；
+// 缩小时旧坐标比新字形更靠右，整行读作已唱（用户报「拖小窗口进度增加」）。
+test('几何重建取宿主当前布局，不取可能滞后一代的 runMetrics 绑定值', async () => {
+  const source = await readFile(
+    new URL('../plugins/apple-music-style/qml/amll/AmlLineView.qml', import.meta.url),
+    'utf8',
+  );
+  const layout = (step) => ({
+    height: step + 15,
+    baseline: step,
+    graphemes: Array.from({ length: 6 }, (_, i) => ({
+      start: i,
+      length: 1,
+      x: i * step,
+      y: 0,
+      advance: step,
+      clusterStart: i,
+    })),
+  });
+  const view = {
+    // 上一代布局：模拟尚未重算的绑定值
+    runMetrics: layout(24),
+    // 宿主当前布局
+    run: { metrics: [layout(46)] },
+    text: '一二三四五六',
+    words: [
+      { text: '一二', t0: 0, t1: 1000 },
+      { text: '三四', t0: 1000, t1: 2000 },
+      { text: '五六', t0: 2000, t1: 3000 },
+    ],
+    em: 46,
+    fade: 15,
+    rowHeight: 40,
+    wordSpans: [],
+    clusterBases: [],
+    maskLineStart: 0,
+    maskLineEnd: 0,
+    refreshLifts: () => {},
+    MaskAnimator,
+  };
+  view.line = view;
+  for (const [name, params, body] of componentFunctions(source)) {
+    view[name] = new Function(...params, `with (this) { ${body} }`);
+  }
+  // 上浮位移与遮罩取数无关，桩掉（它另依赖 animateWords/lifts 一组状态）
+  view.refreshLifts = () => {};
+  view.__refreshGeometry();
+  assert.deepEqual(
+    view.wordSpans.map((s) => Math.round(s.x0)),
+    [0, 92, 184],
+    '词起点须按当前布局的像素步进，不得沿用上一代',
+  );
+  assert.equal(Math.round(view.wordSpans[2].x1), 276, '末词右缘须是当前行的行末');
+  assert.equal(Math.round(view.clusterBases[5]), 230, '簇基须与当前布局同源');
+  assert.equal(view.rowHeight, 61, '单行行盒高须取当前布局');
+  // 宿主清空布局（releaseResources 后重备）时不得退回绑定值造出假跨度
+  view.run = { metrics: [] };
+  view.__refreshGeometry();
+  assert.deepEqual(view.wordSpans, [], '无当前布局即无词跨度');
+  assert.equal(view.clusterBases.length, 0, '簇基须同步清空');
 });
