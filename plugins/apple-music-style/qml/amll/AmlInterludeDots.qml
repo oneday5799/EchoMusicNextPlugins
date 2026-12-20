@@ -57,8 +57,12 @@ Item {
     // 内容盒（呼吸缩放/容器透明度宿主）；外层 item 只承担 x/y 定位。
     // content.x = em 让圆点坐标系原点落在歌词文本左对齐线上，配合
     // transformOrigin: Item.Left，呼吸/退场缩放以首点左缘为原点向右展开
+    // visible 门照 groupsHost：帧循环只在 scrollable 为真时跑（AmlLyricView
+    // 的 ticker），切到未同步歌词后没人在提交，不自己断开就把最后一次快照
+    // 冻在静态列上。外层 dots.visible 已被 commitFrame 命令式写入占用
     Item {
         id: content
+        visible: flow.scrollable
         x: dots.em
         width: parent.width - dots.em
         height: parent.height

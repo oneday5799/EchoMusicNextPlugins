@@ -5,6 +5,11 @@
  * （getSnapshot），由 QML 视图逐帧读取并应用到圆点 Item 上。
  * 自我推进的演出时钟（playing 时按 delta 累加）与 syncClock 的媒体时钟
  * 对齐机制保持不变。
+ *
+ * 与原版的一处修正：原版在 setInterlude/dismiss 的立即隐藏路径上先调
+ * cancelFadeOut 把相位改成 idle，hidePerformance 据此判定「没在显示」而跳过
+ * 快照清零，淡出途中被打断时三点会永久留在屏幕上。本移植去掉该调用（两条
+ * 出口的相位都由后续赋值决定），原版同一缺陷在此不复现。
  */
 
 import { bezier, clamp01 } from './easing.mjs';
@@ -134,7 +139,8 @@ export class InterludeDots {
       return this.phase === 'performing';
     }
 
-    this.cancelFadeOut();
+    // 不预先 cancelFadeOut：下面两条出口（时长不足直接隐藏 / enterPerforming）
+    // 都会自行置相位，提前置 idle 只会让隐藏分支误判「本来就没在显示」
     this.startTime = startTime;
     this.endTime = endTime;
     this.currentTime = currentTime ?? startTime;
@@ -203,7 +209,8 @@ export class InterludeDots {
     }
 
     if (immediate || !this.playing) {
-      this.cancelFadeOut();
+      // 不预先 cancelFadeOut：hidePerformance 靠「相位非 idle」判断有没有可见
+      // 内容要抹掉，先把淡出相位改成 idle 会让脏快照留在 getSnapshot 里
       this.hidePerformance();
       return;
     }
@@ -317,16 +324,6 @@ export class InterludeDots {
   /** 结束演出，回到既不推进时钟也不渲染的静止状态 */
   enterIdle() {
     this.phase = 'idle';
-  }
-
-  /**
-   * 取消正在进行的淡出。
-   * 只清掉淡出阶段，演出阶段保持原样，随后的收尾仍需据此判断是否有可见内容要派发隐藏快照
-   */
-  cancelFadeOut() {
-    if (this.phase === 'fading') {
-      this.enterIdle();
-    }
   }
 
   /** 演出被取消时立即隐藏渲染物并清空演出状态 */

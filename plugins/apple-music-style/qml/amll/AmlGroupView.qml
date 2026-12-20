@@ -343,8 +343,10 @@ Item {
         // 正在唱的行必须当帧出字，不等 GPU
         if (g.mainLine.isEnabled)
             return true;
-        // GPU 通路不在场（软件渲染 / 失败锁存 / 未启用）：照常烘焙，按帧限流
-        if (!view.gpuLive)
+        // GPU 通路不在场（软件渲染 / 失败锁存 / 未启用），或这一行 GPU 永远不会
+        // 接管（无逐词时序 → AmlLineView.__sweepCapable 假 → 从不借租约）：
+        // 照常烘焙，按帧限流。后者若去等宽限期就是每行入屏先空 700ms
+        if (!view.gpuLive || !mainView.hasWordTiming)
             return view.takeBakeSlot();
         if (mainView.gpuDrawn) {
             group.wasGpuDrawn = true;

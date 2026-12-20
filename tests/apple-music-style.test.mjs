@@ -194,6 +194,69 @@ test('AMLL base modules are dependency-free ES modules consumable from QML and N
   assert.ok(!/require\(/.test(player), '产物不得使用 CommonJS');
 });
 
+// 同一份默认值/区间手抄在四处（config.ts、Skin.qml、SkinSettings.qml、entry.mjs 的
+// 捆绑副本）：漂移不会报错，只在真机上表现为「重置后取值与面板初值不同」或
+// 「旧宿主兜底取到别的数」，逐键比对才能挡住
+test('settings tables agree across config.ts, both QML readers and the bundled entry', async () => {
+  const pluginRoot = fileURLToPath(new URL('../plugins/apple-music-style/', import.meta.url));
+  const configSource = await readFile(pluginRoot + 'src/config.ts', 'utf8');
+  const skin = await readFile(pluginRoot + 'qml/Skin.qml', 'utf8');
+  const skinSettings = await readFile(pluginRoot + 'qml/SkinSettings.qml', 'utf8');
+  const entry = await readFile(pluginRoot + 'entry.mjs', 'utf8');
+
+  const numeric =
+    /const NUMBER_SETTINGS: Record<string, \[number, number\]> = \{([\s\S]*?)\n\};/.exec(
+      configSource,
+    );
+  assert.ok(numeric, 'config.ts 须保留数值项区间表 NUMBER_SETTINGS');
+  const ranges = new Map();
+  for (const m of numeric[1].matchAll(/(\w+):\s*\[\s*(-?\d+),\s*(-?\d+)\s*\]/g))
+    ranges.set(m[1], [Number(m[2]), Number(m[3])]);
+  assert.deepEqual(
+    [...ranges.keys()].sort(),
+    Object.keys(DEFAULT_SETTINGS)
+      .filter((k) => typeof DEFAULT_SETTINGS[k] === 'number')
+      .sort(),
+    '区间表必须覆盖 DEFAULT_SETTINGS 的每个数值项',
+  );
+  for (const [key, [min, max]] of ranges) {
+    const def = DEFAULT_SETTINGS[key];
+    // 只报键名不整份贴文件：assert.match 失败会把 6 万字符的 QML 打进诊断
+    const call = new RegExp(`values\\.${key},\\s*${def},\\s*${min},\\s*${max}`);
+    assert.ok(
+      call.test(skin),
+      `Skin.qml 的 ${key} 兜底须写成 num(values.${key}, ${def}, ${min}, ${max})`,
+    );
+    assert.ok(
+      call.test(skinSettings),
+      `SkinSettings.qml 的 ${key} 兜底须写成 num(values.${key}, ${def}, ${min}, ${max})`,
+    );
+    assert.ok(
+      new RegExp(`${key}:\\s*${def}\\b`).test(entry),
+      `entry.mjs 捆绑 DEFAULT_SETTINGS 的 ${key} 须为 ${def}`,
+    );
+  }
+
+  // 布尔项：默认值决定 QML 的缺键读法（默认 true → `!== false`，默认 false → `=== true`），
+  // 读反就等于把默认值改了
+  for (const [key, def] of Object.entries(DEFAULT_SETTINGS)) {
+    if (typeof def !== 'boolean') continue;
+    const op = def ? '!== false' : '=== true';
+    assert.ok(
+      skin.includes(`values.${key} ${op}`),
+      `Skin.qml 的 ${key} 缺键须按默认 ${def} 解读（${op}）`,
+    );
+    assert.ok(
+      skinSettings.includes(`values.${key} ${op}`),
+      `SkinSettings.qml 的 ${key} 缺键须按默认 ${def} 解读（${op}）`,
+    );
+    assert.ok(
+      new RegExp(`${key}:\\s*${def}\\b`).test(entry),
+      `entry.mjs 捆绑 DEFAULT_SETTINGS 的 ${key} 须为 ${def}`,
+    );
+  }
+});
+
 test('AMLL refactor wiring drives the lyric page through the base core', async () => {
   const pluginRoot = fileURLToPath(new URL('../plugins/apple-music-style/', import.meta.url));
   const skin = await readFile(pluginRoot + 'qml/Skin.qml', 'utf8');
@@ -439,6 +502,14 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   // AmlInterludeDots：快照消费 + 测量上报
   assert.ok(dots.includes('getSnapshot()'));
   assert.ok(dots.includes('setInterludeMeasured'));
+  // 帧循环（AmlLyricView ticker）只在 flow.scrollable 为真时跑，commitFrame 是
+  // root.visible 与 content.opacity 的唯一写方：scrollable 翻假（切到未同步
+  // 歌词）后无人再提交，最后一次快照会冻在静态列上。root.visible 已被命令式
+  // 写入占用，门只能挂在无其他写方的 content 上
+  assert.ok(
+    /\n {4}Item \{\n {8}id: content\n {8}visible: flow\.scrollable/.test(dots),
+    '间奏点内容盒必须随 scrollable 断开（非滚动歌词时不留残影）',
+  );
 
   // AmlLineView 扫掠内核（宿主 GlyphRun 原生塑形 + 1px 切片）
   // 活动行必须经 layer 离屏合成：Qt 对非分层子树的 item opacity 逐 draw
@@ -621,12 +692,14 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   //（0.1.6− 旧宿主无可选 feature 机制，整包 Incompatible ⇒ hostVersion 同步
   // 提至 >=0.1.7）；QML 切片路径仍保留为运行时回退。高潮标记读 SDK
   // player.climax，须声明 playback.climax（自 0.1.12 起提供 ⇒ 下限再提至
-  // >=0.1.12）
+  // >=0.1.12）。自检要回读合成结果（AmlGpuRenderer 的 surface.readback）⇒
+  // 按 docs/graphics.md 另声明 graphics.readback
   for (const feature of [
     'text.glyphs',
     'graphics.glyphRun.canvas',
     'graphics.rhi',
     'graphics.glyphAtlases',
+    'graphics.readback',
     'settings.host',
     'playback.climax',
     'ui.lyricsPage.hostBackground',
@@ -1040,14 +1113,16 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     '剔除的组须同时退出点击命中与无障碍树（不再靠 visible=false 天然退出）',
   );
   // 原生字形烘焙只为「当帧真的需要墨」的行付钱：正在唱的行必烘，GPU 在画的不烘，
-  // GPU 交还的行立刻补烘（否则整行空白），GPU 没覆盖的按宽限 + 每帧预算补齐
+  // GPU 交还的行立刻补烘（否则整行空白），GPU 永不覆盖的（无逐词时序）与 GPU
+  // 不在场的一样直接按每帧预算补齐，不去等一个永远不会结束的宽限期
   assert.ok(
     group.includes('if (g.mainLine.isEnabled)') &&
-      group.includes('if (!view.gpuLive)') &&
+      group.includes('if (!view.gpuLive || !mainView.hasWordTiming)') &&
       group.includes('if (mainView.gpuDrawn)') &&
       group.includes('if (group.wasGpuDrawn)') &&
       group.includes('view.bakeGraceMs'),
-    'needsNativeInk 须含四条放行判据（唱行必烘 / GPU 在画不烘 / 交还立刻补 / 宽限后按预算补）',
+    'needsNativeInk 须含四条放行判据（唱行必烘 / GPU 在画不烘 / 交还立刻补 / 宽限后按预算补）' +
+      '，且 GPU 永不接管的行须与无 GPU 同路',
   );
   assert.ok(
     view.includes('readonly property bool gpuLive') &&

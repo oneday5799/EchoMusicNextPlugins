@@ -8,6 +8,7 @@ import {
   favoriteState,
   liveStatus,
   lyricPreviewText,
+  navigationId,
   sameArtistRefs,
 } from '../plugins/apple-music-style/qml/playback-status.mjs';
 
@@ -174,6 +175,26 @@ test('歌手引用判等：宿主给的是 QVariantList 的 V4 包装（非数�
   assert.equal(sameArtistRefs('nope', []), true);
 });
 
+test('导航 id 规整：非正数与不可解析值一律读作「不可跳转」（对照宿主 positiveNavigationId）', () => {
+  // 宿主快照把 track.albumId 无条件 QString::number(quint64)（EchoPluginPlayer.cpp
+  // 的 track 映射），无专辑的曲目就是 "0"；宿主自己的路由用 positiveNavigationId
+  // 把 0 与不可解析值都当作没有 id，插件侧必须同口径，否则标题会亮成可点链接
+  assert.equal(navigationId('0'), '');
+  assert.equal(navigationId(0), '');
+  assert.equal(navigationId(''), '');
+  assert.equal(navigationId('   '), '');
+  assert.equal(navigationId(undefined), '');
+  assert.equal(navigationId(null), '');
+  assert.equal(navigationId('-1'), '');
+  assert.equal(navigationId('1e3'), '');
+  assert.equal(navigationId('abc'), '');
+  assert.equal(navigationId('12345'), '12345');
+  assert.equal(navigationId(12345), '12345');
+  assert.equal(navigationId(' 007 '), '7');
+  // 超出宿主 toULongLong 范围：宿主判非法给 0，这里同样不发 id
+  assert.equal(navigationId('99999999999999999999'), '');
+});
+
 test('派生状态模块保持 QML V4 可解析的 ES2016 语法（无 ?./??）', async () => {
   const source = await readFile(
     fileURLToPath(new URL('../plugins/apple-music-style/qml/playback-status.mjs', import.meta.url)),
@@ -274,5 +295,26 @@ test('播放区接线对照宿主 PlaybackProgress / EchoSlider / PlaybackLiveSt
   assert.ok(
     /running: live\.visible && !live\.idle && live\.status !== "error" && root\.motion/.test(skin),
     '脉冲须随宿主「减少动效」停演，异常态常亮',
+  );
+});
+
+test('专辑链接：宿主快照的无专辑曲目 albumId 是 "0"，必须判为不可跳转', async () => {
+  const pluginRoot = fileURLToPath(new URL('../plugins/apple-music-style/', import.meta.url));
+  const skin = await readFile(pluginRoot + 'qml/Skin.qml', 'utf8');
+  // 宿主 QString::number(quint64) 的 "0" 长度为 1，按「非空即可点」会亮成死链接
+  assert.ok(!/albumId\.length\s*>\s*0/.test(skin), '不得用 albumId 字符串长度判可跳转');
+  assert.ok(
+    skin.includes(
+      'readonly property string albumNavId: PlaybackStatus.navigationId(root.player.snapshot.track.albumId)',
+    ),
+    '须有一处规整后的 albumNavId 供可用性与跳转共用',
+  );
+  const area = balancedBlock(skin, skin.indexOf('id: albumArea'));
+  assert.ok(area.length > 0, '未找到 albumArea');
+  assert.match(area, /enabled:\s*root\.albumNavId\.length\s*>\s*0\b/);
+  assert.match(
+    area,
+    /openDetail\("album-detail",\s*root\.albumNavId\)/,
+    '跳转须用同一份规整后的 id，不得二次读原始 albumId',
   );
 });

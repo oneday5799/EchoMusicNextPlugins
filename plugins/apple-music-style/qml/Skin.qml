@@ -113,8 +113,15 @@ Item {
             return root.favorite.known ? (root.player.snapshot.favorite ? qsTr("取消收藏") : qsTr("收藏")) : qsTr("收藏状态未知");
         }
     }
+    // 专辑标题的可跳转 id：宿主快照无条件 QString::number(quint64)，无专辑的曲目
+    // 就是 "0"，按「非空即可点」会留一个点不动的死链接。口径同宿主路由用的
+    // positiveNavigationId（推导见 playback-status.navigationId）
+    readonly property string albumNavId: PlaybackStatus.navigationId(root.player.snapshot.track.albumId)
     // 高潮标记（SDK player.climax，与宿主进度条同源）：行含 start/end 0..1
-    // 比例。模型只以 changed 信号通知（同数量也刷新），读出后交纯函数规整
+    // 比例。climax 在宿主侧是 CONSTANT 属性（EchoPluginPlayer.h 的
+    // Q_PROPERTY(... CONSTANT)），模型对象恒同一个、只以 changed 信号通知（同
+    // 数量也刷新），所以刷新入口只有下面的 Connections 与 onCompleted，不要写
+    // climaxModel 的 changed 处理器——它永不触发。读出后交纯函数规整
     readonly property var climaxModel: root.player.climax
     property var climaxTicks: []
     function syncClimaxTicks(): void {
@@ -126,7 +133,6 @@ Item {
         }
         root.climaxTicks = PlaybackStatus.climaxTicks(rows);
     }
-    onClimaxModelChanged: root.syncClimaxTicks()
     // 歌手「+N」溢出菜单：宿主 EchoArtistLinks 在 artists 变更信号上直接 close()
     // 菜单（菜单项是上一份数据的快照，留着会点进错人），而 player.snapshot 每次读取
     // 都是宿主现造的新映射、播放时每个 clock tick 重发一次 —— 直接把
@@ -166,7 +172,10 @@ Item {
         });
         if (part && part.valid && part.actions.includes("close")) {
             const op = part.invoke("close");
-            if (op && !(op.finished && op.state === EchoPluginOperation.Failed))
+            // finished 只存在于 C++ 侧（EchoPluginOperation 未把它做成 Q_PROPERTY，
+            // SDK 声明里也没有）：读它恒为 undefined，兜底分支会被整体跳过。
+            // EchoUiPartRef::invoke 是同步结算的，判 state 即可
+            if (op && op.state !== EchoPluginOperation.Failed)
                 return;
         }
         root.page.command("closePlayback");
@@ -183,7 +192,9 @@ Item {
         });
         if (!op)
             return;
-        if (op.finished) {
+        // 同上：判 state。invokeRegistered 是 start + QTimer(0) 异步结算，
+        // 同步返回的终态只有 Failed（命令未注册/作用域已关），两条分支都不关播放页
+        if (op.state >= EchoPluginOperation.Succeeded) {
             if (op.state === EchoPluginOperation.Succeeded)
                 closePlayback();
             return;
@@ -280,11 +291,9 @@ Item {
                        root.hostDisplayedBaseColor.g * bo + g.g * (1 - bo),
                        root.hostDisplayedBaseColor.b * bo + g.b * (1 - bo), 1);
     }
-    // 封面均值纹理：background-preprocess + 盒模糊链的输出，供 coverAvgColor
-    // 取均值（渐变带切片色的背景项，见 backdropColor / AmlLineView.__sweepPoses）
-    property var __blurTex: null
-
-    // background-preprocess 全链：grade（一次 8bit 钳制）+ 8 道盒模糊
+    // background-preprocess 全链：grade（一次 8bit 钳制）+ 8 道盒模糊。
+    // 纹理只在 onPaint 里取均值（渐变带切片色的背景项，见 backdropColor），
+    // 就地返回、不存 root 属性：常驻 12KB 的公开可写属性没有消费者
     function __buildBlurChain(d) {
         const piv = 128 / 255;
         let tex = new Float32Array(32 * 32 * 3);
@@ -326,7 +335,7 @@ Item {
                 }
             tex = dst;
         }
-        root.__blurTex = tex;
+        return tex;
     }
     // 宿主播放页开合动效源：PlaybackPageMotion.hostOpacity 与宿主 chrome 同曲线。
     // 皮肤全幅不透明，不跟随则退出过渡期间画面静止到弹层销毁，观感为无动画。
@@ -465,13 +474,15 @@ Item {
     // grade+盒模糊纹理（回退均色 backdropColor 的输入）
     Canvas {
         id: coverSampler
+        // 不可见不影响取样：Qt 6.12.1 实测 Canvas 的 onPaint 由 GUI 线程的图像
+        // 队列驱动，不经场景图可见性裁剪（loadImage→onImageLoaded→requestPaint
+        // →getImageData 在 visible:false 下照常拿到像素）
         visible: false
         width: 32
         height: 32
         property string sampleUrl: root.coverUrl
         onSampleUrlChanged: {
             root.coverSampled = false;
-            root.__blurTex = null;
             if (sampleUrl.length > 0)
                 loadImage(sampleUrl);
         }
@@ -483,10 +494,9 @@ Item {
                 return;
             ctx.drawImage(coverSampler.sampleUrl, 0, 0, 32, 32);
             const d = ctx.getImageData(0, 0, 32, 32).data;
-            root.__buildBlurChain(d);
             // 回退用全局均色：模糊纹理均值（已含 grade+模糊，语义同宿主合成）
             let r = 0, g = 0, b = 0;
-            const tex = root.__blurTex;
+            const tex = root.__buildBlurChain(d);
             for (let i = 0; i < tex.length; i += 3) {
                 r += tex[i];
                 g += tex[i + 1];
@@ -678,9 +688,9 @@ Item {
                                 id: albumArea
                                 anchors.fill: parent
                                 hoverEnabled: true
-                                enabled: root.player.snapshot.track.albumId.length > 0
+                                enabled: root.albumNavId.length > 0
                                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                                onClicked: root.openDetail("album-detail", root.player.snapshot.track.albumId)
+                                onClicked: root.openDetail("album-detail", root.albumNavId)
                             }
                         }
                         EchoArtistLinks {
@@ -709,7 +719,9 @@ Item {
                         spacing: 8
 
                         AmActionButton {
-                            // 状态未知时宿主未给出结论，同宿主一律按未填充显示
+                            // 图标逐字照抄宿主（MiniPlayerWindow.qml 的收藏 glyph 同样
+                            // 只看 favorite，不看 known：状态未知时宿主也不改图标）。
+                            // 「状态未知」只在 tooltip（favoriteLabel）里体现
                             glyph: root.player.snapshot.favorite ? "heart-filled" : "heart"
                             label: root.favoriteLabel
                             enabled: root.page.active && root.player.hasTrack && root.favorite.enabled

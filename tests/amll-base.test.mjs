@@ -511,6 +511,44 @@ test('InterludeDots full lifecycle: enter, breathe, fallback and dismiss fade', 
   assert.equal(dismissing.getSnapshot().opacity, 0);
 });
 
+// 立即隐藏必须清零快照是本类既有契约（performing 中打断、pause 都如此）。
+// 淡出途中被要求立即隐藏时，cancelFadeOut 先把相位改成 idle，hidePerformance
+// 的 wasActive 随即为假，脏快照永久留在 getSnapshot() 里；dismiss 顶部的
+// idle 早退又让后续每帧 clearInterlude 全成空操作——三点压在歌词上不自愈
+test('InterludeDots immediate hide clears a performance that is fading out', () => {
+  const dots = new InterludeDots();
+  dots.setInterlude([0, 60000]);
+  dots.syncClock(0);
+  dots.update(600);
+  dots.dismiss();
+  assert.equal(dots.phase, 'fading');
+  assert.ok(dots.getSnapshot().opacity > 0, '淡出起点须有可见内容');
+
+  // 淡出未满 150ms 就被 seek/切歌打断（player.mjs 的 clearInterlude(true)）
+  dots.clearInterlude(true);
+  const snap = dots.getSnapshot();
+  assert.equal(snap.isActive, false);
+  assert.equal(snap.opacity, 0);
+  assert.deepEqual([...snap.dotOpacities], [0, 0, 0]);
+  for (let i = 0; i < 40; ++i) dots.update(50);
+  assert.equal(dots.getSnapshot().isActive, false, '残留快照会一直压在歌词上');
+  assert.equal(dots.getSnapshot().opacity, 0);
+});
+
+test('InterludeDots seek into a too-short interlude while fading clears the old performance', () => {
+  const dots = new InterludeDots();
+  dots.setInterlude([0, 60000]);
+  dots.syncClock(0);
+  dots.update(600);
+  dots.dismiss();
+  assert.equal(dots.phase, 'fading');
+  // 淡出中 seek 进只剩半秒的间奏尾：撑不住进退场，直接走隐藏分支
+  assert.equal(dots.setInterlude([1000, 1500], 1000, true), false);
+  assert.equal(dots.phase, 'idle');
+  assert.equal(dots.getSnapshot().isActive, false);
+  assert.equal(dots.getSnapshot().opacity, 0);
+});
+
 test('LyricPlayerCore end-to-end: highlight lifecycle, opacity, blur, stagger', () => {
   const rebuilds = [];
   const player = new LyricPlayerCore({ onGroupsChanged: () => rebuilds.push(1) }, { now: () => 0 });

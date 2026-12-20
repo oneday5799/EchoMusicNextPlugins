@@ -26,6 +26,7 @@
       "graphics.glyphRun.canvas",
       "graphics.rhi",
       "graphics.glyphAtlases",
+      "graphics.readback",
       "settings.host",
       "ui.parts",
       "ui.composition"

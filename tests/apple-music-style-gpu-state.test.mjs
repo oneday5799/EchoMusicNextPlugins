@@ -264,16 +264,49 @@ async function createHarness(t, { count = 12, autoReady = true, patch = null, dp
   }
 
   // —— 假宿主 ——
+  // 宿主把每个资源按 cost() 计在 graphics 作用域的对象/字节预算上（上限见
+  // EchoPluginGraphics.h 的 maxObjects 与 maxBytes），只有插件显式 dispose 或
+  // context 退休才归还；到顶后 create* 直接返回 null。假宿主按同口径记账，
+  // 否则「只 own 不 dispose」的泄漏在本夹具里永远全绿。writeBuffer 同样镜像
+  // 宿主：对已退休资源返回 false
+  const createdResources = [];
+  let liveResources = 0;
   const graphics = {
     active: true,
     errorMessage: '',
     capabilities: { state: 'ready', instancing: true, backend: 'test' },
-    createBuffer: () => ({ id: 'buffer' }),
-    createSampler: () => ({ id: 'sampler' }),
-    createRenderPipeline: (config) => ({
-      id: config.vertexShader === 'shaders/clear.vert.qsb' ? 'clear-pipeline' : 'pipeline',
-    }),
+    // 用例可临时收紧来验预算到顶的降级；默认不设限
+    objectLimit: Number.POSITIVE_INFINITY,
+    objects: () => liveResources,
+    created: createdResources,
+    create(id) {
+      if (liveResources >= graphics.objectLimit) {
+        graphics.errorMessage = `Resource count exceeds ${graphics.objectLimit}`;
+        return null;
+      }
+      liveResources += 1;
+      const resource = {
+        id,
+        active: true,
+        dispose() {
+          // 宿主 EchoGpuResource::dispose 是幂等的（if (m_active) 才 retire）
+          if (!resource.active) return;
+          resource.active = false;
+          liveResources -= 1;
+          events.push(`dispose:${id}`);
+        },
+      };
+      createdResources.push(resource);
+      return resource;
+    },
+    createBuffer: () => graphics.create('buffer'),
+    createSampler: () => graphics.create('sampler'),
+    createRenderPipeline: (config) =>
+      graphics.create(
+        config.vertexShader === 'shaders/clear.vert.qsb' ? 'clear-pipeline' : 'pipeline',
+      ),
     writeBuffer: (buffer, data) => {
+      if (buffer && buffer.active !== true) return false;
       instanceData = new Float32Array(data);
       return true;
     },
@@ -554,6 +587,7 @@ async function createHarness(t, { count = 12, autoReady = true, patch = null, dp
     logs,
     clock,
     inks,
+    graphics,
     constants,
     visible: () => view.lines.filter((line) => !line.culled),
     setLines,
@@ -1270,7 +1304,7 @@ test('滑动窗口：容量不足时只借可见范围附近，滚出窗口才�
   );
 });
 
-async function nativeInkGroup(view, mainView = { gpuDrawn: false }) {
+async function nativeInkGroup(view, mainView = { gpuDrawn: false, hasWordTiming: true }) {
   const source = await readFile(
     new URL('../plugins/apple-music-style/qml/amll/AmlGroupView.qml', import.meta.url),
     'utf8',
@@ -1320,7 +1354,7 @@ test('快滚补墨：GPU 已画的行不重复烘焙，静止入场仍保留宽�
     bakeBudget: 1,
     core: { scrollEngine: { isInteracting: true } },
   };
-  const covered = await nativeInkGroup(view, { gpuDrawn: true });
+  const covered = await nativeInkGroup(view, { gpuDrawn: true, hasWordTiming: true });
   assert.equal(covered.needsNativeInk(), false);
   assert.equal(view.bakeBudget, 1);
   view.core.scrollEngine.isInteracting = false;
@@ -1330,6 +1364,25 @@ test('快滚补墨：GPU 已画的行不重复烘焙，静止入场仍保留宽�
   entering.bakeWaitSince = Date.now() - 701;
   assert.equal(entering.needsNativeInk(), true);
   assert.equal(view.bakeBudget, 0);
+});
+
+// AmlLineView.__sweepCapable 源自逐词时序：普通 LRC（宿主报"已同步"却没有逐词
+// 数据）里没有任何行能借到租约，于是 gpuDrawn 恒假而 gpuLive（= Loader 在场且
+// 开关开）恒真。落到宽限期就是每行首次入屏先空 700ms，与 AmlLyricView 顶部
+// 「不留空白」的契约相矛盾，也与 GPU 通路不在场时的行为不一致
+test('无逐词时序的行不等接管：GPU 永不覆盖它，当帧就取烘焙名额', async () => {
+  const view = {
+    gpuLive: true,
+    bakeGraceMs: 700,
+    bakeBudget: 1,
+    core: { scrollEngine: { isInteracting: false } },
+  };
+  const group = await nativeInkGroup(view, { gpuDrawn: false, hasWordTiming: false });
+  assert.equal(group.needsNativeInk(), true, 'GPU 永不会覆盖的行必须当帧补墨');
+  assert.equal(view.bakeBudget, 0);
+  // 逐词行照旧等接管：抢先烘焙会把 GPU 接管变成白烘
+  const timed = await nativeInkGroup(view, { gpuDrawn: false, hasWordTiming: true });
+  assert.equal(timed.needsNativeInk(), false, '逐词行须保留接管宽限期');
 });
 
 test('快滚滑出租约窗口：原生墨逐帧补齐，滚动期间不重借 GPU 租约', async (t) => {
@@ -1459,6 +1512,62 @@ test('销毁：撤下全部接管标记，不再触碰租约', async (t) => {
   for (const lease of leases) lease.unpublish();
   assert.equal(h.surface.frames.length, submits);
   assert.equal(renderer.phase, renderer.phaseIdle);
+});
+
+// 宿主把 buffer/sampler/pipeline 计在 graphics 作用域的对象与显存预算上
+// （EchoPluginGraphics.h 的 maxObjects/maxBytes），只有插件显式 dispose 或
+// context 退休才归还。渲染器随 Loader 销毁重建，只清引用不回收就是每轮泄 4 个
+// 活资源，到顶后 create* 返回 null → setup 判失败 → 本会话 GPU 通路永久下线
+test('销毁：自建 GPU 资源交还宿主预算，之后不再创建', async (t) => {
+  const h = await createHarness(t, { count: 6 });
+  h.takeOver();
+  assert.deepEqual(
+    h.graphics.created.map((resource) => resource.id),
+    ['buffer', 'sampler', 'pipeline', 'clear-pipeline'],
+  );
+  assert.equal(h.graphics.objects(), 4);
+  const owned = [...h.graphics.created];
+  // 接管期间不得回收：帧循环要写 buffer、绑管线
+  for (let i = 0; i < 20; ++i) h.tick();
+  assert.equal(h.graphics.objects(), 4, '稳态帧循环不动资源预算');
+
+  h.renderer.dispose();
+  assert.ok(
+    owned.every((resource) => !resource.active),
+    'dispose() 必须逐个交还自建资源，不能只丢引用',
+  );
+  assert.equal(h.graphics.objects(), 0);
+  for (let i = 0; i < 20; ++i) h.tick();
+  assert.equal(h.graphics.created.length, 4, '析构后不得再建资源');
+});
+
+test('切歌反复重建渲染器：活资源数恒定，不因泄漏顶满预算而下线', async (t) => {
+  const h = await createHarness(t, { count: 4 });
+  for (let round = 1; round <= 80; ++round) {
+    h.recreate();
+    h.takeOver();
+    assert.equal(h.graphics.objects(), 4, `第 ${round} 轮重建后活资源须仍是 setup() 的 4 个`);
+    assert.equal(h.renderer.failure, '', `第 ${round} 轮不得判 GPU 不可用`);
+  }
+  assert.deepEqual(drawnLines(h), [0, 1, 2, 3]);
+  assertNoBlankFrame(h);
+});
+
+test('对象预算耗尽：setup 按宿主报错降级下线，行全留原生', async (t) => {
+  const h = await createHarness(t, { count: 4 });
+  // 前一个渲染器（或别处）把额度用光：本次只能建出 2 个资源
+  h.graphics.objectLimit = 2;
+  h.recreate();
+  for (let i = 0; i < 30; ++i) h.tick();
+  assert.equal(h.renderer.setupDone, false);
+  assert.equal(h.renderer.failure, 'Resource count exceeds 2');
+  assert.ok(
+    h.logs.some((entry) => entry.includes('GPU renderer disabled: Resource count exceeds 2')),
+  );
+  assert.deepEqual(drawnLines(h), [], '降级后不得有任何接管行');
+  // 建了一半的资源随失败一次性交还，不给下一轮留残余占用
+  h.renderer.dispose();
+  assert.equal(h.graphics.objects(), 0);
 });
 
 // ---- 输出纹理与接管自检 ----

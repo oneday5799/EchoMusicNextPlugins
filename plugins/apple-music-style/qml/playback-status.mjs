@@ -99,6 +99,27 @@ export function sameArtistRefs(a, b) {
   return true;
 }
 
+/**
+ * 宿主路由用的资源 id，对照 SongDetailContext::positiveNavigationId。
+ *
+ * 快照里的 track.albumId 是宿主无条件 QString::number(quint64) 的结果，无专辑的
+ * 曲目就是 "0"：非空不等于可跳转。宿主自己的取页逻辑把 0 与不可解析值一律当作
+ * 没有 id，插件侧不同口径就会把标题亮成点不动的死链接。
+ *
+ * @param {string|number|null} [value] 快照里的原始 id
+ * @returns {string} 规整后的十进制 id；不可跳转返回空串
+ */
+export function navigationId(value) {
+  const text = String(value == null ? '' : value).trim();
+  if (!/^\d+$/.test(text)) return '';
+  const canonical = text.replace(/^0+(?=\d)/, '');
+  if (canonical === '0') return '';
+  // 超出宿主 toULongLong 的上限：宿主判非法返回 0，这里同样不发 id
+  if (canonical.length > 20 || (canonical.length === 20 && canonical > '18446744073709551615'))
+    return '';
+  return canonical;
+}
+
 function appendLine(parts, value) {
   const text = String(value == null ? '' : value);
   if (text.trim().length > 0) parts.push(text);

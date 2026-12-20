@@ -2,7 +2,9 @@
  * 滚动交互引擎，移植自 AMLL base/scroll.ts。
  *
  * AMLL 原版绑定 DOM 事件并用 RAF/定时器自驱；本移植把事件入口改为显式方法
- * （由 QML 的 WheelHandler/DragHandler 调用），把惯性步进与滚轮空闲判定合并进
+ * （生产只有 QML 的 WheelHandler 调 `wheel`；触摸入口是 AMLL 触屏语义的忠实
+ * 移植，本皮肤刻意停用拖拽浏览——见 AmlLyricView「不接拖拽浏览」注，触摸与
+ * 惯性半区仅由测试驱动），把惯性步进与滚轮空闲判定合并进
  * 逐帧 `tick(now)`（由中央帧循环驱动），状态机语义保持一致：
  * - 触摸位移超过 10px 才确认滑动意图
  * - 松手后按 `speed *= 0.95^(dt/16.67ms)` 惯性衰减，|speed| ≤ 0.05 结束

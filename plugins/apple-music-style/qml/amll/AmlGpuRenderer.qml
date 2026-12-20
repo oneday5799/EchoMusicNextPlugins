@@ -385,8 +385,24 @@ Item {
         leases.clear();
         releases = [];
         phase = phaseIdle;
+        // 宿主按 cost() 把 buffer/纹理/管线计在 graphics 作用域的对象与显存预算
+        // 上，只在 context 退休/sessionInvalidated 统一回收。本渲染器随 Loader
+        // 反复销毁重建（切到无词曲、最小化、离开歌词页都会翻 gpuEnabled），只清
+        // 引用就是每轮泄 4 个对象，达 256 对象 / 64 MiB 后 create* 返回 null →
+        // 本会话 GPU 通路永久下线。dispose() 在宿主侧幂等（EchoPluginGraphics
+        // .cpp 的 if (m_active)）；作用域已退休时包装器可能已随对象删除，访问即
+        // 抛，故逐条 try + active 守卫——对照 releaseAll 的 18:01:45 事故纪律
+        const owned = gpuResources;
         gpuResources = [];
         setupDone = false;
+        for (let i = 0; i < owned.length; ++i) {
+            try {
+                if (owned[i] && owned[i].active === true)
+                    owned[i].dispose();
+            } catch (error) {
+                // 资源已随作用域销毁，宿主本就不再计费
+            }
+        }
     }
     // 重建入口（AmlLyricView.notifyGroupsChanged 在清零 groupCount 之前调）：
     // 行视图即将整体销毁。交还并清屏，租约走延后释放队列；墨源不跟随
@@ -834,8 +850,10 @@ Item {
             return;
         ++tickCount;
         // graphics 作用域被重建（presentation 切换/账号变化）：buffer/sampler/
-        // pipeline 全部随旧作用域退休，本渲染器无法复用 → 重建资源。旧包装器
-        // 不 dispose（作用域自管回收），只丢弃引用
+        // pipeline 全部随旧作用域退休，本实例不会复用它们，也不会在此重建——
+        // setupDone 只由 dispose() 复位，复活后 surface.status.available 恒假，
+        // 本渲染器停在下面的可用性早退上，直到 Loader 换新实例重走 setup()。
+        // 旧包装器不 dispose（作用域自管回收），这里只丢弃引用
         const gpu = plugin.graphics;
         if (!gpu || !gpu.active) {
             releaseAll();
