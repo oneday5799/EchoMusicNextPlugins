@@ -8,6 +8,7 @@
  * - 松手后按 `speed *= 0.95^(dt/16.67ms)` 惯性衰减，|speed| ≤ 0.05 结束
  * - 滚轮直接叠加偏移量，150ms 无输入视为滚动结束
  * - 滚动静止 500ms 后才允许恢复自动对齐
+ * - 静止满 3s 另有一次无条件回位（见 AUTO_ALIGN_TIMEOUT_MS）
  */
 
 /**
@@ -26,6 +27,16 @@
 
 /** 滚动静止后允许在歌词焦点切换时恢复自动对齐的等待时间（毫秒） */
 const AUTO_ALIGN_RESUME_DELAY_MS = 500;
+
+/**
+ * 浏览超时兜底（AMLL 无此机制，本移植新增，毫秒）。
+ *
+ * AMLL 的原门只在「焦点行变化」那一帧检查，且要求焦点行此刻仍在真实视口内，
+ * 于是把当前行彻底滚出视口后就只剩 seek / 切歌能复位。皮肤歌词区矮、滚轮一格
+ * 即可出界（实测 300px 视口滚 300px 起永不复位），故播放中滚动停止超过本时长
+ * 无条件回位。取值需明显大于换行间隔，避免与正常换行抢时机。
+ */
+const AUTO_ALIGN_TIMEOUT_MS = 3000;
 
 /** 滚轮交互结束防抖时间（毫秒） */
 const WHEEL_IDLE_TIMEOUT_MS = 150;
@@ -299,6 +310,13 @@ export class ScrollInteractionEngine {
     return (
       this.scrollEndTime !== undefined && now - this.scrollEndTime >= AUTO_ALIGN_RESUME_DELAY_MS
     );
+  }
+
+  /**
+   * 滚动结束是否已超过 3s 浏览超时窗口（超窗口后上层可不等换行直接回位）
+   */
+  canTimeoutResumeAutoAlign(now = this.now()) {
+    return this.scrollEndTime !== undefined && now - this.scrollEndTime >= AUTO_ALIGN_TIMEOUT_MS;
   }
 
   /**

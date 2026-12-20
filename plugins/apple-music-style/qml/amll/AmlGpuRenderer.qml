@@ -208,6 +208,7 @@ Item {
     property EchoGpuResource instanceBuffer: null
     property EchoGpuResource sampler: null
     property EchoGpuResource pipeline: null
+    property EchoGpuResource clearPipeline: null
     // setup() 是否已完成。仅 dispose() 置回 false：宿主 graphics 作用域换掉时
     // 本渲染器不会自动重建资源，失败即按视图生命周期锁存（见 AmlLyricView.gpuFail）
     property bool setupDone: false
@@ -254,7 +255,13 @@ Item {
                     "attributes": attributes
                 }
             }));
-        if (!instanceBuffer || !sampler || !pipeline) {
+        clearPipeline = own(gpu.createRenderPipeline({
+                vertexShader: "shaders/clear.vert.qsb",
+                fragmentShader: "shaders/clear.frag.qsb",
+                blend: "none",
+                topology: "triangle-strip"
+            }));
+        if (!instanceBuffer || !sampler || !pipeline || !clearPipeline) {
             fail(gpu.errorMessage || "resource creation failed");
             return;
         }
@@ -346,10 +353,10 @@ Item {
         frameDirty = true;
     }
     function clearSafely(): void {
-        frameDirty = false;
         try {
-            clearFrame();
-            frameHasInk = false;
+            frameDirty = !clearFrame();
+            if (!frameDirty)
+                frameHasInk = false;
         } catch (error) {
             // surface 包装器已失效：由 !gpu.active / 销毁路径收口
             frameDirty = true;
@@ -616,8 +623,36 @@ Item {
         leases.set(index, entry);
         return true;
     }
+    // 滚动抑制窗：可见范围还在移动（在屏行首尾下标在变）或手势未落定时，
+    // 不因「窗口滑出」开新批次。快滚与自动回位每滑过一次租约窗口都要交还全部
+    // 租约再逐帧重借（每帧 3 行、在途 4 行上限，借入当帧宿主整张 surface 清
+    // 透明），真机 2026-12-20 实测一次滑动 hold 最长 2308ms、单帧 gap 峰值
+    // 1.6s——这就是用户报的「快滚与回位掉帧」。冻结期间新入屏的行按既有
+    // mixed 规则走原生（drawFrame 对无租约行 setLeased(false)），静止满 quiet
+    // 帧后一次性接管，落定帧全部行已就绪，观感与稳态一致。
+    // 按帧计数而非墙钟：让位代价本身按帧推进，且宿主 60/180Hz 下都应等到
+    // 画面真的停住。墨过期 / 未就绪（字体改重、窗口切换）不受本门影响——
+    // 那种让位是正确性要求，必须照做。
+    readonly property int churnQuietFrames: 120
+    property int churnTick: 0
+    property int churnMovedTick: 0
+    property int churnFirst: -2
+    property int churnLast: -2
+    function churn(): bool {
+        const first = visibleNow.length > 0 ? visibleNow[0] : -1;
+        const last = visibleNow.length > 0 ? visibleNow[visibleNow.length - 1] : -1;
+        if (first !== churnFirst || last !== churnLast) {
+            churnFirst = first;
+            churnLast = last;
+            churnMovedTick = churnTick;
+        }
+        const c = view ? view.core : null;
+        const eng = c ? c.scrollEngine : null;
+        return (eng && eng.isInteracting) || churnTick - churnMovedTick < churnQuietFrames;
+    }
     // 每帧状态机推进：回收失效租约 → 判定是否需要让位 → 让位期推进批次
     function maintain(): void {
+        ++churnTick;
         // 租约回收：行/墨源销毁、窗口切换后宿主已自行 dispose——JS 侧只剔除
         // 引用。被回收的行若仍在屏，下面的 missing 判定会让位重借
         const held = Array.from(leases.keys());
@@ -632,18 +667,23 @@ Item {
         }
         visibleNow = [];
         let missing = false;
+        // slidOnly：让位是否只由「可见范围滑出租约窗口」引起。墨过期或未就绪
+        // （字体改重、窗口切换、宿主回收位图）是正确性让位，任何门都不能拦。
+        let slidOnly = true;
         for (let i = 0; i < view.groupCount; ++i) {
             const line = lineAt(i);
             if (!eligible(line))
                 continue;
             visibleNow.push(i);
-            if (missing)
+            if (missing && !slidOnly)
                 continue;
             const entry = leases.get(i);
             if (!entry)
                 missing = (broken.get(i) || 0) < brokenLimit;
-            else
-                missing = !entry.ready || entryStale(entry, line);
+            else if (!entry.ready || entryStale(entry, line)) {
+                missing = true;
+                slidOnly = false;
+            }
         }
         // 离开视口的行撤下接管标记：行已不画，标记与事实保持一致
         for (const entry of leases.values()) {
@@ -654,6 +694,13 @@ Item {
             // 让位条件：在屏行没有可用租约（窗口滑出 / 墨过期）。未就绪的
             // 情形回调里已让位，这里只是兜底
             if (!missing)
+                return;
+            // 快滚与自动回位期间不做「仅因窗口滑出」的让位重借：一次滑动会连续
+            // 滑过窗口，逐次交还 24 条租约再逐帧重借（每帧 3 行、在途 4 行，
+            // 借入当帧宿主整张 surface 清透明），实测就是那记卡顿。冻结期间
+            // 新入屏的行按既有 mixed 规则走原生，静止满 quiet 帧后一次性接管。
+            // 在途批次（phasePreparing）不受此门影响，一定推进到完成。
+            if (slidOnly && churn())
                 return;
             beginBatch();
         } else if (phase === phaseIdle) {
@@ -1228,19 +1275,15 @@ Item {
                 return entry;
         return null;
     }
-    // 空帧提交（清屏，不画任何实例）
-    function clearFrame(): void {
-        surface.submit({
+    // 宿主拒绝零 draw；透明绘制的清屏管线不依赖字形租约。
+    function clearFrame(): bool {
+        return surface.submit({
             "passes": [{
                     "type": "render",
-                    "pipeline": pipeline.id,
+                    "pipeline": clearPipeline.id,
                     "loadOp": "clear",
-                    "bindings": [{
-                            "binding": 0,
-                            "kind": "uniform",
-                            "resource": "frame"
-                        }],
-                    "draws": []
+                    "bindings": [],
+                    "draws": [{ "count": 3 }]
                 }]
         });
     }

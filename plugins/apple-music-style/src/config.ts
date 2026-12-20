@@ -23,9 +23,10 @@ export const DEFAULT_SETTINGS: SkinSettings = {
   // 设置面板可调回 0..100 全域
   fadeWidth: 30,
   alignPosition: 35,
-  // 默认关闭：沿用皮肤自绘的封面取色底。开启需宿主支持
-  // ui.lyricsPage.hostBackground（旧宿主忽略，观感不变）
-  followHostBackground: false,
+  // 默认开启（2026-12-20 用户要求）：皮肤不画自己的封面取色底，露出宿主在正文
+  // 下方绘制的播放页背景。需宿主支持 ui.lyricsPage.hostBackground（旧宿主忽略
+  // 该注册参数，皮肤仍自绘底色，观感不变）
+  followHostBackground: true,
 };
 
 const NUMBER_SETTINGS: Record<string, [number, number]> = {
@@ -76,7 +77,7 @@ export function normalizeSettings(value: unknown): SkinSettings {
     enableSpring: source.enableSpring !== false,
     fadeWidth: clamp(number('fadeWidth', DEFAULT_SETTINGS.fadeWidth), 0, 100),
     alignPosition: clamp(number('alignPosition', DEFAULT_SETTINGS.alignPosition), 0, 100),
-    followHostBackground: source.followHostBackground === true,
+    followHostBackground: source.followHostBackground !== false,
   };
 }
 

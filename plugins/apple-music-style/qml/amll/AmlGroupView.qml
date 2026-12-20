@@ -26,10 +26,10 @@ Item {
     // ---- 尺寸（自然内容高度，上报给布局计算器）----
     readonly property real mainHeight: mainView.textHeight
     // 首次入屏标记（粘滞，commitFrame 命令式写入）：false = 行从未显示过，
-    // 只塑形不栅格化（见 AmlLineView.measureOnly）；首次显示起置真并保持。
-    // 之后视口外的行沿用宿主自己的剔除语义——隐藏即释放墨、再显示时重建，
-    // 重建由宿主的静态布局缓存兜底。无法提前烘焙：宿主只栅格化可见的行
-    //（GlyphRun.cpp:995），视口外的行没有不出画又能烘焙的状态
+    // 只塑形不栅格化（见 AmlLineView.measureOnly）；首次入屏起置真并保持。
+    // 之后视口外的行不再交还墨：剔除只走 culledNow 纯数据标记（见 commitFrame
+    // 的视口剔除注）。无法提前烘焙：宿主只栅格化可见的行（GlyphRun.cpp:995），
+    // 视口外的行没有不出画又能烘焙的状态
     property bool revealed: false
     readonly property string secondaryText: [flow.wantRomanization ? modelRomanization : "", flow.wantTranslation ? modelTranslation : ""].filter(value => value.length > 0).join("\n")
     readonly property bool secondaryVisible: secondaryText.length > 0
@@ -38,11 +38,11 @@ Item {
     readonly property alias gpuLine: mainView
     width: view.width
     height: naturalHeight
-    // 创建即不可见，首个 commitFrame 落盘后才按视口剔除结果显示。可见性
-    // 只由 commitFrame 命令式写入，但初值必须是 false：组一出生就可见的话，
-    // 行视图会在创建期做完整的字形栅格化——切歌时全部行同时烘焙，是主线程
-    // 卡死数秒的直接原因（视口外的行根本用不到）。初值写在子对象之前，
-    // 保证子项创建时祖先已不可见
+    // 创建即不可见，首个 commitFrame 落盘后才按视口结果显示。可见性只由
+    // commitFrame 命令式单向打开（见下面的视口剔除注），但初值必须是 false：
+    // 组一出生就可见的话，行视图会在创建期做完整的字形栅格化——切歌时全部行
+    // 同时烘焙，是主线程卡死数秒的直接原因（视口外的行根本用不到）。初值写在
+    // 子对象之前，保证子项创建时祖先已不可见
     visible: false
 
     // 副文本取自核心行数据（LyricLineData.translation/romanization）
@@ -144,8 +144,9 @@ Item {
         transformOrigin: Item.Left
         AmlLineView {
             id: mainView
-            // 随组剔除（纯数据标记，不用 visible，见 AmlLineView.culled 注）
-            culled: !group.visible
+            // 随组剔除（纯数据标记，不用 visible，见 AmlLineView.culled 注与
+            // commitFrame 的视口剔除注）
+            culled: group.culledNow
             // 从未入屏的行只塑形不栅格化（惰性烘焙，见 AmlLineView.measureOnly）：
             // 组首次滚入视口那一刻才翻回完整烘焙，入屏当帧出字
             measureOnly: !group.revealed
@@ -201,13 +202,15 @@ Item {
     }
     TapHandler {
         id: tap
-        enabled: flow.scrollable && group.opacityTarget > 0
+        enabled: flow.scrollable && group.opacityTarget > 0 && !group.culledNow
         acceptedButtons: Qt.LeftButton
         gesturePolicy: TapHandler.DragThreshold
         onTapped: flow.seekToGroup(group.index)
     }
     Accessible.role: flow.scrollable ? Accessible.Button : Accessible.StaticText
     Accessible.name: groupCore ? String(groupCore.mainLine.line.text ?? "") : ""
+    // 剔除的组不再进无障碍树：以前靠 visible=false 天然退出，现在显式声明
+    Accessible.ignored: group.culledNow
     Accessible.onPressAction: if (tap.enabled)
         flow.seekToGroup(group.index)
 
@@ -305,22 +308,34 @@ Item {
         } else if (disabledAt < 0) {
             disabledAt = sweepTime >= 0 ? sweepTime : flow.mediaTime - flow.offsetMs - 10000;
         }
-        // 视口外剔除（含边缘渐隐至 0 的组）
-        group.visible = (group.opacityTarget > 0.005 || group.opacity > 0.005) && edgeFade > 0.005;
-        // 首次显示之后才解除塑形形态，宿主此时才做完整烘焙。顺序不能反：先解除
-        // 的话，行还不可见，宿主仍不栅格化（GlyphRun.cpp:995），白做一次全量构建。
+        // 视口剔除：可见性只单向打开，绝不翻回 false。宿主对隐藏的 GlyphRun 在
+        // itemChange 里同步 releaseResources()，重新显示即 rebuildForEnvironment()
+        // 全量重栅格化（GlyphRun.cpp:2509）——逐帧来回翻就是每滚一轮视口一场重
+        // 烘焙风暴（真机 2026-12-20 快滚一轮：commit 峰值 232ms、单帧 gap 1.17s、
+        // 超 33ms 帧 0.62/样本）。不画由下面的 culledNow（纯数据标记）表达，
+        // 淡出由 inner 的 opacity: group.edgeFade 表达，都不需要真的隐藏 Item。
+        // 代价是入过屏的行不再交还字形纹理，单首歌内单调增长（切歌重建时释放）。
+        const inView = (group.opacityTarget > 0.005 || group.opacity > 0.005) && edgeFade > 0.005;
+        group.culledNow = !inView;
+        if (inView && !group.visible)
+            group.visible = true;
+        // 首次入屏之后才解除塑形形态，宿主此时才做完整烘焙。顺序不能反：先解除
+        // 的话，行还在剔除态（poses 为空），宿主仍不栅格化（GlyphRun.cpp:995），
+        // 白做一次全量构建。
         // 每行首次烘焙实测 14–98ms，一次性放行视口内全部行就是切歌那 113–297ms
         // 的单帧独占，故只为「当帧真的需要原生墨」的行付这笔钱
-        if (group.visible && !group.revealed && group.needsNativeInk())
+        if (inView && !group.revealed && group.needsNativeInk())
             group.revealed = true;
     }
+    // 剔除标记（纯数据）：见 commitFrame 的视口剔除注
+    property bool culledNow: true
     property real bakeWaitSince: 0
     property bool wasGpuDrawn: false
     // 这一行现在需不需要原生字形墨。
     // 非纯函数：会推进 wasGpuDrawn / bakeWaitSince 并扣减视图侧的每帧烘焙预算，
     // 因此每帧至多调用一次、禁止移入绑定（多调一次就会凭空吃掉 bakePerFrame
     // 名额，或把宽限期重置成当帧使该行永不烘焙 → 空行）。唯一入口是
-    // AmlLyricView.commitFrame 里 group.visible && !group.revealed 的短路调用。
+    // AmlLyricView.commitFrame 里 inView && !group.revealed 的短路调用。
     function needsNativeInk(): bool {
         const g = group.groupCore;
         if (!g)
@@ -341,6 +356,9 @@ Item {
             group.wasGpuDrawn = false;
             return true;
         }
+        // 滚动期间 GPU 租约冻结，新入屏的行不能等待接管。
+        if (view.core && view.core.scrollEngine.isInteracting)
+            return view.takeBakeSlot();
         // 还没被 GPU 覆盖：先给宽限期，超时后按每帧一行的预算补齐
         if (group.bakeWaitSince <= 0) {
             group.bakeWaitSince = Date.now();

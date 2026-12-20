@@ -106,32 +106,8 @@ Item {
             event.accepted = true;
         }
     }
-    DragHandler {
-        id: dragHandler
-        enabled: lyricView.interactive
-        onActiveChanged: {
-            const c = lyricView.core;
-            if (!c)
-                return;
-            const p = dragHandler.centroid.position;
-            if (dragHandler.active)
-                c.scrollEngine.beginTouch(p.x, p.y, Date.now());
-            else
-                c.scrollEngine.endTouch(Date.now());
-        }
-        onTranslationChanged: {
-            const c = lyricView.core;
-            if (!c || !dragHandler.active)
-                return;
-            const p = dragHandler.centroid.position;
-            c.scrollEngine.moveTouch(p.x, p.y, Date.now());
-        }
-        onCanceled: {
-            const c = lyricView.core;
-            if (c)
-                c.scrollEngine.cancelTouch();
-        }
-    }
+    // 不接拖拽浏览：按住会把整片歌词推走且不回位。AMLL 的 touch 滚动本为触屏设计，
+    // 而 Qt 的 PointerDevice 分不开手指与鼠标，故整体停用；位置只跟播放进度与滚轮。
     // AMLL :hover 语义（lyric-player.module.css:304）：鼠标悬停播放器容器
     // 时所有行 filter: unset !important——悬停歌词区期间暂时禁用远行模糊
     // 便于阅读，离开后经组级 blur Behavior 0.4s ease 平滑恢复（CSS wrapper

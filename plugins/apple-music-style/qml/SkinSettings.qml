@@ -110,7 +110,7 @@ ColumnLayout {
             }
         }
         EchoSwitch {
-            checked: settingsRoot.configuration.values.followHostBackground === true
+            checked: settingsRoot.configuration.values.followHostBackground !== false
             Accessible.name: qsTr("跟随宿主背景")
             onToggled: settingsRoot.patch("followHostBackground", checked)
         }

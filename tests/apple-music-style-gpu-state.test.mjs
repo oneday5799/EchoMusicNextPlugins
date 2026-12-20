@@ -232,6 +232,7 @@ async function createHarness(t, { count = 12, autoReady = true, patch = null, dp
       }
       if ((pass.type ?? 'render') !== 'render') continue;
       if ((pass.loadOp ?? 'clear') !== 'load') working.fill(0);
+      if (pass.pipeline === 'clear-pipeline') continue;
       for (const draw of pass.draws ?? []) {
         // 实例所属的行：纹理绑定 → 租约 → 墨源（skipLines 用）
         const page = (pass.bindings ?? []).find((b) => b.kind === 'texture')?.resource;
@@ -269,7 +270,9 @@ async function createHarness(t, { count = 12, autoReady = true, patch = null, dp
     capabilities: { state: 'ready', instancing: true, backend: 'test' },
     createBuffer: () => ({ id: 'buffer' }),
     createSampler: () => ({ id: 'sampler' }),
-    createRenderPipeline: () => ({ id: 'pipeline' }),
+    createRenderPipeline: (config) => ({
+      id: config.vertexShader === 'shaders/clear.vert.qsb' ? 'clear-pipeline' : 'pipeline',
+    }),
     writeBuffer: (buffer, data) => {
       instanceData = new Float32Array(data);
       return true;
@@ -296,6 +299,10 @@ async function createHarness(t, { count = 12, autoReady = true, patch = null, dp
     submit(frame) {
       events.push(`submit:${frame.passes.reduce((n, p) => n + p.draws.length, 0)}`);
       if (!this.acceptSubmit) return false;
+      if (frame.passes.some((pass) => pass.type === 'render' && pass.draws.length === 0)) {
+        graphics.errorMessage = 'A render pass requires 1..256 draws';
+        return false;
+      }
       if (!rasterize(frame)) return false;
       this.frames.push(frame);
       return true;
@@ -484,6 +491,10 @@ async function createHarness(t, { count = 12, autoReady = true, patch = null, dp
       frameDirty: false,
       frameHasInk: false,
       visibleNow: [],
+      churnTick: 0,
+      churnMovedTick: 0,
+      churnFirst: -2,
+      churnLast: -2,
       broken: new Map(),
       texelBudget: GpuLeases.POOL_TEXELS * GpuLeases.BUDGET_FRACTION,
       capacity: 1,
@@ -493,6 +504,7 @@ async function createHarness(t, { count = 12, autoReady = true, patch = null, dp
       instanceBuffer: null,
       sampler: null,
       pipeline: null,
+      clearPipeline: null,
       setupDone: false,
       bands: [],
       bandsStable: 0,
@@ -501,6 +513,10 @@ async function createHarness(t, { count = 12, autoReady = true, patch = null, dp
       checkDone: false,
       mistrusted: false,
       ...constants,
+      // 滚动抑制窗默认关：本模拟的可见范围由 scrollTo 显式搬动，多数用例要验的
+      // 正是「窗口滑出就让位重借」本身，门开着会把它们全冻住。
+      // h.churnGate(true) 单独把生产值开回来验证这道门
+      churnQuietFrames: 0,
       instanceBytes: GpuFrame.INSTANCE_BYTES * constants.instanceCapacity,
     };
     // 墨源数量经 inkCount 属性落到假 Repeater 上
@@ -545,6 +561,15 @@ async function createHarness(t, { count = 12, autoReady = true, patch = null, dp
     scrollTo(first, last = first) {
       for (const line of view.lines) line.culled = line.index < first || line.index > last;
       view.scroll = first * ROW;
+    },
+    // 开/关滚动抑制窗（开=生产值 churnQuietFrames）；切换时清掉窗口跟踪，
+    // 免得上一段的移动状态残留
+    churnGate(on) {
+      const r = h.renderer;
+      r.churnQuietFrames = on ? constants.churnQuietFrames : 0;
+      r.churnFirst = -2;
+      r.churnLast = -2;
+      r.churnMovedTick = r.churnTick;
     },
     rebuild(n) {
       // AmlLyricView.notifyGroupsChanged：先通知渲染器，再清零/重建行视图
@@ -632,12 +657,17 @@ function assertNoBlankFrame(h) {
 function assertClearFrame(h, n, message) {
   const recent = h.surface.frames.slice(-n);
   assert.equal(recent.length, n, message);
-  for (const frame of recent)
-    assert.equal(
-      frame.passes.reduce((sum, pass) => sum + pass.draws.length, 0),
-      0,
+  for (const frame of recent) {
+    assert.ok(
+      frame.passes.every((pass) => pass.pipeline === 'clear-pipeline'),
       message,
     );
+    assert.ok(
+      frame.passes.every((pass) => pass.loadOp === 'clear'),
+      message,
+    );
+  }
+  assert.equal(h.ink(0, VIEW_HEIGHT), 0, message);
 }
 
 function drawnLines(h) {
@@ -767,7 +797,7 @@ test('切歌重建：先交还清屏，旧租约延后落定，墨源随后才�
   assert.equal(drawnLines(h).length, 0);
   assert.equal(renderer.phase, renderer.phaseIdle);
   assert.equal(h.surface.frames.length, submits + 1, '重建须提交恰一次清屏帧');
-  assert.equal(h.surface.frames.at(-1).passes[0].draws.length, 0);
+  assert.equal(h.ink(0, VIEW_HEIGHT), 0, '输出纹理须清透明');
   // 旧租约此刻仍在（渲染线程可能还在画引用它们的上一帧），墨源未销毁
   assert.ok(oldLeases.every((lease) => lease.active));
   assert.equal(h.inks.destroyed, 0);
@@ -824,7 +854,7 @@ test('live 期租约失就绪（宿主重备）：同一次报告内整体交还
   assert.equal(drawnLines(h).length, 0, '未就绪报告内须全部交还原生');
   assert.equal(renderer.phase, renderer.phasePreparing);
   assert.ok(h.surface.frames.length > submits, '须同步提交清屏帧');
-  assert.equal(h.surface.frames.at(-1).passes[0].draws.length, 0);
+  assert.equal(h.ink(0, VIEW_HEIGHT), 0, '输出纹理须清透明');
 
   // 等待期：帧循环继续，行保持原生
   h.tick({ ready: false });
@@ -928,7 +958,7 @@ test('全部行滚出视口（live）：只清屏一次，其后不提交；滚�
   h.tick();
   assert.equal(drawnLines(h).length, 0, '滚出视口的行须撤下接管标记');
   assert.equal(h.surface.frames.length, submits + 1, 'surface 上有旧墨：恰清一次');
-  assert.equal(h.surface.frames.at(-1).passes[0].draws.length, 0);
+  assert.equal(h.ink(0, VIEW_HEIGHT), 0, '输出纹理须清透明');
   for (let i = 0; i < 10; ++i) {
     h.tick();
     assert.equal(h.surface.frames.length, submits + 1, '无墨可清时不逐帧提交空帧');
@@ -942,6 +972,46 @@ test('全部行滚出视口（live）：只清屏一次，其后不提交；滚�
   assertNoBlankFrame(h);
   assert.equal(h.surface.frames.length, submits + 2);
   assert.equal(h.surface.imports.length, imports, '滚回不重借');
+});
+
+for (const [direction, first, next, shift] of [
+  ['向下', 50, 70, 0],
+  ['向上', 50, 30, -450],
+]) {
+  test(`快滚${direction}滑出租约窗口：边缘旧墨当帧清除，不等静止重借`, async (t) => {
+    const h = await createHarness(t, { count: 100 });
+    h.renderer.texelBudget = GpuLeases.inkEstimate(800, 60, 1) * 12;
+    h.scrollTo(first, first + 2);
+    h.view.scroll += shift;
+    h.takeOver();
+    assert.ok(h.ink(0, VIEW_HEIGHT) > 0, '起始输出纹理确实有歌词');
+    const imports = h.surface.imports.length;
+    h.churnGate(true);
+    h.view.core = { scrollEngine: { isInteracting: true } };
+    h.scrollTo(next, next + 2);
+    for (let i = 0; i < 20; ++i) {
+      h.tick();
+      assert.equal(h.ink(0, VIEW_HEIGHT), 0, '滚动期间旧歌词不能钉在视口边缘');
+      assert.equal(h.renderer.frameDirty, false, '清屏须通过宿主提交契约');
+      assert.equal(h.surface.imports.length, imports, '清屏不重借租约');
+    }
+  });
+}
+
+test('GPU 清屏被拒：保留待清屏状态，下一帧重试并移除旧墨', async (t) => {
+  const h = await createHarness(t, { count: 12 });
+  h.takeOver();
+  assert.ok(h.ink(0, ROW) > 0, '清屏前输出纹理确实含有歌词');
+  h.scrollTo(20, 20);
+  h.surface.acceptSubmit = false;
+  h.tick();
+  assert.equal(h.renderer.frameDirty, true, '被拒的清屏不能记作已完成');
+  assert.equal(h.renderer.frameHasInk, true, '提交被拒时旧纹理仍有墨');
+  h.surface.acceptSubmit = true;
+  h.tick();
+  assert.equal(h.renderer.frameDirty, false);
+  assert.equal(h.renderer.frameHasInk, false);
+  assert.equal(h.ink(0, ROW), 0, '重试成功后必须实际清掉旧墨');
 });
 
 test('无在屏行时不借墨：让位期挂起，行进视口后照常接管', async (t) => {
@@ -1200,6 +1270,176 @@ test('滑动窗口：容量不足时只借可见范围附近，滚出窗口才�
   );
 });
 
+async function nativeInkGroup(view, mainView = { gpuDrawn: false }) {
+  const source = await readFile(
+    new URL('../plugins/apple-music-style/qml/amll/AmlGroupView.qml', import.meta.url),
+    'utf8',
+  );
+  const viewSource = await readFile(
+    new URL('../plugins/apple-music-style/qml/amll/AmlLyricView.qml', import.meta.url),
+    'utf8',
+  );
+  const [, , budgetBody] = componentFunctions(viewSource).find(([name]) => name === 'takeBakeSlot');
+  view.takeBakeSlot = new Function(`with (this) { ${budgetBody} }`);
+  const [, , body] = componentFunctions(source).find(([name]) => name === 'needsNativeInk');
+  const group = {
+    groupCore: { mainLine: { isEnabled: false } },
+    wasGpuDrawn: false,
+    bakeWaitSince: 0,
+    revealed: false,
+  };
+  group.needsNativeInk = new Function(
+    'view',
+    'mainView',
+    'group',
+    `return function () {
+    with (group) { ${body} }
+  };`,
+  )(view, mainView, group);
+  return group;
+}
+
+test('快滚首次入屏：GPU 未覆盖的行当帧补原生墨，不等待接管宽限期', async () => {
+  const view = {
+    gpuLive: true,
+    bakeGraceMs: 700,
+    bakeBudget: 1,
+    core: { scrollEngine: { isInteracting: true } },
+  };
+  const group = await nativeInkGroup(view);
+  assert.equal(group.needsNativeInk(), true);
+  assert.equal(view.bakeBudget, 0);
+  const next = await nativeInkGroup(view);
+  assert.equal(next.needsNativeInk(), false, '同帧新增行仍须服从一行烘焙限额');
+});
+
+test('快滚补墨：GPU 已画的行不重复烘焙，静止入场仍保留宽限期', async () => {
+  const view = {
+    gpuLive: true,
+    bakeGraceMs: 700,
+    bakeBudget: 1,
+    core: { scrollEngine: { isInteracting: true } },
+  };
+  const covered = await nativeInkGroup(view, { gpuDrawn: true });
+  assert.equal(covered.needsNativeInk(), false);
+  assert.equal(view.bakeBudget, 1);
+  view.core.scrollEngine.isInteracting = false;
+  const entering = await nativeInkGroup(view);
+  assert.equal(entering.needsNativeInk(), false);
+  assert.equal(view.bakeBudget, 1);
+  entering.bakeWaitSince = Date.now() - 701;
+  assert.equal(entering.needsNativeInk(), true);
+  assert.equal(view.bakeBudget, 0);
+});
+
+test('快滚滑出租约窗口：原生墨逐帧补齐，滚动期间不重借 GPU 租约', async (t) => {
+  const h = await createHarness(t, { count: 100 });
+  h.renderer.texelBudget = GpuLeases.inkEstimate(800, 60, 1) * 12;
+  h.scrollTo(50, 55);
+  h.takeOver();
+  h.churnGate(true);
+  h.view.core = { scrollEngine: { isInteracting: true } };
+  h.view.gpuLive = true;
+  h.view.bakeGraceMs = 700;
+  const yields = h.yields();
+  const disposes = h.disposes();
+  const imports = h.surface.imports.length;
+  h.scrollTo(70, 75);
+  const groups = await Promise.all(
+    h.visible().map((line) =>
+      nativeInkGroup(h.view, {
+        get gpuDrawn() {
+          return line.gpuLeaseReady;
+        },
+      }),
+    ),
+  );
+  for (let frame = 0; frame < 6; ++frame) {
+    h.view.bakeBudget = 1;
+    for (const group of groups)
+      if (!group.revealed && group.needsNativeInk()) group.revealed = true;
+    h.tick();
+  }
+  assert.ok(
+    groups.every((group) => group.revealed),
+    '整批新行应在六帧内补齐，而非等停手',
+  );
+  assert.equal(h.yields(), yields);
+  assert.equal(h.disposes(), disposes);
+  assert.equal(h.surface.imports.length, imports);
+});
+
+test('滚动抑制窗：快滚连续滑窗不逐次让位，停手满 quiet 帧后一次接管', async (t) => {
+  const h = await createHarness(t, { count: 100, autoReady: false });
+  const { renderer } = h;
+  renderer.texelBudget = GpuLeases.inkEstimate(800, 60, 1) * 12;
+  h.scrollTo(50, 55);
+  const tickAllReady = () => {
+    h.tick({ ready: false });
+    for (const entry of renderer.leases.values()) entry.lease.publish();
+  };
+  for (let i = 0; i < 12 && renderer.phase !== renderer.phaseLive; ++i) tickAllReady();
+  assert.equal(renderer.phase, renderer.phaseLive);
+  const yields = h.yields();
+  const disposes = h.disposes();
+
+  // 开生产值的抑制窗，然后连续把可见范围往同一方向搬 8 次（每次都越过窗口）
+  h.churnGate(true);
+  for (let step = 1; step <= 8; ++step) {
+    h.scrollTo(50 + step * 4, 55 + step * 4);
+    tickAllReady();
+    assert.equal(renderer.phase, renderer.phaseLive, `滚动中第 ${step} 次滑窗不得让位`);
+    assertNoBlankFrame(h);
+  }
+  assert.equal(h.yields(), yields, '滚动期间一次让位都不该发生');
+  assert.equal(h.disposes(), disposes, '滚动期间不该释放任何租约');
+  // 新入屏的行按 mixed 规则留在原生：只剩旧窗口里仍在屏的那几行由 GPU 画
+  assert.ok(drawnLines(h).length < 6, '滑出窗口的行须退回原生');
+
+  // 停手：可见范围不再变化，满 quiet 帧后恰好一次让位并重新接管
+  let frames = 0;
+  while (h.yields() === yields && frames < renderer.churnQuietFrames + 4) {
+    tickAllReady();
+    ++frames;
+  }
+  assert.equal(h.yields(), yields + 1, '静止后须恰好一次让位');
+  assert.ok(
+    frames >= renderer.churnQuietFrames && frames <= renderer.churnQuietFrames + 2,
+    `让位须落在停手后满 quiet 帧处（实际 ${frames} 帧）`,
+  );
+  for (let i = 0; i < 40 && renderer.phase !== renderer.phaseLive; ++i) tickAllReady();
+  assert.equal(renderer.phase, renderer.phaseLive);
+  assert.deepEqual(drawnLines(h), [82, 83, 84, 85, 86, 87]);
+  assertNoBlankFrame(h);
+});
+
+test('滚动抑制窗放过正确性让位：冻结期里已借出的墨过期仍立即让位重借', async (t) => {
+  const h = await createHarness(t, { count: 100, autoReady: false });
+  const { renderer } = h;
+  renderer.texelBudget = GpuLeases.inkEstimate(800, 60, 1) * 12;
+  h.scrollTo(50, 55);
+  const tickAllReady = () => {
+    h.tick({ ready: false });
+    for (const entry of renderer.leases.values()) entry.lease.publish();
+  };
+  for (let i = 0; i < 12 && renderer.phase !== renderer.phaseLive; ++i) tickAllReady();
+  assert.equal(renderer.phase, renderer.phaseLive);
+
+  h.churnGate(true);
+  // 视口扩到 [50,60]：59/60 没有租约 → 属「窗口滑出」，被抑制窗拦住
+  h.scrollTo(50, 60);
+  tickAllReady();
+  assert.equal(renderer.phase, renderer.phaseLive, '滚动抑制窗内不该因窗口滑出让位');
+  // 同一时刻改字重：已借出的墨全部过期，这种让位是正确性要求，门必须放过
+  for (const line of h.view.lines) line.font = { pixelSize: 48, weight: 300 };
+  tickAllReady();
+  assert.equal(renderer.phase, renderer.phasePreparing, '借出的墨过期须立即让位，抑制窗不得拦');
+  for (let i = 0; i < 40 && renderer.phase !== renderer.phaseLive; ++i) tickAllReady();
+  assert.equal(renderer.phase, renderer.phaseLive);
+  assert.equal(drawnLines(h).length, 11, '重借后新视口范围内的行全部由 GPU 画');
+  assertNoBlankFrame(h);
+});
+
 test('销毁：撤下全部接管标记，不再触碰租约', async (t) => {
   const h = await createHarness(t, { count: 6 });
   const { renderer } = h;
@@ -1288,7 +1528,7 @@ test('回归（逐 pass 清屏）：帧里每行都有实例、输出纹理上�
   h.selfCheck();
   assert.ok(renderer.mistrusted, '输出上没有墨的行必须被判为没画');
   assert.deepEqual(drawnLines(h), []);
-  assert.equal(h.surface.frames.at(-1).passes[0].draws.length, 0, '须提交清屏帧');
+  assert.equal(h.ink(0, VIEW_HEIGHT), 0, '须实际清除输出纹理');
   assert.equal(h.view.gpuSelfCheckFailures, 1);
   assert.equal(renderer.failure, '', '单次未通过不得锁存');
   const log = h.logs.find((entry) => entry.includes('GPU self-check failed'));

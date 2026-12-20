@@ -12,10 +12,10 @@
 - 专辑标题、歌手名可跳转对应详情页：皮肤 QML 调用插件命令 `open-detail`，入口再经 `ctx.ui.navigation.navigate` 进入宿主真实路由；`navigation` capability 首次使用时由宿主请求授权。
 
 - 播放页背景是单层材质底色四边形：`lyricBackground(封面主色)` 500ms 渐变、磨砂时黑 55%、透明度 `1 - transparency/100`，材质语义对照宿主 `PlaybackBackground` 的无场景分支。**不**复用宿主内部组件 `PlaybackBlurredBackground`——它的 `required property PlaybackService playback / pulseSource` 无法由插件 SDK 满足（`page.player` 是 `EchoPluginPlayer` 包装，不是 `PlaybackService`），宿主 0.1.16 实测每次装载刷 5 条「Required property … was not initialized」且 `ready` 永不成立，配套的 `grabToImage` → 48×24 逐像素背景 LUT 估计链因此全程空转，已连同 3 个定时器与 30fps 相位帧循环一并删除；渐变带切片的背景项走 `backdropColor`（封面 32×32 采样 → grade + 8 道盒模糊 → 均值）。宿主 `lyrics` 设置白名单也没有 `backgroundRhythm` 键，相关读取同样移除。歌词区上下缘用逐组透明度淡出（组进入边缘渐隐带时透明度线性降至 0，触及视口边界前已完全隐藏；作用于 item 透明度而非 glyph pose，行链不透明度不受影响；整层遮罩方案经实测不可行已废弃），消除行移入移出视口的硬切分界线；动画全部遵循宿主"减少动效"开关。
-- 「跟随宿主背景」开关（`followHostBackground`，默认关闭）：开启后皮肤两层底色矩形不再绘制，露出宿主在正文下方画的播放页背景，于是背景样式（`solid/mesh/soft/flow/…`）、材质透明度、换曲交叉淡化与律动全部与宿主自带播放页一致。实现走宿主 0.1.16 新增的注册位 `ctx.ui.lyricsPage.registerSkin({ keepsHostBackground: true })`——宿主把 `PlaybackBackground` 移出 `nativePlaybackContents`，皮肤装载时不再被整层关闭，插件侧根项保持透明即可。该注册参数在宿主是 `CONSTANT`，运行时改不了，所以注册恒为 `true`，开关只决定皮肤盖不盖；代价是关闭时宿主那一层仍在渲染（Qt 不做遮挡剔除）。清单已声明 `ui.lyricsPage.hostBackground` 并把 `requires.hostVersion` 提到 `>=0.1.16`。
+- 「跟随宿主背景」开关（`followHostBackground`，默认开启，2026-12-20 起）：开启后皮肤两层底色矩形不再绘制，露出宿主在正文下方画的播放页背景，于是背景样式（`solid/mesh/soft/flow/…`）、材质透明度、换曲交叉淡化与律动全部与宿主自带播放页一致。实现走宿主 0.1.16 新增的注册位 `ctx.ui.lyricsPage.registerSkin({ keepsHostBackground: true })`——宿主把 `PlaybackBackground` 移出 `nativePlaybackContents`，皮肤装载时不再被整层关闭，插件侧根项保持透明即可。该注册参数在宿主是 `CONSTANT`，运行时改不了，所以注册恒为 `true`，开关只决定皮肤盖不盖；代价是关闭时宿主那一层仍在渲染（Qt 不做遮挡剔除）。清单已声明 `ui.lyricsPage.hostBackground` 并把 `requires.hostVersion` 提到 `>=0.1.16`。
 - 拖窗期间冻结歌词排版（`LyricFlow.resizing`，静默 150ms 判定落定）：歌词视口宽高与 `lyricFontSize` 改由 `Binding { when: !resizing }` 驱动、帧循环停摆、重建请求记账到 `rebuildPending`，落定后一次性补齐。动机是宿主 `WindowResizeSync` 对每个 `WM_SIZE` 强制一次同步 polish+sync+present，而真机拖拽可达 100 步/秒——字号 `clamp` 在行高上，高度一变宿主就整行重塑形并重新烘焙字形；逐帧的 pose/弹簧落盘又让歌词子树在每次强制重绘里整片重新 sync；宿主还会在尺寸变化中重新激活歌词模型并连续重置 `scrollable`，触发两轮整页重建（实测 50–86ms/轮 + 入场 reveal）。真机实测单步 paint 从 200–500ms 降到拖完一次性重排，拖动过程不再掉帧。
 
-皮肤设置还原旧插件的排版七项，外加一项背景来源开关（与皮肤页面共享同一配置句柄，保存在安装私有数据）：字体缩放（50–200%）、字体粗细（300–900）、非活动行模糊、非活动行缩小、弹簧滚动、逐词渐变宽度（0–100%）、对齐位置（0–100%）、「跟随宿主背景」（默认关闭）。旧插件的「增强对比度」不移植——多种实现方案均无法在宿主 pose 渲染下复现 DOM text-shadow 观感，且 AMLL 基线的明暗比本身已足够。设置组件与皮肤共用 `validate` 校验；「恢复默认」与保存错误提示由宿主换肤抽屉统一渲染（`LyricSkinDrawer` 底部按钮，调用同一 `configuration.reset()`），设置面板不重复提供，避免抽屉里出现两个重置按钮。
+皮肤设置还原旧插件的排版七项，外加一项背景来源开关（与皮肤页面共享同一配置句柄，保存在安装私有数据）：字体缩放（50–200%）、字体粗细（300–900）、非活动行模糊、非活动行缩小、弹簧滚动、逐词渐变宽度（0–100%）、对齐位置（0–100%）、「跟随宿主背景」（默认开启）。旧插件的「增强对比度」不移植——多种实现方案均无法在宿主 pose 渲染下复现 DOM text-shadow 观感，且 AMLL 基线的明暗比本身已足够。设置组件与皮肤共用 `validate` 校验；「恢复默认」与保存错误提示由宿主换肤抽屉统一渲染（`LyricSkinDrawer` 底部按钮，调用同一 `configuration.reset()`），设置面板不重复提供，避免抽屉里出现两个重置按钮。
 
 与旧插件（EchoMusicPlugins/apple-music-style 1.2.3）的有意差异：
 
@@ -26,4 +26,4 @@
 
 命令（管理页/`executeCommand` 可用）：`open-detail` 参数 `{ name, resourceId }`，导航到宿主详情页，供皮肤内部使用。
 
-构建：仓库根执行 `npx echo-plugin build plugins/apple-music-style --out dist`；生成 `dist/apple-music-style-1.0.2.echomod`。通过插件管理面板安装，或使用 `--plugin-dir` 加载构建目录。SDK 保持 1.0.0，插件版本 1.0.2，需要宿主 ≥ 0.1.16（`playback.climax` 自 0.1.12 起提供，`registerSkin` 的 `keepsHostBackground` 注册位自 0.1.16 起提供，清单 `requires.hostVersion` 取后者）。`qml` 目录下的 `.mjs` 经构建转译为 ES2016，满足包校验的 ES2016 基线。
+构建：仓库根执行 `npx echo-plugin build plugins/apple-music-style --out dist`；生成 `dist/apple-music-style-1.0.3.echomod`。通过插件管理面板安装，或使用 `--plugin-dir` 加载构建目录。SDK 保持 1.0.0，插件版本 1.0.3，需要宿主 ≥ 0.1.16（`playback.climax` 自 0.1.12 起提供，`registerSkin` 的 `keepsHostBackground` 注册位自 0.1.16 起提供，清单 `requires.hostVersion` 取后者）。`qml` 目录下的 `.mjs` 经构建转译为 ES2016，满足包校验的 ES2016 基线。

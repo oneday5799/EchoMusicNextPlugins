@@ -5,6 +5,8 @@
     "shaders/glyph.vert",
     "shaders/glyph.frag",
     "shaders/blur.frag",
+    "shaders/clear.vert",
+    "shaders/clear.frag",
     "icon.svg",
     "preview.jpg",
     "LICENSE"
@@ -22,6 +24,14 @@
     {
       "source": "shaders/blur.frag",
       "output": "shaders/blur.frag.qsb"
+    },
+    {
+      "source": "shaders/clear.vert",
+      "output": "shaders/clear.vert.qsb"
+    },
+    {
+      "source": "shaders/clear.frag",
+      "output": "shaders/clear.frag.qsb"
     }
   ]
 }

@@ -817,7 +817,9 @@ export class LyricPlayerCore {
    */
   update(deltaMs = 0) {
     const d = Math.min(deltaMs, MAX_FRAME_DELTA);
-    this.scrollEngine.tick(this.now());
+    const now = this.now();
+    this.scrollEngine.tick(now);
+    this.resumeAutoAlignByTimeout(now);
     this.interludeDots.update(d);
     if (!this.isPageVisible) return;
     for (const group of this.currentLyricGroups) {
@@ -827,6 +829,22 @@ export class LyricPlayerCore {
   //#endregion
 
   //#region 滚动
+  /**
+   * 浏览超时兜底：播放中把歌词滚离当前行后，若 AMLL 的原恢复门一直没能命中
+   * （焦点行已被滚出视口，或长时间不换行），超过超时窗口就无条件回位。
+   *
+   * 暂停与页面隐藏时不动：用户可能正停在想回看的那一行上
+   * @param {number} now 物理时钟（毫秒），与滚动引擎同源
+   */
+  resumeAutoAlignByTimeout(now) {
+    if (!this.isPlaying || !this.isPageVisible) return;
+    if (!this.scrollState.isAutoAlignSuspended || this.scrollState.isTouchScrolled) return;
+    if (!this.scrollEngine.canTimeoutResumeAutoAlign(now)) return;
+
+    this.resetScroll();
+    this.calcLayout(LayoutReason.PlaybackTick);
+  }
+
   /**
    * 重置用户滚动状态并恢复自动对齐。
    * 典型场景是在用户滚动完毕、但歌词未自动归位时立刻归位

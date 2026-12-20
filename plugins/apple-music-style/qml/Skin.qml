@@ -205,9 +205,10 @@ Item {
             // 2026-11-16 用户确认；与 src/config.ts DEFAULT_SETTINGS 同步）
             "fadeWidth": root.num(root.configuration.values.fadeWidth, 30, 0, 100),
             "alignPosition": root.num(root.configuration.values.alignPosition, 35, 0, 100),
-            // 开启后皮肤不画自己的底色，露出宿主在正文下方绘制的播放页背景
-            // （需宿主支持 ui.lyricsPage.hostBackground，旧宿主该注册参数被忽略，观感不变）
-            "followHostBackground": root.configuration.values.followHostBackground === true
+            // 开启后皮肤不画自己的底色，露出宿主在播放页下方绘制的背景
+            // （需宿主支持 ui.lyricsPage.hostBackground，旧宿主该注册参数被忽略，观感不变）。
+            // 2026-12-20 用户要求默认开启：缺键按开启解读，与 config.ts DEFAULT_SETTINGS 同步
+            "followHostBackground": root.configuration.values.followHostBackground !== false
         })
 
     // Apple Music 观感固定为深色封面背景上的白色文字，不随主题翻转

@@ -25,7 +25,8 @@ test('skin settings defaults mirror the AMLL alignment default', () => {
     // 2026-11-16 用户确认的形态调校；设置面板 0..100 可调回）
     fadeWidth: 30,
     alignPosition: 35,
-    followHostBackground: false,
+    // 2026-12-20 用户要求默认开启（皮肤不画自己的底色，露出宿主播放页背景）
+    followHostBackground: true,
   });
 });
 
@@ -233,6 +234,19 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     skinSettings.includes('patch("followHostBackground", checked)'),
     '设置面板必须提供跟随宿主背景开关',
   );
+  // 默认开启 = 缺键必须按「开启」解读：三个读取点都用 !== false 而非 === true
+  assert.match(
+    skin,
+    /"followHostBackground":\s*root\.configuration\.values\.followHostBackground !== false/,
+    'Skin.qml 缺键时须按开启处理',
+  );
+  assert.match(
+    skinSettings,
+    /checked:\s*settingsRoot\.configuration\.values\.followHostBackground !== false/,
+    'SkinSettings.qml 开关初值须与皮肤侧同一缺省语义',
+  );
+  assert.equal(normalizeSettings({}).followHostBackground, true, '归一化缺键须按开启处理');
+  assert.equal(normalizeSettings({ followHostBackground: false }).followHostBackground, false);
   assert.ok(skin.includes('LyricFlow {'), '右栏必须使用 AMLL 歌词流');
   assert.ok(skin.includes('sublineOpacity: 0.56'));
   assert.ok(!skin.includes('enhanceContrast'), '增强对比度设置已整体移除');
@@ -359,7 +373,10 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   assert.ok(view.includes('c.update(frameTime * 1000)'), '帧循环必须推进编排核心');
   assert.ok(view.includes('lyricView.commitFrame()'));
   assert.ok(view.includes('scrollEngine.wheel('));
-  assert.ok(view.includes('scrollEngine.beginTouch('));
+  // 歌词位置固定：DragHandler 把按住拖动接进 AMLL 的 touch 滚动，鼠标按住即把
+  // 整片歌词推走且不回位（2026-12-20 用户要求固定）。滚轮浏览与点击跳词保留。
+  assert.ok(!view.includes('DragHandler'), '歌词视口不得挂 DragHandler（按住会拖走歌词）');
+  assert.ok(!view.includes('beginTouch('), '滚动引擎的 touch 入口不得由 QML 驱动');
   assert.ok(view.includes('notifyGroupsChanged'));
 
   // AMLL :hover → 所有行 filter unset（lyric-player.module.css:304）：
@@ -754,7 +771,7 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     '帧级 surface 错误须按状态报告份数在时间窗内计数（持续出错才回退）',
   );
   assert.ok(
-    renderer.includes('function clearFrame(): void') &&
+    renderer.includes('function clearFrame(): bool') &&
       /function onStatusChanged\(\): void \{[\s\S]*?renderer\.retract\(\);[\s\S]*?renderer\.liveNotBefore = now \+ renderer\.settleMs;/.test(
         renderer,
       ),
@@ -972,9 +989,10 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     'GlyphRun.measurementOnly 须先于 runs 声明（首次送入 runs 即按测量态塑形）',
   );
   // 塑形态只到首次入屏为止，之后保持完整构建态：宿主只栅格化可见的 GlyphRun
-  //（GlyphRun.cpp:995），视口外的行无从提前烘焙；入屏后的剔除/重建交给宿主
-  // 自己的可见性钩子（隐藏即释放、再显示经静态布局缓存重建）。标记若随
-  // 可见性来回翻，每次剔除都要白重排一遍塑形
+  //（GlyphRun.cpp:995），视口外的行无从提前烘焙。入屏后的剔除是纯数据标记
+  // （culledNow），可见性只单向打开——逐帧来回翻 visible 会让宿主同步
+  // releaseResources 并在再显示时全量重栅格化（GlyphRun.cpp:2509），滚一轮
+  // 视口就是一场重烘焙风暴（2026-12-20 真机快滚实测 commit 峰值 232ms）
   assert.ok(
     group.includes('property bool revealed: false') &&
       group.includes('measureOnly: !group.revealed') &&
@@ -982,18 +1000,44 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     'AmlGroupView.revealed 须为首次入屏后的粘滞标记，驱动行的 measureOnly',
   );
   assert.ok(
-    group.includes('culled: !group.visible') &&
+    group.includes('culled: group.culledNow') &&
       renderer.includes('if (!line || line.culled || !line.gpuActive)'),
-    '渲染器须按 culled 跳过视口外的行',
+    '渲染器须按 culled（纯数据剔除标记）跳过视口外的行',
   );
-  // 顺序：先显示、后解除塑形态。反过来的话解除时行还不可见，宿主仍不
-  // 栅格化，白做一次全量构建
+  // 剔除标记本身：由 inView 取反，且行视图侧不得再绑一次 visible（多一对
+  // 释放/重建）
   assert.ok(
-    group.indexOf('group.visible = (group.opacityTarget > 0.005') <
-      group.indexOf('if (group.visible && !group.revealed') &&
-      group.indexOf('group.revealed = true;') >
-        group.indexOf('if (group.visible && !group.revealed'),
-    'AmlGroupView 须先显示再解除塑形形态（宿主只栅格化可见的 GlyphRun）',
+    group.includes('property bool culledNow: true') && group.includes('group.culledNow = !inView;'),
+    'AmlGroupView 须以 culledNow 承载视口剔除（初值 true = 未入屏即剔除）',
+  );
+  // 顺序：先算 inView → 单向打开可见性 → 再解除塑形态。反过来的话解除时行还
+  // 不可见，宿主仍不栅格化，白做一次全量构建
+  const order = [
+    'const inView = (group.opacityTarget > 0.005',
+    'if (inView && !group.visible)',
+    'group.visible = true;',
+    'if (inView && !group.revealed',
+    'group.revealed = true;',
+  ];
+  const at = order.map((s) => group.indexOf(s));
+  assert.ok(
+    at.every((i) => i >= 0) && at.every((i, k) => k === 0 || i > at[k - 1]),
+    'commitFrame 须按「算 inView → 单向显示 → 解除塑形态」的顺序落盘',
+  );
+  // 可见性只进不退：任何形式的 group.visible = <非 true> 都会把剔除变成
+  // 宿主的释放/重建（本条就是那次重烘焙风暴的回归门）
+  const visibleWrites = [...group.matchAll(/group\.visible\s*=\s*([^;\n]+)/g)].map((m) =>
+    m[1].trim(),
+  );
+  assert.ok(
+    visibleWrites.length === 1 && visibleWrites[0] === 'true',
+    `AmlGroupView 的可见性只能单向打开（实际写入 ${JSON.stringify(visibleWrites)}）`,
+  );
+  // 可见性不再承担「不响应点击 / 退出无障碍树」，两者须显式跟着剔除标记走
+  assert.ok(
+    group.includes('enabled: flow.scrollable && group.opacityTarget > 0 && !group.culledNow') &&
+      group.includes('Accessible.ignored: group.culledNow'),
+    '剔除的组须同时退出点击命中与无障碍树（不再靠 visible=false 天然退出）',
   );
   // 原生字形烘焙只为「当帧真的需要墨」的行付钱：正在唱的行必烘，GPU 在画的不烘，
   // GPU 交还的行立刻补烘（否则整行空白），GPU 没覆盖的按宽限 + 每帧预算补齐
@@ -1010,7 +1054,7 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
       view.includes('lyricView.bakeBudget = lyricView.bakePerFrame'),
     '视图须暴露 gpuLive 并每帧重置烘焙预算',
   );
-  // 预算必须「只减不增、扣完即拒」，且 needsNativeInk 只在两个出口调用它：
+  // 预算必须「只减不增、扣完即拒」，且 needsNativeInk 只在三个出口调用它：
   // 同一帧被调用两次（移进绑定 / 加了一个 onRunLayoutChanged 触发点）就会
   // 白扣一格，或把 bakeWaitSince 重置成当帧使宽限永不到期 → 该行走原生却
   // 拿不到名额，整行空白直到 GPU 接管
@@ -1023,13 +1067,13 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   const bakeCalls = (group.match(/view\.takeBakeSlot\(\)/g) ?? []).length;
   assert.equal(
     bakeCalls,
-    2,
-    `needsNativeInk 只应有「唱行必烘」与「宽限后按预算补」两处取名额调用（实际 ${bakeCalls}）`,
+    3,
+    `needsNativeInk 只应在无 GPU、滚动补墨与宽限后补墨三处取名额（实际 ${bakeCalls}）`,
   );
-  // 剔除是纯数据标记，不必再绑行视图的 visible：组的可见性变化本来就经 Qt
-  // 递归传到每行 GlyphRun 的 itemChange（隐藏即 releaseResources，canvas 模式
-  // 连 metrics/fragments 一并清掉，GlyphRun.cpp:2467），行自身再翻一次只会多出
-  // 一对释放/重建
+  // 剔除是纯数据标记，行视图不得再绑一次 visible：组的可见性现在只单向打开
+  // （不再随剔除回落），绑上去既不表达剔除，又会经 Qt 递归传到每行 GlyphRun 的
+  // itemChange（隐藏即 releaseResources，canvas 模式连 metrics/fragments 一并
+  // 清掉，GlyphRun.cpp:2467）白白多出一对释放/重建
   assert.ok(
     line.includes('property bool culled: false') &&
       !/^\s*visible:\s*group\.visible\s*$/m.test(group),
@@ -1113,6 +1157,30 @@ test('GPU take-over discipline: lease changes only while native draws', async ()
       !maintainBody.includes('importLine(') &&
       !maintainBody.includes('scheduleRelease('),
     'live 期无缺口时须直接返回：稳态不得借入/释放租约',
+  );
+  // 快滚与自动回位不做「仅因窗口滑出」的让位重借：一次滑动会连续滑过租约窗口，
+  // 逐次交还全部租约再逐帧重借（借入当帧宿主整张 surface 清透明）就是那记卡顿。
+  // 门只能推迟「新开批次」，且必须放过墨过期/未就绪这类正确性让位
+  const churnAt = maintainBody.indexOf('if (slidOnly && churn())');
+  assert.ok(
+    churnAt > maintainBody.indexOf('if (phase === phaseLive) {') &&
+      churnAt < maintainBody.indexOf('} else if (phase === phaseIdle) {') &&
+      maintainBody.indexOf('beginBatch();', churnAt) <
+        maintainBody.indexOf('} else if (phase === phaseIdle) {'),
+    'churn 门须只在 live 期推迟 beginBatch，不得拦住在途批次或 idle 首次接管',
+  );
+  assert.ok(
+    /else if \(!entry\.ready \|\| entryStale\(entry, line\)\) \{\s+missing = true;\s+slidOnly = false;/.test(
+      maintainBody,
+    ),
+    '墨过期/未就绪须把 slidOnly 置假：正确性让位不受滚动抑制窗影响',
+  );
+  assert.ok(
+    renderer.includes('readonly property int churnQuietFrames: 120') &&
+      renderer.includes('++churnTick;') &&
+      renderer.includes('eng && eng.isInteracting') &&
+      !renderer.includes('churnQuietMs'),
+    'churn 须按帧计数（60/180Hz 都等到画面真停）并叠着手势未落定',
   );
   // live 期收到任何未就绪报告 = 宿主已把 surface 清透明：同一次同步内整体
   // 交还原生并清屏，否则那一帧 GPU 行整行空白
@@ -1237,7 +1305,7 @@ test('GPU 帧的清屏/叠加与接管自检', async () => {
     renderer.includes('"loadOp": passes.length === 0 ? "clear" : "load"'),
     '提交帧须只让第一个 pass 清屏，其余 pass load 叠加',
   );
-  const clearAt = renderer.indexOf('function clearFrame(): void');
+  const clearAt = renderer.indexOf('function clearFrame(): bool');
   const loadOps = renderer.match(/"loadOp": [^\n]+/g);
   assert.deepEqual(
     loadOps,

@@ -32,9 +32,10 @@ var DEFAULT_SETTINGS = {
   // 设置面板可调回 0..100 全域
   fadeWidth: 30,
   alignPosition: 35,
-  // 默认关闭：沿用皮肤自绘的封面取色底。开启需宿主支持
-  // ui.lyricsPage.hostBackground（旧宿主忽略，观感不变）
-  followHostBackground: false
+  // 默认开启（2026-12-20 用户要求）：皮肤不画自己的封面取色底，露出宿主在正文
+  // 下方绘制的播放页背景。需宿主支持 ui.lyricsPage.hostBackground（旧宿主忽略
+  // 该注册参数，皮肤仍自绘底色，观感不变）
+  followHostBackground: true
 };
 var NUMBER_SETTINGS = {
   fontScale: [50, 200],

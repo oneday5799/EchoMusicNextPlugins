@@ -710,6 +710,108 @@ test('LyricPlayerCore wheel suspension freezes focus and resumes after 500ms', (
   assert.equal(player.scrollEngine.offset, 0, '恢复时应清空滚动偏移');
 });
 
+// AMLL 的恢复门要求焦点行此刻仍在真实视口内（isInRenderRange(false)），把当前行彻底
+// 滚出视口后就只剩 seek / 切歌能复位。皮肤歌词区矮、滚轮一格即出界，故本移植新增：
+// 播放中滚动停止超过 3s 无条件回位（不等换行、不看是否在视口内）
+test('LyricPlayerCore resumes auto-align on a timeout even when the line is scrolled off view', () => {
+  let clock = 0;
+  const player = new LyricPlayerCore({}, { now: () => clock });
+  player.setEnableAutoSeekDetection(false);
+  player.setSize(800, 300);
+  player.setBaseFontSize(30);
+  player.setLyricLines(
+    Array.from({ length: 20 }, (_, i) => ({
+      startTime: i * 2000,
+      endTime: (i + 1) * 2000,
+      words: [{ startTime: i * 2000, endTime: (i + 1) * 2000, word: `L${i}` }],
+    })),
+    0,
+  );
+  player.resume();
+  while (clock < 11000) {
+    clock += 40;
+    player.setCurrentTime(clock);
+    player.update(40);
+  }
+
+  // 滚出视口：AMLL 原门（换行 + 在视口内）此后不会再命中
+  player.scrollEngine.wheel(600, true);
+  for (let i = 0; i < 40; i++) {
+    clock += 16;
+    player.update(16);
+  }
+  assert.equal(player.scrollEngine.offset, 600);
+  assert.equal(player.scrollState.isAutoAlignSuspended, true);
+  const group = player.currentLyricGroups[player.timelineController.getSnapshot().scrollToIndex];
+  assert.equal(group.isInRenderRange(false), false, '用例须让焦点行真的滚出视口');
+
+  // 焦点行不变（时间停在同一行内）推进 1s：既不该靠换行复位，也不该立刻弹回
+  for (let i = 0; i < 25; i++) {
+    clock += 40;
+    player.setCurrentTime(11000);
+    player.update(40);
+  }
+  assert.equal(player.scrollEngine.offset, 600, '空闲未满超时窗口应保持用户浏览位置');
+  assert.equal(player.focusController.target.index, 5, '挂起期间焦点应仍冻结');
+
+  // 超过超时窗口即回位，且无需等待换行
+  for (let i = 0; i < 60; i++) {
+    clock += 40;
+    player.setCurrentTime(11000);
+    player.update(40);
+  }
+  assert.equal(player.scrollEngine.offset, 0, '播放中滚动停止 3s 后应自动回位');
+  assert.equal(player.scrollState.isAutoAlignSuspended, false);
+});
+
+test('LyricPlayerCore keeps the browsed position while paused or hidden', () => {
+  const build = () => {
+    let clock = 0;
+    const player = new LyricPlayerCore({}, { now: () => clock });
+    player.setEnableAutoSeekDetection(false);
+    player.setSize(800, 300);
+    player.setBaseFontSize(30);
+    player.setLyricLines(
+      Array.from({ length: 20 }, (_, i) => ({
+        startTime: i * 2000,
+        endTime: (i + 1) * 2000,
+        words: [{ startTime: i * 2000, endTime: (i + 1) * 2000, word: `L${i}` }],
+      })),
+      0,
+    );
+    return { player, advance: (ms) => (clock += ms) };
+  };
+
+  // 暂停：AmlLyricView 仍在逐帧调 update，但不得抢走用户正在看的歌词
+  const paused = build();
+  paused.player.resume();
+  paused.player.setCurrentTime(11000);
+  paused.player.pause();
+  paused.player.scrollEngine.wheel(600, true);
+  paused.advance(400);
+  for (let i = 0; i < 5; i++) paused.player.update(16);
+  paused.advance(4000);
+  for (let i = 0; i < 10; i++) paused.player.update(16);
+  // 滚轮空闲 150ms 的结束判定已落地，超时窗口只由播放/可见性挡住
+  assert.equal(paused.player.scrollEngine.isInteracting, false);
+  assert.ok(paused.player.scrollEngine.canResumeAutoAlign());
+  assert.equal(paused.player.scrollEngine.offset, 600, '暂停时不得自动回位');
+  assert.equal(paused.player.scrollState.isAutoAlignSuspended, true);
+
+  // 页面隐藏（宿主切走播放页）：同样等回到前台再归位
+  const hidden = build();
+  hidden.player.resume();
+  hidden.player.setCurrentTime(11000);
+  hidden.player.setPageVisible(false);
+  hidden.player.scrollEngine.wheel(600, true);
+  hidden.advance(400);
+  for (let i = 0; i < 5; i++) hidden.player.update(16);
+  hidden.advance(4000);
+  for (let i = 0; i < 10; i++) hidden.player.update(16);
+  assert.ok(hidden.player.scrollEngine.canResumeAutoAlign());
+  assert.equal(hidden.player.scrollEngine.offset, 600, '页面隐藏时不得自动回位');
+});
+
 test('LyricPlayerCore measures lines and rebuilds view deterministically', () => {
   const player = new LyricPlayerCore({}, { now: () => 0 });
   player.setEnableAutoSeekDetection(false);
