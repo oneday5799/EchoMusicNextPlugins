@@ -25,5 +25,9 @@
   },
   "capabilities": [],
   "contexts": ["main"],
-  "tags": ["云盘", "音源"]
+  "tags": ["云盘", "音源"],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/cloud-priority-v1.0.3/cloud-priority-1.0.3.echomod",
+    "sha256": "a420016ab91fba38958fa3f6b7b0489e6e61ce103e0d12caade336c849c5c02e"
+  }
 }
