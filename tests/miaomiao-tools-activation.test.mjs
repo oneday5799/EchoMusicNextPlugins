@@ -268,9 +268,9 @@ async function makeHarness(stored = {}, options = {}) {
           contributions.push(contribution);
           return handle;
         },
-        observe(id, selector, callback, immediate) {
+        observeChanges(id, selector, changes, callback, immediate) {
           const handle = makeRegistration('parts:' + id, activeRegistrationIds);
-          const registration = { id, selector, callback, immediate, handle };
+          const registration = { id, selector, changes, callback, immediate, handle };
           partsObservations.push(registration);
           return handle;
         },
@@ -465,6 +465,7 @@ test('singleClick conditionally registers, deduplicates, filters events, release
   let singleClick = h.partsObservations.find((entry) => entry.id === 'single-click');
   assert.ok(singleClick);
   assert.equal(singleClick.selector.role, 'song.row');
+  assert.deepEqual(singleClick.changes, ['event'], '只订阅交互事件，不接管行数据/几何变化');
   assert.equal(singleClick.immediate, false);
 
   await h.patch({ singleClick: true });

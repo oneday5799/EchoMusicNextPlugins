@@ -14,9 +14,11 @@
 
 ## 单击播放
 
-通过 `ui.parts.observe` 监听 `song.row` 的 `activated` 事件（宿主仅在存在观察者时才发布），
-收到后调用 `part.invoke('play')`。宿主目录列表本身还有 `onDoubleClicked` 处理，双击时第二次
-点击会落到宿主的双击逻辑上；实现里用 350ms 的同实例去重窗口吞掉重复触发，避免一首歌被连播两次。
+通过 `ui.parts.observeChanges` 以 `['event']` 组监听 `song.row` 的 `activated` 事件（宿主仅在存在观察者时
+才发布），收到后调用 `part.invoke('play')`。0.1.16 移除了全量监听接口 `ui.parts.observe` 与
+`part.changed`，因此这里按变化组订阅，行数据、几何、可见性的变化不会触发回调。宿主目录列表本身还有
+`onDoubleClicked` 处理，双击时第二次点击会落到宿主的双击逻辑上；实现里用 350ms 的同实例去重窗口吞掉
+重复触发，避免一首歌被连播两次。
 
 ## 切歌预告
 
@@ -174,7 +176,8 @@ contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身�
 
 ## 兼容性
 
-- `requires.hostVersion: >=0.1.15`（完播经验依赖新版会员字段与 `userGradeInfo.listening_speed`；
+- `requires.hostVersion: >=0.1.16`（0.1.16 移除了 `ui.parts.observe` 等全量监听接口，「单击播放」改用
+  `observeChanges` 并声明 `ui.parts.changes`；完播经验依赖新版会员字段与 `userGradeInfo.listening_speed`；
   速刷依赖 `playback.climax` 与 `climaxchange`；快捷开关依赖 `ctx.pluginManagement`），
   `sdkVersion: >=1.0.0 <2.0.0`。
 - 插件整体需要 `kugouApi` 能力（会员档位与 `songMv`/`videoUrl`）、`audioSource` 能力（MV 音频解析器）

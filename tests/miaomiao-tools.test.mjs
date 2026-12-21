@@ -970,7 +970,11 @@ test('manifest declares the host capabilities the quick-switch entry needs', asy
   assert.equal(manifest.id, 'miaomiao-tools');
   // 不钉具体版本号：bump 与发布由维护者在发布时决定，钉死会让每次发版都必须改这条测试。
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/, 'manifest.version 必须是三段语义化版本号');
-  assert.equal(manifest.requires.hostVersion, '>=0.1.15', 'pluginManagement landed in 0.1.15');
+  assert.equal(
+    manifest.requires.hostVersion,
+    '>=0.1.16',
+    'ctx.ui.parts.observe 在 0.1.16 被移除，observeChanges 自该版本起才有',
+  );
   // entry.ts 真正调用到的宿主 feature：少声明一项，宿主就会在 supports() 处静默拒绝该调用。
   const usedFeatures = [
     ['lifecycle', 'activate/deactivate/ctx.active/onDispose'],
@@ -987,7 +991,8 @@ test('manifest declares the host capabilities the quick-switch entry needs', asy
     ['ui.settings', 'ctx.ui.registerSettings'],
     ['ui.state', 'ctx.ui.setState'],
     ['ui.toast', 'ctx.toast.info / success / warning'],
-    ['ui.parts', 'ctx.ui.parts.observe'],
+    ['ui.parts', 'ctx.ui.parts.observeChanges / contribute'],
+    ['ui.parts.changes', 'ctx.ui.parts.observeChanges 的变化组参数'],
     ['ui.composition', 'ctx.ui.parts.contribute'],
     ['ui.titlebar', 'ctx.ui.registerTitlebarActionDefinition'],
     ['ui.dialogs', 'ctx.ui.showDialog'],
@@ -1002,6 +1007,25 @@ test('manifest declares the host capabilities the quick-switch entry needs', asy
   }
   for (const capability of ['pluginsRead', 'pluginsControl']) {
     assert.ok(manifest.capabilities.includes(capability), `manifest missing ${capability}`);
+  }
+});
+
+// ── 宿主 0.1.16 移除了全量监听接口（docs/plugin-change-notifications.md）──
+// 这些调用在 0.1.16 上要么 undefined 报错、要么静默不再触发，必须钉住。
+
+test('entry.ts 不用 0.1.16 已移除的监听接口', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/src/entry.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(source, /ctx\.ui\.parts\.observeChanges\(/, '单击播放应改用 observeChanges');
+  for (const removed of [
+    /ctx\.ui\.parts\.observe\(/,
+    /ctx\.onPlayerChanged\(/,
+    /ctx\.player\.changed\b/,
+    /ctx\.player\.eventOccurred\b/,
+  ]) {
+    assert.doesNotMatch(source, removed, `0.1.16 已移除 ${removed}`);
   }
 });
 

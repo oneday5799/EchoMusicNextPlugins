@@ -632,9 +632,11 @@ const resolveMvAudio = async (
 
 function syncSingleClick(ctx: EchoPluginContext): void {
   syncSlot(singleClickSlot, desired.singleClick, (token) =>
-    ctx.ui.parts.observe(
+    ctx.ui.parts.observeChanges(
       'single-click',
       { role: 'song.row' },
+      // 只需要交互事件：行数据、几何、可见性都留给宿主按组投递，避免无关变化触发回调。
+      ['event'],
       (event) => {
         if (disposed || token !== singleClickSlot.epoch || !desired.singleClick) return;
         if (event.type !== 'event' || event.event !== 'activated') return;
