@@ -10,6 +10,6 @@
 - 已经由云盘、本地文件、MV 或其它插件提供的音源不处理。
 - 停止插件不打断当前正在播放的音频，只停止后续曲目的自动切换。
 
-命令（管理页/`executeCommand` 可用）：`apply` 立即尝试一次并返回当前 `sourceKind`；`status` 返回 `sourceKind`、`noticeCode` 与 `errorMessage`，用于定位云盘源失败原因。
+命令（管理页/`executeCommand` 可用）：`apply` 立即发起一次切换并返回请求时的 `sourceKind`（控制指令由宿主异步派发，返回值不代表切换后的结果）；`status` 返回 `sourceKind`、`noticeCode` 与 `errorMessage`，用于定位云盘源失败原因。
 
-构建：仓库根执行 `npm run build`；生成 `dist/cloud-priority-1.0.2.echomod`。通过插件管理面板安装，或使用 `--plugin-dir` 加载构建目录。SDK 保持 1.0.0，插件版本 1.0.2。图标与原始逻辑沿用旧插件的 MIT 许可，见 `LICENSE`。
+构建：仓库根执行 `npm run build`；生成 `dist/cloud-priority-1.0.3.echomod`。通过插件管理面板安装，或使用 `--plugin-dir` 加载构建目录。SDK 保持 1.0.0，插件版本 1.0.3，宿主要求 `>=0.1.16`。图标与原始逻辑沿用旧插件的 MIT 许可，见 `LICENSE`。

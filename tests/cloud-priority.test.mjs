@@ -11,15 +11,38 @@ const SWITCH_DELAYS_MS = [500, 700, 1500, 3000, 6000];
 const RESOLVE_POLL_MS = 1000;
 const MAX_RESOLVE_POLLS = 30;
 
-function mockHost(overrides = {}) {
-  const snapshot = {
+// Host guards mirrored so subscriptions the real host would reject cannot pass
+// here: EchoPluginPlayer::on accepts only these event names
+// (EchoPluginPlayer.cpp:573-579) and EchoPluginContext::registration enforces
+// the id pattern (EchoPluginContext.cpp:210).
+const PLAYER_EVENTS = [
+  'trackchange',
+  'statechange',
+  'play',
+  'pause',
+  'ended',
+  'seek',
+  'error',
+  'timeupdate',
+  'clock',
+  'favoritechange',
+  'climaxchange',
+];
+const REGISTRATION_ID = /^[a-zA-Z0-9_.-]{1,128}$/;
+
+function baseSnapshot(overrides = {}) {
+  return {
     hasTrack: true,
     loading: false,
     playing: true,
     sourceKind: 'catalog',
-    track: { id: 'catalog:1', hash: 'HASH' },
+    track: { id: 'catalog:1', hash: 'ABC' },
     ...overrides,
   };
+}
+
+function mockHost(overrides = {}) {
+  const snapshot = baseSnapshot(overrides);
   const timers = [];
   let switches = 0;
   const host = {
@@ -28,7 +51,9 @@ function mockHost(overrides = {}) {
       switches += 1;
     },
     setTimer: (delayMs, callback) => {
-      for (const timer of timers) timer.disposed = true; // same-id replacement
+      // The host replaces the registration under the same cycle id; the plugin
+      // uses a single id, so disposing every pending timer is equivalent here.
+      for (const timer of timers) timer.disposed = true;
       const registration = {
         delayMs,
         callback,
@@ -55,17 +80,7 @@ function mockHost(overrides = {}) {
   };
 }
 
-function snapshot(overrides = {}) {
-  return {
-    hasTrack: true,
-    loading: false,
-    sourceKind: 'catalog',
-    track: { id: 'catalog:1', hash: 'ABC' },
-    ...overrides,
-  };
-}
-
-function activateHost(overrides = {}) {
+function activateHost(overrides = {}, activateFn = activate) {
   const m = mockHost(overrides);
   const subscriptions = new Map();
   const commands = new Map();
@@ -73,6 +88,7 @@ function activateHost(overrides = {}) {
   const trackListeners = new Set();
   const cleanups = [];
   let snapshotReads = 0;
+  let retired = false;
   const ctx = {
     player: {
       get snapshot() {
@@ -84,6 +100,7 @@ function activateHost(overrides = {}) {
         disconnect: (callback) => trackListeners.delete(callback),
       },
       on(id, event, callback) {
+        if (!REGISTRATION_ID.test(id) || !PLAYER_EVENTS.includes(event)) return null;
         subscriptions.get(id)?.dispose();
         const lease = {
           event,
@@ -107,13 +124,14 @@ function activateHost(overrides = {}) {
     setTimer(id, intervalMs, repeat, callback) {
       assert.equal(id, 'cycle');
       assert.equal(repeat, false);
+      if (retired) return null; // the host rejects new registrations once retiring
       return m.host.setTimer(intervalMs, callback);
     },
     registerCommand(id, callback) {
       commands.set(id, callback);
     },
   };
-  activate(ctx);
+  activateFn(ctx);
   return {
     ...m,
     controls,
@@ -128,24 +146,25 @@ function activateHost(overrides = {}) {
       }
     },
     dispose() {
+      retired = true;
       for (const lease of subscriptions.values()) lease.dispose();
+      m.pending()?.dispose(); // host beginRetire: resources first, cleanup callbacks last
       for (const cleanup of cleanups.toReversed()) cleanup();
-      m.pending()?.dispose();
     },
   };
 }
 
 test('cloud priority only switches a resolved catalog track', () => {
-  assert.equal(switchable(snapshot()), true);
-  assert.equal(switchable(snapshot({ loading: true })), false);
-  assert.equal(switchable(snapshot({ hasTrack: false })), false);
-  for (const sourceKind of ['cloud', 'local', 'mv', 'plugin'])
-    assert.equal(switchable(snapshot({ sourceKind })), false);
+  assert.equal(switchable(baseSnapshot()), true);
+  assert.equal(switchable(baseSnapshot({ loading: true })), false);
+  assert.equal(switchable(baseSnapshot({ hasTrack: false })), false);
+  for (const sourceKind of ['cloud', 'local', 'mv', 'plugin', 'lanes'])
+    assert.equal(switchable(baseSnapshot({ sourceKind })), false);
 });
 
 test('cloud priority identifies a track by ID and falls back to its hash', () => {
-  assert.equal(trackKey(snapshot()), 'catalog:1');
-  assert.equal(trackKey(snapshot({ track: { id: '', hash: 'ABC' } })), 'ABC');
+  assert.equal(trackKey(baseSnapshot()), 'catalog:1');
+  assert.equal(trackKey(baseSnapshot({ track: { id: '', hash: 'ABC' } })), 'ABC');
 });
 
 test('the first switch waits out the stabilization window on a timer', () => {
@@ -209,8 +228,22 @@ test('reaching the cloud source stops the cycle', () => {
   assert.equal(m.pending(), null);
 });
 
+test('the cloud source stops the cycle even while the host is still loading', () => {
+  const m = mockHost();
+  const controller = createController(m.host);
+  controller.observe();
+  m.tick();
+  assert.equal(m.switches(), 1);
+  assert.equal(m.pending()?.delayMs, SWITCH_DELAYS_MS[1]);
+  m.snapshot.sourceKind = 'cloud';
+  m.snapshot.loading = true;
+  controller.observe();
+  assert.equal(m.pending(), null);
+  assert.equal(m.switches(), 1);
+});
+
 test('tracks resolved to other sources are left alone', () => {
-  for (const sourceKind of ['local', 'mv', 'plugin']) {
+  for (const sourceKind of ['local', 'mv', 'plugin', 'lanes']) {
     const m = mockHost({ sourceKind });
     const controller = createController(m.host);
     controller.observe();
@@ -270,7 +303,7 @@ test('losing the track or an unidentifiable track resets watching', () => {
   assert.equal(bare.pending(), null);
 });
 
-test('a resolving track polls without consuming budget, then switches after stabilization', () => {
+test('a resolving track polls on its own budget, then switches after stabilization', () => {
   const m = mockHost({ loading: true });
   const controller = createController(m.host);
   controller.observe();
@@ -304,6 +337,20 @@ test('the resolve poll backstop gives up instead of running forever', () => {
   assert.equal(m.switches(), 1);
 });
 
+test('a fresh track refills the resolve-poll budget', () => {
+  const m = mockHost({ loading: true });
+  const controller = createController(m.host);
+  controller.observe();
+  for (let i = 0; i < 10; i += 1) m.tick(); // ten polls burned on the first track
+  m.snapshot.track = { id: 'catalog:2', hash: 'HASH2' };
+  controller.observe();
+  for (let i = 0; i < 20; i += 1) m.tick(); // without a refill the budget hits zero here
+  assert.equal(m.pending()?.delayMs, RESOLVE_POLL_MS);
+  m.snapshot.loading = false;
+  controller.observe();
+  assert.equal(m.pending()?.delayMs, SWITCH_DELAYS_MS[0]);
+});
+
 test('apply issues one standalone switch on a switchable track', () => {
   const m = mockHost({ sourceKind: 'mv' });
   const controller = createController(m.host);
@@ -334,6 +381,24 @@ test('a stabilization window consumed by a reload re-arms instead of stalling', 
   assert.equal(m.pending()?.delayMs, SWITCH_DELAYS_MS[0]);
   m.tick();
   assert.equal(m.switches(), 1);
+});
+
+// Locks today's timing for the sibling case where the poll budget is still
+// alive: the window burns during the reload, and the next poll tick switches
+// directly without re-arming a full window. Split-timing is a known open
+// question; revisit this case if the window semantics are unified.
+test('a resolve poll switches directly when the window burned during a reload', () => {
+  const m = mockHost();
+  const controller = createController(m.host);
+  controller.observe();
+  assert.equal(m.pending()?.delayMs, SWITCH_DELAYS_MS[0]);
+  m.snapshot.loading = true; // the host re-resolves before the window fires
+  m.tick();
+  assert.equal(m.pending()?.delayMs, RESOLVE_POLL_MS); // the poll chain took over
+  m.snapshot.loading = false;
+  m.tick();
+  assert.equal(m.switches(), 1);
+  assert.equal(m.pending()?.delayMs, SWITCH_DELAYS_MS[1]);
 });
 
 test('activation works on host 0.1.16 without onPlayerChanged and preserves commands', (t) => {
@@ -391,12 +456,10 @@ test('statechange observes reload fallback and cancels further cloud retries', (
   assert.equal(h.switches(), 1);
 });
 
-test('gapless adoption observes a new track after an earlier event with the same revision', (t) => {
-  const h = activateHost({ sourceKind: 'cloud', revision: '1' });
+test('gapless adoption is observed through the track signal alone', (t) => {
+  const h = activateHost({ sourceKind: 'cloud' });
   t.after(() => h.dispose());
-  h.snapshot.revision = '2';
-  h.notifyTrack();
-  h.emit('trackchange');
+  h.notifyTrack(); // first notification after adoption: still the cloud-resolved track
   assert.equal(h.pending(), null);
   h.snapshot.track = { id: 'catalog:2', hash: 'HASH2' };
   h.snapshot.sourceKind = 'catalog';
@@ -426,4 +489,18 @@ test('unrelated playback ticks do not read full snapshots or re-arm switching', 
   h.emit('clock');
   assert.equal(h.snapshotReads(), reads);
   assert.equal(h.pending(), null);
+});
+
+test('the published bundle activates like the tested entry', async (t) => {
+  const bundle = await import('../plugins/cloud-priority/entry.mjs');
+  for (const name of ['activate', 'createController', 'switchable', 'trackKey'])
+    assert.equal(typeof bundle[name], 'function', `bundle is missing ${name}`);
+  assert.equal(bundle.switchable(baseSnapshot()), true);
+  assert.equal(bundle.trackKey(baseSnapshot()), 'catalog:1');
+  const h = activateHost({}, bundle.activate);
+  t.after(() => h.dispose());
+  assert.equal(h.pending()?.delayMs, SWITCH_DELAYS_MS[0]);
+  h.tick();
+  assert.equal(h.switches(), 1);
+  assert.equal(h.command('status').sourceKind, 'catalog');
 });
