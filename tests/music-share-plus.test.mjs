@@ -2121,6 +2121,9 @@ function activateHost(
     route = { name: 'search', resourceId: '', query: {} },
     existingParts = [],
     ioValues = {},
+    ioRead,
+    permissionRequest,
+    failRegistrations = [],
     setStateRejects = false,
     registerSettingsLease = true,
   } = {},
@@ -2160,7 +2163,11 @@ function activateHost(
   const registration = () => ({
     active: true,
     activeChanged: hostSignal(),
+    // A3 行为锁要看「同一个租约被 dispose 了几次」：已失活的句柄再被 dispose 一次，
+    // 说明入口把它留在了 entryLeases 里没摘干净。
+    disposeCalls: 0,
     dispose() {
+      this.disposeCalls += 1;
       if (!this.active) return;
       this.active = false;
       this.activeChanged.emit();
@@ -2198,6 +2205,7 @@ function activateHost(
       },
       request(capability, purpose) {
         permissionRequests.push({ capability, purpose });
+        if (permissionRequest) return permissionRequest(capability, purpose);
         return operation(true);
       },
     },
@@ -2261,6 +2269,10 @@ function activateHost(
           return handle;
         },
         observeChanges(id, selector, changes, callback, immediate) {
+          if (failRegistrations.includes(id)) {
+            this.errorMessage = 'A4 injected observeChanges failure';
+            return null;
+          }
           const handle = registration();
           observers.push({ id, selector, changes, callback, handle });
           if (immediate)
@@ -2282,6 +2294,9 @@ function activateHost(
         return !setStateRejects;
       },
       registerSongMenuItem(id, definition) {
+        // 宿主只在 EchoPluginUiParts 上暴露 errorMessage（EchoPluginUi.h 没有任何 error 面），
+        // 所以 ui 级注册失败拿不到原因：这里刻意不设值，防止测试掩盖「借错对象读错误」的写法。
+        if (failRegistrations.includes(id)) return null;
         const handle = registration();
         menus.set(id, definition);
         return handle;
@@ -2308,6 +2323,7 @@ function activateHost(
     ),
     io: {
       readValue(key) {
+        if (ioRead) return ioRead(key);
         return operation(ioStore.get(key));
       },
       writeValue(key, value) {
@@ -2359,6 +2375,7 @@ function activateHost(
     permissionRequests,
     settingsComponents,
     observers,
+    routeObservers,
     emitPart(part, type = 'added', group = 'visuals') {
       if (type === 'added') parts.push(part);
       else if (type === 'removed') parts.splice(parts.indexOf(part), 1);
@@ -2375,7 +2392,9 @@ function activateHost(
       ctx.player.currentTrackChanged.emit();
     },
     revokeNavigation() {
-      for (const { handle } of routeObservers) handle.dispose();
+      // 快照后逐个回收：失活重连会在循环里往 routeObservers 追加新租约，
+      // 不快照会把刚建好的那条一并 dispose，测不到「重连后在场」。
+      for (const { handle } of [...routeObservers]) handle.dispose();
     },
     changeRoute(next) {
       route = next;
@@ -5054,7 +5073,8 @@ test('kugou device identity is read from storage once per activation and reused 
 
 test('onDispose clears every closure cache (source lock; reactivate cannot be observed)', () => {
   // 行为锁做不到：metadataCache / kugouResource*Cache / kugouNickname* / kugouIdentity*
-  // 都是 activate(ctx) 的闭包状态（entry.ts:218 起），重新激活天然拿到空 Map，
+  // 都是 activate(ctx) 的闭包状态（grep 锚：entry.ts 里的 const kugouResourceConceptCache，
+  // 该声明在 export function activate 内部；行号会随改动漂移，故不写行号），重新激活天然拿到空 Map，
   // 停用→再启用的「缓存为空」在两种实现下都可观察不到差别。这里只钉住意图本身。
   const source = readFileSync(
     new URL('../plugins/music-share-plus/src/entry.ts', import.meta.url),
@@ -5083,4 +5103,415 @@ test('onDispose clears every closure cache (source lock; reactivate cannot be ob
   // kugouPendingOperations 必须是「逐个 cancel 后再 clear」，且单个 cancel 抛错不能中断
   assert.ok(/for \(const operation of kugouPendingOperations\) \{/.test(body), 'cancel loop lost');
   assert.ok(/kugouPendingOperations\.clear\(\);/.test(body), 'pending set never drained');
+});
+
+// ---------- 2026-12-22 修复轮 A 组行为锁 ----------
+
+const RESOURCE_ARTIST = {
+  target: { type: 'artist', id: '27365' },
+  title: '陶喆',
+  metadata: null,
+  text: '',
+  url: '',
+  appUrl: '',
+  request: { context: null },
+};
+
+test('A1 旧弹窗补发 closed 时不得丢弃现役句柄与会话', async (t) => {
+  // 门：closed 回调无条件 `resourceDialogHandle = null; resourceSession = null;` →
+  //       旧句柄再发一次 closed 就把现役句柄连带会话一起丢掉，
+  //       之后切格式不再发布、复制入口直接拒绝。
+  // 叠窗本身由 D1 消掉（换资源类型时关旧窗再重建，见下面的 D1 用例）；本用例只锁
+  // closed 回调的身份门，因为「旧句柄补发 closed」在重建路径里同样会发生。
+  const f = activateHost(t, { request: () => conceptShortOk('https://t1.kugou.com/ReuseG8V2') });
+  await flushShareCommands();
+
+  await openResource(f, RESOURCE_PLAYLIST);
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.states.at(-1).resource.kind, 'playlist');
+
+  await openResource(f, RESOURCE_ARTIST);
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 2, '换资源类型要重建弹窗（宿主无 title 属性，只能新建）');
+
+  const staleHandle = f.dialogs[0].handle;
+  const liveHandle = f.dialogs[1].handle;
+  // 已被替换的旧句柄补发一次 closed（Qt 信号可以重复触发）
+  staleHandle.closed.emit();
+  await flushShareCommands();
+  const statesBefore = f.states.length;
+  await f.commands.get('select-resource-style')({ id: 'echomusic-web' });
+  await flushShareCommands();
+  assert.ok(f.states.length > statesBefore, '迟到的 closed 不得让现役会话失声');
+  assert.equal(f.states.at(-1).resource.kind, 'artist');
+
+  // 守卫不能过宽：关掉现役弹窗仍要丢会话
+  liveHandle.close();
+  await flushShareCommands();
+  const statesAfterClose = f.states.length;
+  await f.commands.get('select-resource-style')({ id: 'echomusicnext-web' });
+  await flushShareCommands();
+  assert.equal(f.states.length, statesAfterClose, '真正的关闭仍须丢弃会话');
+});
+
+test('D1 换资源类型时关掉旧弹窗再重建，标题不定格、会话不被误清', async (t) => {
+  // 门：宿主 EchoPluginDialog 只有 close()/closed 信号，没有 title 属性
+  // （EchoPluginDialog.h:14-18 声明的是 active/loading/loadingText/errorMessage/contentReady），
+  // 所以窗口标题只能在 showDialog 那一刻定。旧实现既不关旧窗也不复用：
+  // 连续分享歌单→歌手会在宿主里叠两个模态（上限 8，EchoPluginUi.cpp:82-84），
+  // 且新弹窗若被旧标题复用就永远显示「分享歌单」。
+  // 先摘引用再 close 是必须的：句柄还挂在 resourceDialogHandle 上时直接 close()，
+  // closed 回调的身份门会放行，把刚建好的新会话当现役会话清掉。
+  // 时序口径：测试桩里 handle.close() 同步 emit closed（见本文件 showDialog），真机是异步的——
+  // 宿主 EchoDialog.qml:236-237 挂了 exit 过渡，closed 要等动画结束经 EchoPluginDialogOwner.qml
+  // 的 onClosed 才走到 EchoPluginDialog.cpp 的 emit closed()。桩比真机更严，
+  // 「先 close 再摘引用」在真机上同样会踩（只是晚一拍），所以修法两种时序都对，
+  // 但这条变异锁的判别力来自那个同步桩。
+  const f = activateHost(t, { request: () => conceptShortOk('https://t1.kugou.com/ReuseG8V2') });
+  await flushShareCommands();
+
+  await openResource(f, RESOURCE_PLAYLIST);
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.dialogs[0].options.title, '分享歌单');
+  const first = f.dialogs[0].handle;
+  assert.equal(first.closeCount, 0, '新弹窗打开前旧弹窗必须还在场');
+
+  await openResource(f, RESOURCE_ARTIST);
+  assert.equal(f.dialogs.length, 2);
+  assert.equal(f.dialogs[1].options.title, '分享歌手', '重建后的标题要按新 kind 取');
+  assert.equal(first.closeCount, 1, '旧弹窗必须被关掉，不能在宿主里叠着');
+  assert.equal(f.states.at(-1).resource.kind, 'artist', '旧窗的 closed 不得清掉新会话');
+
+  // 新会话仍然可用：切格式照样发布
+  const statesBefore = f.states.length;
+  await f.commands.get('select-resource-style')({ id: 'echomusic-web' });
+  await flushShareCommands();
+  assert.ok(f.states.length > statesBefore, '新会话失声，复制入口会拿到旧状态');
+  assert.equal(f.states.at(-1).resource.kind, 'artist');
+
+  // 同类型重复分享也要走「关旧开新」，不能靠 closed 回调以外的路径漏窗
+  const second = f.dialogs[1].handle;
+  await openResource(f, RESOURCE_ARTIST);
+  assert.equal(f.dialogs.length, 3);
+  assert.equal(second.closeCount, 1, '同类型重复分享同样先关旧窗');
+  assert.equal(f.dialogs[2].handle.closeCount, 0);
+
+  // 关掉现役弹窗仍要丢会话（重建逻辑不能把身份门放宽成「永不清理」）
+  const third = f.dialogs[2].handle;
+  third.close();
+  await flushShareCommands();
+  const statesAfterClose = f.states.length;
+  await f.commands.get('select-resource-style')({ id: 'echomusicnext-web' });
+  await flushShareCommands();
+  assert.equal(f.states.length, statesAfterClose, '关掉现役弹窗仍须丢弃会话');
+
+  // 被关掉一次的旧句柄再补发 closed，也不得影响后续新开的弹窗
+  await openResource(f, RESOURCE_PLAYLIST);
+  assert.equal(f.dialogs.length, 4);
+  third.closed.emit();
+  await flushShareCommands();
+  const liveStates = f.states.length;
+  await f.commands.get('select-resource-style')({ id: 'kugou-standard' });
+  await flushShareCommands();
+  assert.ok(f.states.length > liveStates, '迟到的 closed 不得让现役会话失声');
+  assert.equal(f.states.at(-1).resource.kind, 'playlist');
+});
+
+test('D3 资源弹窗打开失败补 toast；Canceled 仍保持静默', async (t) => {
+  // 门：handler 已 return true 拦掉宿主默认复制，弹窗又没开起来时，
+  // 旧实现只 console.warn，用户看到的是「点了没反应」。
+  // 同时保留歌曲路径 reportOpenShareError 的 Canceled 豁免：按 Esc / 点遮罩不算失败。
+  const warnings = captureWarnings();
+  t.after(warnings.restore);
+
+  const failed = activateHost(t, {
+    dialogOperation: { state: 3, errorMessage: 'No window available', errorCode: 'Unavailable' },
+  });
+  await flushShareCommands();
+  await openResource(failed, RESOURCE_PLAYLIST);
+  assert.equal(failed.dialogs.length, 1, 'harness 会记下被拒绝的 showDialog 调用');
+  assert.ok(
+    failed.notices.some(
+      (entry) => entry.level === 'warning' && entry.message === '分享面板打开失败',
+    ),
+    '资源弹窗打开失败必须有一条 warning 级 toast「分享面板打开失败」，实得：' +
+      JSON.stringify(failed.notices),
+  );
+  assert.ok(
+    warnings.lines.some((line) => line.includes('分享弹窗打开失败')),
+    '资源弹窗打开失败必须同时写一条日志，实得：' + JSON.stringify(warnings.lines),
+  );
+
+  const canceled = activateHost(t, {
+    dialogOperation: { state: 3, errorMessage: 'User dismissed', errorCode: 'Canceled' },
+  });
+  const logsBeforeCancel = warnings.lines.length;
+  await flushShareCommands();
+  await openResource(canceled, RESOURCE_PLAYLIST);
+  assert.deepEqual(
+    canceled.notices,
+    [],
+    'Canceled（按 Esc / 点遮罩）不该弹 toast，实得：' + JSON.stringify(canceled.notices),
+  );
+  assert.deepEqual(
+    warnings.lines.slice(logsBeforeCancel).filter((line) => line.includes('分享弹窗打开失败')),
+    [],
+    'Canceled 不该写日志',
+  );
+});
+
+test('A2 navigation 租约失活后重连，详情页分享不再恒 null', async (t) => {
+  // 门：lease.activeChanged 只有 `if (!lease.active)` 的失活分支，没有重连。
+  // 宿主在页面回收时确实会 dispose（EchoPluginNavigation.cpp:143-146），此后
+  // navigationLease?.active 永远为 false → detailSong() 恒 null，详情页分享彻底哑掉。
+  const f = activateHost(t, {
+    route: { name: 'song-detail', resourceId: '42', query: { type: 'music', hash: HASH } },
+  });
+  await flushShareCommands();
+  assert.equal(f.routeObservers.length, 1, '激活时应 observe 一次路由');
+
+  const part = sharePart('detail-share');
+  f.emitPart(part);
+  await flushShareCommands();
+  assert.equal(f.batches.length, 1, '详情页分享入口应被接管');
+
+  f.revokeNavigation();
+  assert.equal(f.batches.at(-1).handle.active, false, '失活即释放批次');
+  await flushShareCommands();
+  assert.equal(f.routeObservers.length, 2, '租约失活后必须重新 observe 一次');
+  assert.equal(f.routeObservers[1].handle.active, true, '重连拿到的租约应在场');
+
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1, '重连后 detailSong() 不再恒 null，点击要能开弹窗');
+
+  // 重连不得无限自我放大：再失活一次只再多一个观察器
+  f.revokeNavigation();
+  await flushShareCommands();
+  assert.equal(f.routeObservers.length, 3, '每次失活最多重连一次');
+
+  // 旧租约的失活信号必须整体忽略：既不能清掉现役路由，也不能再起一个观察器
+  const stale = f.routeObservers[0].handle;
+  assert.equal(stale.active, false);
+  const liveBatch = f.batches.at(-1);
+  stale.activeChanged.emit();
+  await flushShareCommands();
+  assert.equal(f.routeObservers.length, 3, '旧租约不得再触发重连');
+  assert.equal(liveBatch.handle.active, true, '旧租约不得清掉现役详情页批次');
+});
+
+test('A3 播放栏替换租约交替多次后不被重复 dispose（不堆积在 onDispose 表里）', async (t) => {
+  // 门：`entryLeases.push(playerbarReplacement)` 单调增长，失活分支只 dispose 不回滚数组，
+  // 于是停用插件时会对早已失活的句柄再 dispose 一次；长会话下这张表只增不减。
+  const f = activateHost(t);
+  await flushShareCommands();
+  for (const track of [EMPTY_SONG, CURRENT_SONG, EMPTY_SONG, CURRENT_SONG]) {
+    f.changeTrack(track);
+    await flushShareCommands();
+  }
+  const playerShares = f.contributions.filter((entry) => entry.id === 'player-share');
+  assert.equal(playerShares.length, 3, '交替三次可分享应起三个替换句柄');
+  assert.equal(playerShares[0].handle.active, false);
+  assert.equal(playerShares[1].handle.active, false);
+  assert.equal(playerShares[2].handle.active, true);
+
+  f.dispose();
+  for (const [index, entry] of playerShares.entries())
+    assert.equal(
+      entry.handle.disposeCalls,
+      1,
+      '替换句柄只能被 dispose 一次（第 ' + (index + 1) + ' 个重复回收）',
+    );
+});
+
+test('A4 菜单项与两处 observeChanges 注册失败各留一条告警（宿主原因只有 parts 侧可读）', async (t) => {
+  // 门：三处都直接 entryLeases.push(...)，注册失败（返回 null）完全静默。
+  // 对照同文件播放栏替换的判空 + errorMessage 写法（grep 锚：播放栏分享替换未注册）。
+  // 三处注册都在 activate() 里同步发生，必须先装捕获再激活
+  const { lines, restore } = captureWarnings();
+  const f = activateHost(t, {
+    failRegistrations: ['share-card', 'detail-share', 'playback-side-share'],
+  });
+  await flushShareCommands();
+  restore();
+  assert.equal(f.observers.length, 0, '注册失败不应记下观察者');
+  const relevant = lines.filter((line) => /注册失败|未注册/.test(line));
+  assert.equal(relevant.length, 3, '三处失败各一条日志，实得：' + lines.join(' | '));
+  // detail-share / playback-side-share 走 ctx.ui.parts，宿主在那上面挂了 errorMessage
+  // （EchoPluginUiParts.h:21），所以这两条能带上宿主给的原因。
+  for (const id of ['detail-share', 'playback-side-share'])
+    assert.ok(
+      relevant.some((line) => line.includes(id) && line.includes('A4 injected')),
+      '日志需点明失败项 ' + id + ' 并带宿主原因',
+    );
+  // share-card 走 ctx.ui，而 EchoPluginUi 上没有任何 error 面 —— 借 parts.errorMessage 冒充本次原因
+  // 会写出 `undefined`（菜单注册早于两处 observeChanges 失败）或上一次的部件错误（晚于）。
+  // 所以这里用逐字相等，而不是「不含 A4 injected」：后者在早退路径上会被 undefined 版绕过。
+  const menuLine = relevant.find((line) => line.includes('share-card'));
+  assert.ok(menuLine, '菜单项注册失败也要留日志');
+  assert.equal(
+    menuLine,
+    '[music-share-plus] 歌曲右键菜单项 share-card 注册失败，右键无「分享+」',
+    '菜单项失败没有宿主原因可读，行尾不得再接任何 error 值：' + menuLine,
+  );
+});
+
+test('A5 停用插件后在途的读取与注册失败不得再打日志', async (t) => {
+  // 门：restoreShareLinkStyle / restoreResourceStyle / persistResourceStyle /
+  // registerResourceShareHandler / registerKugouShareResolver 的 catch 漏了 `if (!disposed)`，
+  // 禁用插件时把「操作被取消」当成真实故障刷进宿主日志。
+  const reads = {
+    'share-link-style': pendingOperation(),
+    'share-resource-link-style': pendingOperation(),
+  };
+  const perms = [pendingOperation(), pendingOperation()];
+  let permIndex = 0;
+  const fail = (chain) => {
+    chain.op.state = 3;
+    chain.op.errorMessage = 'A5 injected rejection';
+    chain.op.errorCode = 'Unavailable';
+    chain.op.completed.emit();
+  };
+  const f = activateHost(t, {
+    ioRead: (key) => (reads[key] ? reads[key].op : operation(undefined)),
+    permissionRequest: () => (permIndex < perms.length ? perms[permIndex++].op : operation(true)),
+  });
+  await flushShareCommands();
+
+  const { lines, restore } = captureWarnings();
+  f.dispose();
+  for (const chain of Object.values(reads)) fail(chain);
+  for (const chain of perms) fail(chain);
+  await flushShareCommands();
+  restore();
+  assert.deepEqual(lines, [], 'dispose 之后不得再打日志：' + lines.join(' | '));
+});
+
+test('A6 资源短链缓存按酷狗账号分档：换账号后不得复用上一账号的短链', async (t) => {
+  // 门：resourceConceptCacheKey / resourceStandardCacheKey 只有 kind+targetId，
+  // 而 signResource 里的 shareUid 进了 URL 却没进 key → 一次 activate 内切账号会串档。
+  const f = activateHost(t, { request: () => conceptShortOk('https://t1.kugou.com/UidG8V2') });
+  f.ctx.kugou.account = { userId: '10001' };
+  await flushShareCommands();
+
+  await openResource(f, RESOURCE_PLAYLIST);
+  await flushShareCommands();
+  assert.equal(f.requests.length, 1, '首次打开应签发一次');
+  // 读侧必须能用同一个 key 命中写侧的条目，否则短链永远不会出现在文案里
+  await f.commands.get('select-resource-style')({ id: 'kugou-concept' });
+  await flushShareCommands();
+  assert.ok(f.states.at(-1).resource.url.includes('UidG8V2'), f.states.at(-1).resource.url);
+
+  // 同账号重复打开同一歌单：必须仍命中缓存
+  await openResource(f, RESOURCE_PLAYLIST);
+  await f.commands.get('select-resource-style')({ id: 'kugou-concept' });
+  await flushShareCommands();
+  assert.equal(f.requests.length, 1, '同账号同目标不得重签');
+
+  // 换酷狗账号后再开同一歌单：旧条目不得复用
+  f.ctx.kugou.account = { userId: '20002' };
+  await openResource(f, RESOURCE_PLAYLIST);
+  await flushShareCommands();
+  assert.equal(f.requests.length, 2, '换账号必须重新签发（key 需含 uid 维度）');
+});
+
+const entrySource = () =>
+  readFileSync(new URL('../plugins/music-share-plus/src/entry.ts', import.meta.url), 'utf8');
+
+const cardDataSource = () =>
+  readFileSync(new URL('../plugins/music-share-plus/src/cardData.ts', import.meta.url), 'utf8');
+
+test('A7 javaUrlEncode 的 +→%20 反向替换已合并为 encodeURIComponent，且 URL 逐字不变', () => {
+  // 门一（源码锁）：:955 / :1038 的 `javaUrlEncode(...).replace(/\+/g, '%20')` 是
+  //   `encodeURIComponent → %20 换成 + → + 再换回 %20` 的往返，结果恒等于 encodeURIComponent，
+  //   留着只会让人误以为这里真在做 Java 归一化。
+  // 门二（注释准确性）：:874 的「等价实现」说法对 `!'()*~` 不成立，改掉。
+  const source = cardDataSource();
+  assert.ok(
+    !source.includes(`javaUrlEncode(trim(input.name)).replace(/\\+/g, '%20')`),
+    '仍存在 javaUrlEncode(...) 再 replace(+, %20) 的往返调用',
+  );
+  assert.ok(!/Java `URLEncoder\.encode` 的等价实现/.test(source), '「等价实现」注释未改口');
+  // 保留字符必须仍按 encodeURIComponent 的原样输出（不编码 !'()*~），这是可见效果不变的证据
+  const singer = buildKugouSingerUrl({ singerId: '27365', name: "陶喆 David+X (Y!)*'" });
+  assert.equal(
+    singer,
+    'https://m.kugou.com/share/?share_type=singer&singerid=27365' +
+      "&keyword=%E9%99%B6%E5%96%86%20David%2BX%20(Y!)*'&plat=0&privilege=1&showtype=2&chl=link",
+  );
+  const concept = buildKugouConceptSingerUrl({ singerId: '27365', name: 'A B+C', uid: '8899' });
+  assert.ok(concept.includes('&keyword=A%20B%2BC&'), concept);
+});
+
+test('A8 t1 短链域名字面量收口到 KUGOU_CONCEPT_SHORT_HOST，输出逐字不变', () => {
+  // 门：:716 的 m.kugou 归一分支就地写死 'https://t1.kugou.com/…'，绕开 :441 的常量。
+  // （工作单另点的 :706 / :1235 是正则字面量，且 :1235 匹配的是 t\d+ 而非 t1，
+  //   换成常量需要改成动态 RegExp，属语义重写，本轮不做——见报告「拒绝实施」小节。）
+  const source = cardDataSource();
+  assert.ok(
+    !/return 'https:\/\/t1\.kugou\.com\/album\.html\?id=' \+/.test(source),
+    ':716 仍在就地硬编码 t1 域名',
+  );
+  assert.ok(source.includes("KUGOU_CONCEPT_SHORT_HOST + 'album.html?id='"), '归一分支未改用常量');
+  assert.equal(
+    parseKugouChainResponse({
+      status: 1,
+      err_code: 0,
+      data: { id: '', short_path: 'https://m.kugou.com/share/album.html?chain=c_AbCd1234' },
+    }),
+    'https://t1.kugou.com/album.html?id=c_AbCd1234',
+  );
+});
+
+test('A13 A14 注释归位：存储键注释回到 RESOURCE_STYLE_KEY，失效的 SDK 同步说明改掉', () => {
+  const source = entrySource();
+  assert.match(
+    source,
+    /\/\*\* 宿主私有存储键：资源分享链接格式。 \*\/\n  const RESOURCE_STYLE_KEY = 'share-resource-link-style';/,
+    '存储键注释没挂在 RESOURCE_STYLE_KEY 上',
+  );
+  assert.ok(
+    !/\/\*\* 宿主私有存储键：资源分享链接格式。 \*\/\n  const RESOURCE_SHARE_IDS/.test(source),
+    '注释仍错挂在 RESOURCE_SHARE_IDS 上',
+  );
+  assert.ok(!source.includes('新宿主接口尚未同步到共享 SDK'), 'A14 的失效注释未改写');
+});
+
+test('A15 RESOURCE_SHARE_IDS 与 ShareLinkStyle 同源，两个网页格式仍判为资源样式', async (t) => {
+  const source = entrySource();
+  const block = source.slice(
+    source.indexOf('const RESOURCE_SHARE_IDS = new Set'),
+    source.indexOf('];', source.indexOf('const RESOURCE_SHARE_IDS = new Set')),
+  );
+  assert.ok(!/'echomusicnext-web'/.test(block), '集合里仍写死 echomusicnext-web 字面量');
+  assert.ok(!/'echomusic-web'/.test(block), '集合里仍写死 echomusic-web 字面量');
+
+  // 行为侧：两个 id 依旧被认成资源样式（切格式会发布），否则这条 Set 是死的
+  const f = activateHost(t, { request: () => conceptShortOk('https://t1.kugou.com/StyleG8V2') });
+  await flushShareCommands();
+  await openResource(f, RESOURCE_PLAYLIST);
+  await flushShareCommands();
+  for (const id of ['echomusicnext-web', 'echomusic-web']) {
+    const statesBefore = f.states.length;
+    assert.equal(await f.commands.get('select-resource-style')({ id }), id, id);
+    await flushShareCommands();
+    assert.ok(f.states.length > statesBefore, id + ' 必须仍触发资源状态发布');
+    assert.equal(f.states.at(-1).resource.style, id);
+  }
+});
+
+test('A16 测试注释锚点改为可 grep 符号，不再写死行号', () => {
+  const self = readFileSync(new URL('./music-share-plus.test.mjs', import.meta.url), 'utf8');
+  assert.ok(!/闭包状态（entry\.ts:218 起）/.test(self), '仍在用会漂移的 entry.ts:218 行号锚');
+  // 把注释里声明的锚符号抠出来再去源文件里真找 —— 避免「断言字面量就在被测文本里」的自指恒真。
+  const anchor = self.match(/闭包状态（grep 锚：entry\.ts 里的 (const [\w$]+)/);
+  assert.ok(anchor, '闭包状态的注释里没有留下可 grep 的符号锚');
+  const entry = readFileSync(
+    new URL('../plugins/music-share-plus/src/entry.ts', import.meta.url),
+    'utf8',
+  );
+  assert.ok(
+    entry.includes(anchor[1] + ' = new Map'),
+    '注释声明的锚 ' + anchor[1] + ' 在 entry.ts 里 grep 不到',
+  );
 });

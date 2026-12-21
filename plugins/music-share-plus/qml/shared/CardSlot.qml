@@ -77,7 +77,7 @@ Item {
     Binding { target: slot.instance; property: "thumbnail"; value: slot.thumbnail }
     Binding { target: slot.instance; property: "textureScale"; value: slot.textureScale }
 
-    /** 还在加载的图片数量（封面、模糊背景源等）。导出前等它归零 */
+    /** 还没落定的图片数量（封面、模糊背景源等）。导出前等它归零 */
     function pendingImages(): int {
         return slot.instance ? loadingImages(slot.instance) : 0
     }
@@ -90,13 +90,21 @@ Item {
         return node
     }
 
-    /** status 只在 Image 上有；调用处已用 instanceof 判定过，这里收窄后再读 */
-    function imageLoading(node: Image): bool {
-        return node.status === Image.Loading
+    /**
+     * 这张图还在「没落定」的状态吗？Loading 之外还算上 Null+已有 source：
+     * source 赋好但事件循环还没轮到取图的那一拍，status 仍停在 Null，只认 Loading 会漏等，
+     * 导出图于是缺封面。
+     *
+     * 不能反过来写成「既不是 Ready 也不是 Error」的取反：source 为空的图永远停在
+     * Null（CardCover 实例化后的初始态就是这样），取反会让它恒被判成在途，settleStage
+     * 每次导出都白等满 6 秒——用户直接看得到卡顿。
+     */
+    function imagePending(node: Image): bool {
+        return node.status === Image.Loading || (node.status === Image.Null && node.source.toString().length > 0)
     }
 
     function loadingImages(node: Item): int {
-        var count = node instanceof Image && slot.imageLoading(node) ? 1 : 0
+        var count = node instanceof Image && slot.imagePending(node) ? 1 : 0
         for (var i = 0; i < node.children.length; i += 1)
             count += loadingImages(node.children[i])
         return count

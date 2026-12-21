@@ -141,5 +141,7 @@ test 与 main 都用 `git merge upstream/main`；`echo-plugins.json` / `echo-plu
 ## 环境备注
 
 - `check:published` / `npm test` 需 `ECHO_QSB` 指向 Qt 6.12.1 的 `qsb.exe`（`setx ECHO_QSB "<路径>"` 持久化，重启终端生效）。
+- 自研 QML 测试（`tests/miaomiao-tools-qml.test.mjs`、`tests/music-share-plus-qml.test.mjs`）的 **qmllint 棘轮**要宿主类型声明目录：`ECHO_HOST_QML`（或等价的 `ECHO_QML_IMPORT_PATH`，先命中者胜）指向 `<宿主 build>/release/qml`；两个都没设时依次回退仓库同级的 `../EchoMusicNext/build/release/qml` 与 `D:/Code/EchoMusicNext/build/release/qml`。**变量设了但目录不存在不会回退**，直接视为找不到 —— 该用例 `skip`，不判失败。
+- 同两个文件里的 **qmltestrunner 闸**不读宿主声明目录（自带 `EchoMusic/Theme` 桩模块），它要的是与解析出的 `qmllint` **同目录**的 `qmltestrunner.exe`；工具落点由 `ECHO_QMLLINT` → `ECHO_QT_DIR/bin` → `ECHO_QSB` 同目录 → 常见 Qt 安装位置 → PATH 依次决定，缺了同样 `skip`。
 - 直连 GitHub 失败：git 加 `-c http.proxy=http://127.0.0.1:7890`；`schannel` 握手失败再加 `-c http.sslBackend=openssl`。
 - Node 联网脚本设 `HTTPS_PROXY=http://127.0.0.1:7890`，Node ≥ 24 还需 `NODE_USE_ENV_PROXY=1`。

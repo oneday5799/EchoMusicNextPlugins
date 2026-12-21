@@ -298,6 +298,11 @@ export function formatShareText(target: ShareTarget, url: string): string {
 export type ShareLinkStyle =
   'echomusicnext-web' | 'echomusic-web' | 'kugou-standard' | 'kugou-concept';
 
+/** EchoMusicNext 网页分享格式 id（宿主识别 collection/… 目标 id）。 */
+export const ECHOMUSICNEXT_WEB_STYLE: ShareLinkStyle = 'echomusicnext-web';
+/** EchoMusic 官方网页分享格式 id。 */
+export const ECHOMUSIC_WEB_STYLE: ShareLinkStyle = 'echomusic-web';
+
 /**
  * 酷狗概念版：复制与二维码相同的短链。插件自签 sharesong.php 换 `t1.kugou.com` 短链
  * （`kugouConceptCache`）；签发失败回退二维码长链（h5.kugou.com `?hash=…&album_audio_id=…`），
@@ -319,14 +324,14 @@ export interface ShareLinkStyleInfo {
 }
 
 export const SHARE_LINK_STYLES: readonly ShareLinkStyleInfo[] = [
-  { id: 'echomusicnext-web', name: 'EchoMusicNext' },
-  { id: 'echomusic-web', name: 'EchoMusic' },
+  { id: ECHOMUSICNEXT_WEB_STYLE, name: 'EchoMusicNext' },
+  { id: ECHOMUSIC_WEB_STYLE, name: 'EchoMusic' },
   { id: KUGOU_STANDARD_STYLE, name: '酷狗标准版' },
   { id: KUGOU_CONCEPT_STYLE, name: '酷狗概念版' },
 ];
 
 /** 首次安装默认 EchoMusicNext；之后由入口从宿主私有存储恢复上次设置。 */
-export const DEFAULT_SHARE_LINK_STYLE: ShareLinkStyle = 'echomusicnext-web';
+export const DEFAULT_SHARE_LINK_STYLE: ShareLinkStyle = ECHOMUSICNEXT_WEB_STYLE;
 
 export function findShareLinkStyle(id: unknown): ShareLinkStyleInfo | null {
   const wanted = typeof id === 'string' ? id : '';
@@ -713,7 +718,7 @@ export function parseKugouChainResponse(data: unknown): string {
   // m.kugou.com/share/album.html?chain=… 形态归一到 t 域 album 短链
   const mAlbumChain =
     /^https:\/\/m\.kugou\.com\/share\/album\.html\?chain=([0-9A-Za-z_]{4,40})$/i.exec(path);
-  if (mAlbumChain) return 'https://t1.kugou.com/album.html?id=' + mAlbumChain[1];
+  if (mAlbumChain) return KUGOU_CONCEPT_SHORT_HOST + 'album.html?id=' + mAlbumChain[1];
   // 标准版歌曲：用 id 拼 chain 落地页
   const byId = buildKugouChainUrl(record.id);
   if (byId) return byId;
@@ -871,7 +876,12 @@ export interface SingerShareInput {
   name: string;
 }
 
-/** Java `URLEncoder.encode` 的等价实现：空格 → `+`，其余与 encodeURIComponent 一致。 */
+/**
+ * Java `URLEncoder.encode` 的**近似**实现：空格 → `+`，其余同 `encodeURIComponent`。
+ * 差异只在 `!'()~` —— Java 侧编成 `%21%27%28%29%7E`，这里原样保留（Java 不编 `*`、`-`、`_`、`.`，
+ * 与 encodeURIComponent 在这几个上一致）。
+ * 只用于签名拼接（`buildKugouPlaylistSign`）；需要 `%20` 形态的 keyword 直接用 `encodeURIComponent`。
+ */
 function javaUrlEncode(value: string): string {
   return encodeURIComponent(value).replace(/%20/g, '+');
 }
@@ -947,12 +957,13 @@ export function buildKugouPlaylistUrl(input: PlaylistShareInput, nowSeconds?: nu
 
 /**
  * 歌手分享 URL（protocol/c.j("singer", id, name, chl)）：无签名。
- * keyword 用 URLEncoder 编码且 `+` → `%20`（q6.b 规则）。
+ * keyword 直接用 encodeURIComponent（空格即 %20）：真实 Java 侧是 URLEncoder 出 `+` 再归一回 %20，
+ * 两条路径在 `!'()~` 上并不严格相同（见 `javaUrlEncode` 上方注释），歌手名走的是后者形态。
  */
 export function buildKugouSingerUrl(input: SingerShareInput): string {
   const singerId = trim(input.singerId);
   if (!singerId) throw new Error('Invalid singer share input');
-  const keyword = javaUrlEncode(trim(input.name)).replace(/\+/g, '%20');
+  const keyword = encodeURIComponent(trim(input.name));
   return (
     KUGOU_SINGER_SHARE_URL +
     '?share_type=singer' +
@@ -1029,13 +1040,13 @@ export function buildKugouConceptPlaylistUrl(input: PlaylistShareInput): string 
 /**
  * 概念版歌手分享长链（activity 活动页）。
  * `u` 为分享者 uid（签名 anti-abuse 用；服务端不校验真实性）。
- * keyword 与标准版同规则：URLEncoder 编码且 `+` → `%20`。
+ * keyword 与标准版同规则：直接 encodeURIComponent。
  */
 export function buildKugouConceptSingerUrl(input: SingerShareInput & { uid?: string }): string {
   const singerId = trim(input.singerId);
   if (!singerId) throw new Error('Invalid singer share input');
   const uid = trim(input.uid) || '0';
-  const keyword = javaUrlEncode(trim(input.name)).replace(/\+/g, '%20');
+  const keyword = encodeURIComponent(trim(input.name));
   const params: string[] = [
     'u=' + encodeURIComponent(uid),
     'h1=-',

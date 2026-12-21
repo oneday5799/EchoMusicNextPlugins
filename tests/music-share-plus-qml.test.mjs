@@ -94,7 +94,11 @@ function resolveQmllint() {
   return null;
 }
 
-/** 宿主 build/release/qml：EchoMusic.Controls 等类型声明在这里，缺了会退化成一片未知类型 */
+/**
+ * 宿主 build/release/qml：EchoMusic.Controls 等类型声明在这里，缺了会退化成一片未知类型。
+ * 顺序：ECHO_HOST_QML → ECHO_QML_IMPORT_PATH（两者等价，取先命中的）→ 仓库同级的
+ * `../EchoMusicNext/build/release/qml` → D:/Code 下的装机位置。全部落空返回 null，由调用方 skip。
+ */
 function resolveHostQml() {
   const configured = process.env.ECHO_HOST_QML || process.env.ECHO_QML_IMPORT_PATH;
   if (configured) return existsSync(configured) ? configured : null;
@@ -413,7 +417,192 @@ Item {
   assert.equal(failure, undefined, output);
 });
 
+// A9：异步 Image 拿到 source 的那一拍 status 还停在 Null，旧实现只认 Loading，
+// 于是 settleStage 的 pendingImages()===0 立刻成立，导出图会缺封面。
+test('CardSlot.imagePending：图片等待谓词在可达状态下的判定（qmllint 之外的运行时闸）', (t) => {
+  const lint = resolveQmllint();
+  const runner = lint && path.join(path.dirname(lint), 'qmltestrunner.exe');
+  if (!runner || !existsSync(runner)) return t.skip('未找到 qmltestrunner');
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'echo-card-slot-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const put = (relative, source) => {
+    const file = path.join(directory, ...relative.split('/'));
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, source);
+  };
+  const shared = path.join(repoRoot, 'plugins', 'music-share-plus', 'qml', 'shared');
+  // 直接拷被测文件，别在测试里复刻一份逻辑
+  for (const name of ['CardSlot.qml', 'CardSkeleton.qml'])
+    put(`qml/shared/${name}`, readFileSync(path.join(shared, name), 'utf8'));
+  put('qml/EchoMusic/Theme/qmldir', 'module EchoMusic.Theme\nsingleton Theme 254.0 Theme.qml\n');
+  put(
+    'qml/EchoMusic/Theme/Theme.qml',
+    `pragma Singleton
+import QtQuick
+QtObject {
+    property QtObject floating: QtObject { property color text: "#ffffff" }
+    function withAlpha(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
+}
+`,
+  );
+  put(
+    'qml/tst_card_slot.qml',
+    `import QtQuick
+import QtTest
+import "shared"
+import "EchoMusic/Theme"
+
+TestCase {
+    name: "CardSlotPendingImages"
+
+    CardSlot {
+        id: cs
+        width: 180
+        height: 240
+    }
+
+    // 空 source 的永久 Null：CardCover / BlurCover 实例化后的初始态
+    Image {
+        id: idle
+        asynchronous: true
+        source: ""
+    }
+    Image {
+        id: inflight
+        asynchronous: true
+        source: ""
+    }
+    // 同步加载：组件完成时就落在终态，不依赖事件循环，避免 tryCompare 抖动
+    Image {
+        id: failed
+        source: Qt.resolvedUrl("no-such-image.png")
+    }
+
+    // D2：占位条原先读的是 Column 自己的高度（Column.height ← implicitHeight ← 子项高度），
+    // 构成绑定环；Qt 收敛到不动点后，Math.max 的 12/8/7 下限把比例整个吞掉，
+    // 换卡高毫无反应。改成钉住 root.height 后，两档尺寸必须给出两档条高。
+    Item {
+        id: smallBox
+        width: 400
+        height: 640
+        visible: true
+        CardSkeleton {
+            id: smallSkeleton
+            anchors.fill: parent
+        }
+    }
+    Item {
+        id: bigBox
+        width: 720
+        height: 1146
+        visible: true
+        CardSkeleton {
+            id: bigSkeleton
+            anchors.fill: parent
+        }
+    }
+
+    function test_image_pending_predicate() {
+        compare(idle.status, Image.Null)
+        compare(idle.source.toString().length, 0)
+        // 关键闸：空 source 的永久 Null 不能算等待，否则 settleStage 每次都白等满 6s
+        compare(cs.imagePending(idle), false)
+        compare(cs.pendingImages(), 0)
+        inflight.source = Qt.resolvedUrl("no-such-image.png")
+        compare(inflight.status, Image.Loading)
+        compare(cs.imagePending(inflight), true)
+        compare(failed.status, Image.Error)
+        compare(cs.imagePending(failed), false)
+    }
+
+    // Column 在 QML 侧认不出类型（不暴露 metaObject），按结构认：有 spacing 且没有 radius 的子项
+    function barHeights(skeleton) {
+        for (var i = 0; i < skeleton.children.length; i += 1) {
+            var child = skeleton.children[i]
+            if ("spacing" in child && !("radius" in child)) {
+                var out = []
+                for (var j = 0; j < child.children.length; j += 1)
+                    out.push(Math.round(child.children[j].height))
+                return out
+            }
+        }
+        return null
+    }
+
+    function test_skeleton_bars_follow_card_height() {
+        var small = barHeights(smallSkeleton)
+        var big = barHeights(bigSkeleton)
+        verify(small !== null, "小卡里找不到占位条所在的 Column")
+        verify(big !== null, "大卡里找不到占位条所在的 Column")
+        // 720x1146：round(1146 * 0.045/0.025/0.02) = 52/29/23
+        compare(big[0], 52, "大卡第一根占位条")
+        compare(big[1], 29, "大卡第二根占位条")
+        compare(big[2], 23, "大卡第三根占位条")
+        // 400x640：同一比例应缩到 29/16/13，而不是被下限钉死成 12/8/7
+        compare(small[0], 29, "小卡第一根占位条")
+        compare(small[1], 16, "小卡第二根占位条")
+        compare(small[2], 13, "小卡第三根占位条")
+    }
+}
+`,
+  );
+  const report = path.join(directory, 'result.txt');
+  let failure;
+  try {
+    execFileSync(
+      runner,
+      [
+        '-import',
+        path.join(directory, 'qml'),
+        '-input',
+        path.join(directory, 'qml', 'tst_card_slot.qml'),
+        '-o',
+        `${report},txt`,
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 60000,
+        env: { ...process.env, QT_QPA_PLATFORM: 'offscreen', QT_QUICK_BACKEND: 'software' },
+      },
+    );
+  } catch (error) {
+    failure = error;
+  }
+  const output = existsSync(report) ? readFileSync(report, 'utf8') : String(failure);
+  assert.equal(failure, undefined, output);
+  assert.match(
+    output,
+    /PASS\s+: qmltestrunner::CardSlotPendingImages::test_image_pending_predicate/,
+    output,
+  );
+  assert.match(
+    output,
+    /PASS\s+: qmltestrunner::CardSlotPendingImages::test_skeleton_bars_follow_card_height/,
+    output,
+  );
+  assert.match(output, /Totals:\s*\d+ passed, 0 failed/, output);
+});
+
 // ------------------------------------------------------------ 纯文本结构闸
+
+test('A9 CardSlot 图片等待谓词：改名 imagePending 并覆盖 Null+source 窗口，且不得用取反捷径', () => {
+  const source = readFileSync(
+    path.join(repoRoot, 'plugins', 'music-share-plus', 'qml', 'shared', 'CardSlot.qml'),
+    'utf8',
+  );
+  assert.ok(!source.includes('function imageLoading('), '旧名 imageLoading 仍在，调用处语义已漂移');
+  assert.match(source, /function imagePending\(node: Image\): bool/, '谓词未改名 imagePending');
+  assert.match(
+    source,
+    /node\.status === Image\.Loading \|\| \(node\.status === Image\.Null && node\.source\.toString\(\)\.length > 0\)/,
+    '谓词未覆盖「status 还是 Null 但 source 已赋值」的在途窗口',
+  );
+  // 工作照明令禁止的捷径：!==Ready && !==Error 会把空 source 的永久 Null 也算进等待，
+  // settleStage 于是每次导出都烧满 6s —— 用户能直接看到卡顿。
+  assert.ok(!source.includes('!== Image.Ready'), '出现 !== Image.Ready 取反捷径');
+  assert.ok(!source.includes('!== Image.Error'), '出现 !== Image.Error 取反捷径');
+  assert.ok(!source.includes('imageLoading('), '仍有调用点引用旧名 imageLoading');
+});
 
 test('每个 .qml 的首个非空行必须是 pragma 或 import，且不用 Tab 缩进', () => {
   assert.ok(qmlFiles.length >= 30, `只扫到 ${qmlFiles.length} 个 .qml，可能漏了目录`);
@@ -433,6 +622,73 @@ test('每个 .qml 的首个非空行必须是 pragma 或 import，且不用 Tab 
   }
   assert.deepEqual(badHeader, [], 'QML 文件头不是 pragma/import：\n' + badHeader.join('\n'));
   assert.deepEqual(badTabs, [], 'QML 用了 Tab 缩进：\n' + badTabs.join('\n'));
+});
+
+test('A10 A11 A12 单槽 Timer 的在途状态收口 + LetterCard 片段高度非负', () => {
+  const sdFile = path.join(repoRoot, 'plugins/music-share-plus', 'qml', 'ShareDialog.qml');
+  const sd = readFileSync(sdFile, 'utf8');
+  const body = (name) => {
+    const at = sd.indexOf('function ' + name + '(');
+    assert.notEqual(at, -1, `ShareDialog.qml 缺少 ${name}()`);
+    const open = sd.indexOf('{', at);
+    let depth = 0;
+    for (let i = open; i < sd.length; i += 1) {
+      if (sd[i] === '{') depth += 1;
+      else if (sd[i] === '}' && (depth -= 1) === 0) return sd.slice(open, i + 1);
+    }
+    return '';
+  };
+
+  // A10：所有「在途」状态集中在一处收口，导出结束与弹窗销毁都必须走它
+  const cancel = body('cancelPending');
+  for (const stmt of [
+    'poll.job = null',
+    'poll.check = null',
+    'once.callback = null',
+    'grabJob = null',
+    'poll.stop()',
+    'once.stop()',
+    'grabWatchdog.stop()',
+    'stage.width = 0',
+    'stage.height = 0',
+    'stage.textureScale = 1',
+  ])
+    assert.ok(cancel.includes(stmt), `cancelPending() 没有 ${stmt}`);
+  assert.ok(
+    body('finishExport').includes('root.cancelPending()'),
+    'finishExport 未复用 cancelPending()',
+  );
+  assert.ok(!body('finishExport').includes('poll.stop()'), 'finishExport 仍在自行收拾 poll');
+  const destructionAt = sd.indexOf('Component.onDestruction:');
+  assert.notEqual(destructionAt, -1, 'Component.onDestruction 不见了');
+  assert.ok(
+    sd.slice(destructionAt, destructionAt + 220).includes('cancelPending()'),
+    '弹窗销毁时没有取消在途的轮询/延时/看门狗',
+  );
+  assert.equal(
+    (sd.match(/cancelPending\(\)/g) || []).length,
+    3,
+    'cancelPending 的定义 + 两处调用（finishExport、onDestruction）数量变了',
+  );
+
+  // A11：单槽 Timer 被复用时，先把上一个还挂着的等待判负/放行，否则它的 Promise 永不 settle
+  assert.match(body('waitUntil'), /var stale = poll\.job/, 'waitUntil 没有处理被复用的旧 job');
+  assert.match(body('waitUntil'), /stale\.reject\(/, 'waitUntil 的旧 job 没有被判负');
+  assert.match(body('delay'), /var stale = once\.callback/, 'delay 没有处理被复用的旧回调');
+  assert.match(body('delay'), /stale\(\)/, 'delay 的旧回调没有被放行');
+
+  // A12：小封面上边距不足时 Math.min 会给出负高度，Item.height 为负会连累 clip 与布局
+  const letter = readFileSync(
+    path.join(repoRoot, 'plugins/music-share-plus', 'qml', 'cards', 'LetterCard.qml'),
+    'utf8',
+  );
+  assert.match(
+    letter,
+    /height: Math\.max\(0, Math\.min\(lyric\.contentHeight, coverMini\.y - layout\.y - snippet\.y\)\)/,
+    'LetterCard 的 .snippet 高度未做非负钳制',
+  );
+  // 钳制只能加在最外层：内层 min 的两个操作数不能变，否则可见尺寸就变了
+  assert.ok(letter.includes('coverMini.y - layout.y - snippet.y'), '钳制改写掉了原始的高度表达式');
 });
 
 test('QML id 不得遮蔽 Item 自身的属性（qmllint 的 id-shadows-member）', () => {

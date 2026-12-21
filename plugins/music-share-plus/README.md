@@ -64,6 +64,10 @@ Kugou 概念版支持：
 generate/common 才给 `c_` 前缀的专辑短链，与真实 App 20.9.0 捕获一致），
 失败回退活动页 / `share_type=album` 长链。专辑分享文案「分享专辑《…》，快来听听吧!（来自 @酷狗音乐/概念版）」。
 
+再次分享其它资源时**先关掉上一个弹窗再新建**（宿主 `EchoPluginDialog` 没有 `title` 属性，
+窗口标题只能在 `showDialog` 时定，原地复用会把标题留在上一次的「分享歌单」）；
+弹窗打开失败会提示「分享面板打开失败」并写日志，按 Esc / 点遮罩取消不算失败、保持静默。
+
 ## 二维码与卡片
 
 12 张卡片（`CARD_TEMPLATES`）。卡片二维码 `h5.kugou.com` 官方页 `?hash=…&album_audio_id=…`；
@@ -87,6 +91,23 @@ generate/common 才给 `c_` 前缀的专辑短链，与真实 App 20.9.0 捕获�
 `resolveSong` 三层补齐：当前播放 → 活跃队列（500/页）→ kugou `songMetadata`；
 `mergeSong`；hash 32-hex 小写；标题 `歌手 - ` 前缀剥离；封面 `{size}`→400 / https / `c1.kgimg.com`→`imge.kugou.com`；
 `albumAudioId` / `albumId` / `artist` / `album` / `duration` 字段对齐宿主。
+
+## 接管范围与宿主要求
+
+最低宿主版本：**0.1.16**——`manifest.json` 的 `requires.hostVersion` 写的是 `">=0.1.16"`（与 `packages/sdk/host-contract.json` 的契约版本一致），宿主据此判断是否加载本插件。
+
+本插件会把宿主原有的分享入口换成自己的 `ShareAction`，实测接管范围：
+
+- **播放栏**：`ctx.ui.parts.contribute('player-share', …)` 替换（grep 锚：`playerbarReplacement = ctx.ui.parts.contribute`）。
+- **详情页**：**仅接管展开态**的 `EchoSoftButton`。宿主 `SongDetailPage.qml` 的收起态分享按钮是 `EchoIconButton { objectName: "songShareCollapsed" }`（grep 锚：`songShareCollapsed`），其 `EchoUiPart.role` 为 `control.iconButton`（`EchoIconButton.qml` 的 `publicPart`），而插件选择器写的是 `role: 'control.button'`（详情替换件，grep 锚：`detail-share`），宿主按精确角色匹配（`EchoUiPartRegistry.cpp` 里的 `role != part.role()`）→ 窄窗口收起态**不接管**，仍是原生分享。
+- **播放页侧栏**：兄弟插件 `apple-music-style` 的 `playbackLyricTools` 下 `control.button`。
+- **歌曲右键菜单**：另加「分享+」一项，不改宿主原有「分享」。
+- **歌单 / 歌手 / 专辑**：宿主分享入口由插件接管（见上文「资源分享」）。
+
+替换失败时的回退：`contribute` 返回空时，插件只打一条 `console.warn`
+（grep 锚：「播放栏分享替换未注册，保留宿主入口」）并**保留宿主原生入口**——
+也就是说部件被别的插件占走、或宿主不提供该槽位时，用户看到的还是原生分享按钮，
+功能不会消失，只是少了「分享+」的定制样式与模板。详情页与播放页侧栏两处替换同样按这个口径处理。
 
 ## 开发
 

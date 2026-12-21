@@ -29,6 +29,9 @@ Item {
         color: Theme.withAlpha(Theme.floating.text, 0.09)
     }
 
+    // 条高读 root.height 而不是 parent.height：parent 是这个 Column，它的高度又由子项
+    // 撑出来（implicitHeight），写成 parent.height 就是绑定环。Qt 会收敛到不动点而不报错，
+    // 结果是三条下限 12/8/7 永远生效，比例 0.045/0.025/0.02 形同被删。
     Column {
         anchors.left: parent.left
         anchors.right: parent.right
@@ -40,19 +43,19 @@ Item {
 
         Rectangle {
             width: Math.round(parent.width * 0.66)
-            height: Math.max(12, Math.round(parent.height * 0.045))
+            height: Math.max(12, Math.round(root.height * 0.045))
             radius: Math.round(height / 2)
             color: Theme.withAlpha(Theme.floating.text, 0.09)
         }
         Rectangle {
             width: Math.round(parent.width * 0.42)
-            height: Math.max(8, Math.round(parent.height * 0.025))
+            height: Math.max(8, Math.round(root.height * 0.025))
             radius: Math.round(height / 2)
             color: Theme.withAlpha(Theme.floating.text, 0.09)
         }
         Rectangle {
             width: Math.round(parent.width * 0.52)
-            height: Math.max(7, Math.round(parent.height * 0.02))
+            height: Math.max(7, Math.round(root.height * 0.02))
             radius: Math.round(height / 2)
             color: Theme.withAlpha(Theme.floating.text, 0.09)
         }

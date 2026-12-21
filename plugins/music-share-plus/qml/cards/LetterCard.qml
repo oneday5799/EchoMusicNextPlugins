@@ -178,7 +178,7 @@ CardBase {
 
             anchors.horizontalCenter: parent.horizontalCenter
             width: parent.width
-            height: Math.min(lyric.contentHeight, coverMini.y - layout.y - snippet.y)
+            height: Math.max(0, Math.min(lyric.contentHeight, coverMini.y - layout.y - snippet.y))
             // 平时不裁剪：裁剪会打断场景图的批处理
             clip: lyric.contentHeight > height
 

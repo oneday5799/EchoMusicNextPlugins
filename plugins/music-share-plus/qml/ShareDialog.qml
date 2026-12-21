@@ -99,6 +99,8 @@ Item {
     onStateTemplateIdChanged: if (!busy && stateTemplateId && stateTemplateId !== currentId) applyStateTemplate()
     Component.onDestruction: {
         life.dead = true
+        // 弹窗被宿主回收时，没走完的导出不能留下挂起的定时器与舞台尺寸
+        root.cancelPending()
         releaseLease()
     }
 
@@ -567,13 +569,27 @@ Item {
             old.dispose()
     }
 
-    function finishExport(): void {
-        releaseLease()
-        grabJob = null
+    /**
+     * 收口全部「在途」状态：单槽 Timer 上挂着的作业与回调、抓图作业、看门狗，
+     * 以及导出舞台借用的尺寸。弹窗销毁时这些都必须清零，否则一次未完成的导出
+     * 会让 busy 永远为真，弹窗再也点不动。
+     */
+    function cancelPending(): void {
         poll.job = null
         poll.check = null
+        once.callback = null
+        grabJob = null
         poll.stop()
+        once.stop()
         grabWatchdog.stop()
+        stage.width = 0
+        stage.height = 0
+        stage.textureScale = 1
+    }
+
+    function finishExport(): void {
+        releaseLease()
+        root.cancelPending()
         stage.source = ''
         stage.qrUrl = ''
         exportCard = null
@@ -594,6 +610,16 @@ Item {
     /** 每 30 毫秒检查一次，超时按 reason 失败 */
     function waitUntil(check: var, timeoutMs: real, reason: string): var {
         return new Promise(function (resolve, reject) {
+            // poll 是单槽 Timer：若上一个等待还挂着（正常流程里已串行 await 完，只有被外部
+            // 重入打断时才会撞上），直接覆盖会让那条 Promise 永不 settle，调用方的
+            // then/catch 链静默悬挂、busy 永远为真。先把旧作业判负再占用槽位。
+            var stale = poll.job
+            if (stale) {
+                poll.job = null
+                poll.check = null
+                poll.stop()
+                stale.reject(new Error('等待被新的等待取代'))
+            }
             poll.job = { resolve: resolve, reject: reject }
             poll.check = check
             poll.reason = reason
@@ -604,6 +630,13 @@ Item {
 
     function delay(ms: real): var {
         return new Promise(function (resolve) {
+            // 同上：once 也是单槽，先把旧回调放行，免得它的 Promise 永远不 settle
+            var stale = once.callback
+            if (stale) {
+                once.callback = null
+                once.stop()
+                stale()
+            }
             once.callback = resolve
             once.interval = ms
             once.restart()
