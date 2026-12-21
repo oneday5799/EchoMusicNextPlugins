@@ -693,7 +693,9 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
   // 提至 >=0.1.7）；QML 切片路径仍保留为运行时回退。高潮标记读 SDK
   // player.climax，须声明 playback.climax（自 0.1.12 起提供 ⇒ 下限再提至
   // >=0.1.12）。自检要回读合成结果（AmlGpuRenderer 的 surface.readback）⇒
-  // 按 docs/graphics.md 另声明 graphics.readback
+  // 按 docs/graphics.md 另声明 graphics.readback。0.1.16 把播放状态拆成逐属性
+  // 信号，Skin/LyricFlow 连的是 player 的 playingChanged/loadingChanged 与
+  // page.active ⇒ 按 docs/plugin-change-notifications.md 声明 playback.properties
   for (const feature of [
     'text.glyphs',
     'graphics.glyphRun.canvas',
@@ -702,6 +704,7 @@ test('AMLL refactor wiring drives the lyric page through the base core', async (
     'graphics.readback',
     'settings.host',
     'playback.climax',
+    'playback.properties',
     'ui.lyricsPage.hostBackground',
   ])
     assert.ok(manifest.requires.features.includes(feature), `manifest missing ${feature}`);

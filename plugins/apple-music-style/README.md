@@ -26,4 +26,4 @@
 
 命令（管理页/`executeCommand` 可用）：`open-detail` 参数 `{ name, resourceId }`，导航到宿主详情页，供皮肤内部使用。
 
-构建：仓库根执行 `npx echo-plugin build plugins/apple-music-style --out dist`；生成 `dist/apple-music-style-1.0.3.echomod`。通过插件管理面板安装，或使用 `--plugin-dir` 加载构建目录。SDK 保持 1.0.0，插件版本 1.0.3，需要宿主 ≥ 0.1.16（`playback.climax` 自 0.1.12 起提供，`registerSkin` 的 `keepsHostBackground` 注册位自 0.1.16 起提供，清单 `requires.hostVersion` 取后者）。`qml` 目录下的 `.mjs` 经构建转译为 ES2016，满足包校验的 ES2016 基线。
+构建：仓库根执行 `npx echo-plugin build plugins/apple-music-style --out dist`；生成 `dist/apple-music-style-1.0.3.echomod`。通过插件管理面板安装，或使用 `--plugin-dir` 加载构建目录。SDK 保持 1.0.0，插件版本 1.0.3，需要宿主 ≥ 0.1.16（`playback.climax` 自 0.1.12 起提供，`registerSkin` 的 `keepsHostBackground` 注册位自 0.1.16 起提供，皮肤连的播放逐属性信号 `playingChanged`/`loadingChanged` 与页面有效性 `page.active` 同样自 0.1.16 起提供（清单据此声明 `playback.properties`），清单 `requires.hostVersion` 取后者）。`qml` 目录下的 `.mjs` 经构建转译为 ES2016，满足包校验的 ES2016 基线。

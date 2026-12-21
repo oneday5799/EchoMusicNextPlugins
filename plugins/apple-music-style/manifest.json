@@ -21,6 +21,7 @@
       "ui.lyricsPage.hostBackground",
       "playback.context",
       "playback.climax",
+      "playback.properties",
       "ui.navigation",
       "text.glyphs",
       "graphics.glyphRun.canvas",
