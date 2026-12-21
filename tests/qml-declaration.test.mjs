@@ -182,3 +182,131 @@ test('扫描器：不误报兄弟对象、嵌套对象与注释分隔', () => {
     [],
   );
 });
+
+// 宿主 0.1.16（宿主提交 7703a1df）移除全量监听接口：ctx.onPlayerChanged、
+// player.changed / player.eventOccurred、page.changed、part.changed、
+// ui.parts.observe。迁移指南口径：「引用已删除信号的 QML 可能无法加载或停止更新」，
+// 而 AppearanceHost 把皮肤加载期的 QML 警告直接判为加载失败。实机 2026-12-22
+// 02:36:42 就是 LyricFlow 里残留的 onEventOccurred 让整款皮肤下线：
+//   Appearance <key>:skin:apple-music … LyricFlow.qml:462:5: QML Connections:
+//   Detected function "onEventOccurred" … no signal of the target matches the name
+// 配置与读模型等对象仍各有自己的 changed（EchoPluginReadModel::changed、glyph 租约
+// changed），所以不能一刀切禁 onChanged——只按 Connections 的 target 归属判定。
+const REMOVED_JS = [
+  [/\bonPlayerChanged\b/, 'ctx.onPlayerChanged'],
+  [/\bplayer\.changed\b/, 'player.changed'],
+  [/\bplayer\.eventOccurred\b/, 'player.eventOccurred'],
+  [/\bpage\.changed\b/, 'page.changed'],
+  [/\bpart\.changed\b/, 'part.changed'],
+  [/\bparts\.observe\s*\(/, 'ui.parts.observe'],
+];
+// target 表达式以这三个名字收尾时，它的 changed / eventOccurred 已由宿主删除
+const REMOVED_OWNER = /(?:^|\.)(?:player|page|part)$/;
+const REMOVED_HANDLER = /^\s*(?:function\s+)?(onChanged|onEventOccurred)\b/;
+
+function connectionsBlocks(source) {
+  const out = [];
+  const re = /Connections\s*\{/g;
+  for (let m = re.exec(source); m; m = re.exec(source)) {
+    let depth = 0;
+    const open = m.index + m[0].length - 1;
+    for (let i = open; i < source.length; i++) {
+      if (source[i] === '{') ++depth;
+      else if (source[i] === '}') {
+        --depth;
+        if (depth === 0) {
+          out.push(source.slice(open + 1, i));
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function removedNotificationUses(source) {
+  const hits = [];
+  const strip = (l) => l.replace(/\/\/.*$/, '');
+  source.split(/\r?\n/).forEach((raw, i) => {
+    const l = strip(raw);
+    for (const [re, name] of REMOVED_JS) {
+      if (re.test(l)) hits.push(`引用已移除接口 ${name}（第 ${i + 1} 行）`);
+    }
+  });
+  for (const block of connectionsBlocks(source)) {
+    const t = /target:\s*([^\n]+)/.exec(block);
+    if (!t) continue;
+    const expr = strip(t[1]).trim();
+    if (!REMOVED_OWNER.test(expr)) continue;
+    for (const l of block.split(/\r?\n/)) {
+      const h = REMOVED_HANDLER.exec(strip(l));
+      if (h) hits.push(`Connections target=${expr} 仍声明 ${h[1]}`);
+    }
+  }
+  return hits;
+}
+
+async function pluginSources(dir, out = []) {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink() || entry.name === 'node_modules') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) await pluginSources(full, out);
+    else if (/\.(qml|mjs|ts)$/.test(entry.name)) out.push(full);
+  }
+  return out;
+}
+
+test('自研插件不得引用宿主 0.1.16 已移除的通知接口', async () => {
+  const files = await pluginSources(PLUGIN_ROOT);
+  const upstream = new Set([
+    'folia-lyrics-skin',
+    'liquid-glass',
+    'spectrum-visualizer',
+    'webdav-backup',
+    'dynamic-themes',
+  ]);
+  const pluginOf = (f) => path.relative(PLUGIN_ROOT, f).split(path.sep)[0];
+  const own = files.filter((f) => !upstream.has(pluginOf(f)));
+  assert.ok(own.length > 40, `应扫描到自研插件源码（实际 ${own.length}）`);
+  const problems = [];
+  for (const file of own) {
+    for (const hit of removedNotificationUses(await readFile(file, 'utf8')))
+      problems.push(`${path.relative(PLUGIN_ROOT, file)}: ${hit}`);
+  }
+  assert.deepEqual(problems, [], `旧监听接口已删，皮肤会被判加载失败：\n${problems.join('\n')}`);
+});
+
+test('扫描器：读模型/租约的 changed 不误报，player 的 onChanged 与残留处理器要报', () => {
+  // 合法：target 是读模型（EchoPluginReadModel::changed 仍在）
+  assert.deepEqual(
+    removedNotificationUses(
+      [
+        'Item {',
+        '    Connections {',
+        '        target: root.climaxModel',
+        '        function onChanged(): void { s() }',
+        '    }',
+        '}',
+      ].join('\n'),
+    ),
+    [],
+  );
+  // 非法：target 直接是 player
+  assert.deepEqual(
+    removedNotificationUses(
+      [
+        'Item {',
+        '    Connections {',
+        '        target: flow.page.player',
+        '        function onEventOccurred(kind): void { s(kind) }',
+        '    }',
+        '}',
+      ].join('\n'),
+    ).length,
+    1,
+  );
+  // 非法：脚本里连 player.changed
+  assert.equal(removedNotificationUses('ctx.player.changed.connect(tick);').length, 1);
+  // 非法：ui.parts.observe 旧签名
+  assert.equal(removedNotificationUses('const l = ctx.ui.parts.observe(sel, cb);').length, 1);
+});

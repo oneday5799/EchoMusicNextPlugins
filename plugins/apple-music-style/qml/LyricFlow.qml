@@ -170,9 +170,18 @@ Item {
 
     Component.onCompleted: {
         createCore();
+        watchSeek();
         flow.__projResetToCurrent();
         applyPlaying();
         rebuild();
+    }
+    Component.onDestruction: {
+        // 租约由宿主随作用域回收，但皮肤 Loader 会在换肤/切布局时反复销毁本组件，
+        // 早一步显式释放可避免订阅在下一轮激活前仍挂着
+        if (flow.seekLease) {
+            flow.seekLease.dispose();
+            flow.seekLease = null;
+        }
     }
     function createCore(): void {
         const c = new AmlPlayer.LyricPlayerCore({
@@ -461,17 +470,25 @@ Item {
 
     Connections {
         target: flow.page.player
-        // 锚点推进（播放节拍/暂停拖动/seek 完成）都到这里；clockChanged 不逐拍通知
+        // 锚点推进（播放节拍/暂停拖动）都到这里；clockChanged 不逐拍通知
         function onPositionChanged(): void {
             if (flow && flow.live)
                 flow.__ingestAnchor();
         }
-        // 显式跳转完成先于对应 positionChanged 到达：置透传标记，让下一次
-        // 锚点直通（engine 的 seeked 事件 → seekCompleted → eventOccurred("seek")）
-        function onEventOccurred(kind, payload): void {
-            if (kind === "seek")
-                flow.__projSeekPending = true;
-        }
+    }
+    // 显式跳转完成先于对应 positionChanged 到达：置透传标记，让下一次锚点直通。
+    // 宿主 0.1.16 移除 player.eventOccurred（残留声明会让 AppearanceHost 把皮肤判为
+    // 加载失败，实机 2026-12-22 02:36:42 整款皮肤下线），按迁移指南改用事件订阅：
+    // EchoPluginPlayer::on 的事件白名单含 "seek"，派发源是 PlaybackService::seekCompleted
+    property var seekLease: null
+    function watchSeek(): void {
+        if (flow.seekLease)
+            return;
+        // 闭包显式捕获组件（QML V4 不保证延迟回调里的作用域解析，同 AmlGpuRenderer）
+        const self = flow;
+        flow.seekLease = flow.page.player.on('apple-music-style.seek', 'seek', function () {
+            self.__projSeekPending = true;
+        }, false);
     }
     FrameAnimation {
         // 播放时钟推进的媒体时间刷新（暂停时不推进；滚轮/拖拽滚动由

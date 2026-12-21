@@ -318,3 +318,35 @@ test('专辑链接：宿主快照的无专辑曲目 albumId 是 "0"，必须判�
     '跳转须用同一份规整后的 id，不得二次读原始 albumId',
   );
 });
+
+// 宿主 0.1.16 删掉 player.eventOccurred 后，seek 透传标记改由事件订阅驱动。
+// 只删处理器不补订阅 = seek 后首拍不再直通（进度会先被限流再追回），故一并锁住。
+test('seek 透传改走 player.on 事件订阅，并在组件销毁时释放租约', async () => {
+  const pluginRoot = fileURLToPath(new URL('../plugins/apple-music-style/', import.meta.url));
+  const flow = await readFile(pluginRoot + 'qml/LyricFlow.qml', 'utf8');
+  assert.ok(!/onEventOccurred/.test(flow), '不得再声明已移除的 player.eventOccurred 处理器');
+  assert.match(
+    flow,
+    /player\.on\(\s*['"]apple-music-style\.seek['"]\s*,\s*['"]seek['"]/,
+    '须按宿主白名单事件订阅 seek',
+  );
+  // balancedBlock 从给定位置回溯最近的 '{'，故锚点要落在块首花括号上
+  const sub = balancedBlock(
+    flow,
+    flow.indexOf('function watchSeek()') + 'function watchSeek()'.length + 10,
+  );
+  assert.match(sub, /__projSeekPending\s*=\s*true/, '订阅回调仍负责置透传标记');
+  assert.match(flow, /watchSeek\(\);/, '组件完成时建立订阅');
+  const gone = balancedBlock(
+    flow,
+    flow.indexOf('Component.onDestruction:') + 'Component.onDestruction:'.length + 3,
+  );
+  assert.match(gone, /seekLease\.dispose\(\)/, '销毁时释放租约');
+  // target 是 Connections 块内首行：从它回溯花括号即该连接块本体
+  const conn = balancedBlock(flow, flow.indexOf('target: flow.page.player'));
+  assert.match(conn, /function onPositionChanged\(\)/, 'positionChanged 连接保持不变');
+  assert.ok(
+    !/function\s+on(?:Changed|EventOccurred)\b|on(?:Changed|EventOccurred):/.test(conn),
+    '该 Connections 内不得再有已移除信号的处理器',
+  );
+});
