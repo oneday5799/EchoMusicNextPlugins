@@ -128,27 +128,15 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 14
 
-                Rectangle {
+                // 直接用包内 icon.svg，和插件列表里的 LOGO 同一份美术；设置面板按
+                // <包>/qml/Settings.qml 的 file URL 加载，相对路径能解析到包根。
+                Image {
                     Layout.preferredWidth: 52
                     Layout.preferredHeight: 52
-                    radius: 16
-                    gradient: Gradient {
-                        orientation: Gradient.Horizontal
-                        GradientStop {
-                            position: 0
-                            color: "#31cfa1"
-                        }
-                        GradientStop {
-                            position: 1
-                            color: "#2a7de1"
-                        }
-                    }
-                    Label {
-                        anchors.centerIn: parent
-                        text: "⌁"
-                        font: Theme.font(24, 700)
-                        color: "#f7ffffff"
-                    }
+                    source: "../icon.svg"
+                    sourceSize: Qt.size(52 * Screen.devicePixelRatio, 52 * Screen.devicePixelRatio)
+                    fillMode: Image.PreserveAspectFit
+                    smooth: true
                 }
                 ColumnLayout {
                     Layout.fillWidth: true

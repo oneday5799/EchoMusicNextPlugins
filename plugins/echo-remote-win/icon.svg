@@ -1,13 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#31cfa1"/>
-      <stop offset="1" stop-color="#2a7de1"/>
-    </linearGradient>
-  </defs>
-  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#g)"/>
-  <path d="M14 26.5a26 26 0 0 1 36 0" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/>
-  <path d="M21 33a15.5 15.5 0 0 1 22 0" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/>
-  <circle cx="32" cy="40" r="4.5" fill="#fff"/>
-  <path d="M40.5 13.5l3 6 6 3-6 3-3 6-3-6-6-3 6-3z" fill="#fff" opacity="0.9"/>
+  <rect width="64" height="64" rx="18.3" fill="#66ccff"/>
+  <path d="M11.43 25.71a29.71 29.71 0 0 1 41.14 0" fill="none" stroke="#fff" stroke-width="5.14" stroke-linecap="round"/>
+  <path d="M19.43 33.14a17.71 17.71 0 0 1 25.14 0" fill="none" stroke="#fff" stroke-width="5.14" stroke-linecap="round"/>
+  <circle cx="32" cy="41.14" r="5.14" fill="#fff"/>
+  <path d="M41.71 10.86l3.43 6.86 6.86 3.43-6.86 3.43-3.43 6.86-3.43-6.86-6.86-3.43 6.86-3.43z" fill="#fff" opacity="0.9"/>
 </svg>
