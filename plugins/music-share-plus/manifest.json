@@ -43,5 +43,9 @@
   },
   "capabilities": ["kugouApi", "unrestrictedNetwork", "navigation", "sharing"],
   "contexts": ["main"],
-  "tags": ["分享", "卡片", "share"]
+  "tags": ["分享", "卡片", "share"],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/music-share-plus-v1.0.7/music-share-plus-1.0.7.echomod",
+    "sha256": "9f1ca140a735ddcf61f1cee334e9c84940a06cb6832433aded47f2f3d2f69dd6"
+  }
 }
