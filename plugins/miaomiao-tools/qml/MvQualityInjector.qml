@@ -32,6 +32,10 @@ Item {
 
     property var rowComponent: null
     property string lastReport: ""
+    // 注入的行是宿主弹层 contentItem 的子项，不是本注入器的子项：本实例随贡献项销毁时
+    // 行还活在开着的弹层里，且它的 plugin 指向正在退役的 presentation 上下文。
+    // 用 Item 类型属性记账，宿主销毁行时会自动置空，不会留下悬垂指针。
+    property Item createdRow: null
 
     Component.onCompleted: owner.rowComponent = Qt.createComponent("MvQualityRow.qml", Component.PreferSynchronous)
 
@@ -61,14 +65,18 @@ Item {
     }
 
     Component.onDestruction: {
-        // 销毁期附着属性可能已不可用；尽力移除，失败不应产生告警。
+        // 记账路径不依赖附着属性；兜底扫描在销毁期可能取不到 Overlay，静默即可。
         try {
             owner.removeRow();
         } catch (error) {
         }
     }
 
-    /** 音质行 objectName 的后缀是音质键（播放模式行则是 0..3 的数字）。 */
+    /**
+     * 音质行 objectName 的后缀是音质键（播放模式行则是 0..3 的数字，必须排除）。
+     * 前 7 项来自宿主 playbackQualityKeys()；"cloud" 不是音质键，而是宿主在有云盘音源时
+     * 额外插到队首的「云盘文件」行（PlaybackService::qualities()），同样是有效锚点。
+     */
     function isQualityRow(name): bool {
         if (name.indexOf("playbackOptionRow-") !== 0)
             return false;
@@ -76,8 +84,10 @@ Item {
         return ["standard", "higher", "flac", "hi_res", "viper_tape", "viper_clear", "viper_atmos", "cloud"].indexOf(value) >= 0;
     }
 
+    // 宿主 0.1.16 的真实链路深度是 5：Overlay → popup item → Flickable → contentItem
+    // → ColumnLayout → 音质行。上限留到 10，宿主再加包装层时不至于静默插不进行。
     function findQualityAnchor(root, depth): var {
-        if (!root || depth > 6)
+        if (!root || depth > 10)
             return null;
         if (root.objectName && owner.isQualityRow(String(root.objectName)))
             return root;
@@ -93,7 +103,7 @@ Item {
     }
 
     function findMvRow(root, depth): var {
-        if (!root || depth > 6)
+        if (!root || depth > 10)
             return null;
         if (root.objectName === "miaomiaoMvQualityRow")
             return root;
@@ -134,6 +144,7 @@ Item {
         const created = component.createObject(layout, {
             plugin: owner.plugin
         });
+        owner.createdRow = created;
         owner.report("created", {
             ok: created !== null,
             children: layout.children.length
@@ -141,9 +152,15 @@ Item {
     }
 
     function removeRow(): void {
-        const overlay = owner.overlayItem;
-        const row = overlay ? owner.findMvRow(overlay, 0) : null;
+        const row = owner.createdRow;
+        owner.createdRow = null;
         if (row)
             row.destroy();
+        // 记账只覆盖本实例创建的行：注入器在播放页与主窗口背景各挂一份，弹层也可能被宿主
+        // 重建，所以再按 objectName 扫一次。destroy 是延迟生效的，扫到同一个对象不重复销毁。
+        const overlay = owner.overlayItem;
+        const found = overlay ? owner.findMvRow(overlay, 0) : null;
+        if (found && found !== row)
+            found.destroy();
     }
 }

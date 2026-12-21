@@ -167,16 +167,25 @@ function syncSlot<T extends { dispose(): void }>(
 
 const clone = (value: Settings): Record<string, JsonValue> => ({ ...value });
 
+/**
+ * 当前播放列表：宿主的 `active` 就是 `key == activeKey()`（EchoPluginPlaylist.cpp:34），
+ * 正常只有一个；出现多个也只认最后一个，让行集与序号共用同一判定，
+ * 否则 rows[currentIndex] 会跨列表取行，预告直接指错歌。
+ */
+const activePlaylist = (
+  ctx: EchoPluginContext,
+): { count?: unknown; currentIndex?: unknown } | null => {
+  let active: { count?: unknown; currentIndex?: unknown } | null = null;
+  for (const entry of toArray<{ count?: unknown; currentIndex?: unknown; active?: unknown }>(
+    ctx.playlist.snapshot,
+  ))
+    if (entry && entry.active === true) active = entry;
+  return active;
+};
+
 const currentQueueRows = (ctx: EchoPluginContext): QueueRow[] => {
   const queue = ctx.player.queue;
-  const snapshot = toArray<{
-    key?: unknown;
-    count?: unknown;
-    currentIndex?: unknown;
-    active?: unknown;
-  }>(ctx.playlist.snapshot);
-  let active: { count?: unknown; currentIndex?: unknown } | null = null;
-  for (const entry of snapshot) if (entry && entry.active === true) active = entry;
+  const active = activePlaylist(ctx);
   if (!active) return [];
   const count = Math.max(0, Math.floor(Number(active.count)));
   const rows: QueueRow[] = [];
@@ -188,15 +197,10 @@ const currentQueueRows = (ctx: EchoPluginContext): QueueRow[] => {
 };
 
 const activeQueueIndex = (ctx: EchoPluginContext): number => {
-  for (const entry of toArray<{ currentIndex?: unknown; active?: unknown }>(
-    ctx.playlist.snapshot,
-  )) {
-    if (entry && entry.active === true) {
-      const index = Number(entry.currentIndex);
-      return Number.isInteger(index) ? index : -1;
-    }
-  }
-  return -1;
+  const active = activePlaylist(ctx);
+  if (!active) return -1;
+  const index = Number(active.currentIndex);
+  return Number.isInteger(index) ? index : -1;
 };
 
 /**
@@ -895,9 +899,12 @@ function syncRegistrations(ctx: EchoPluginContext): void {
       match: (context) => {
         if (!desired.mvAudio || !mvBinding) return false;
         if (String(context.track?.hash ?? '').toLowerCase() !== mvBinding.hash) return false;
-        // 宿主改选音质/音效走 refreshCurrentSource（forceReload=true），
-        // playIndex 重播与失败恢复不带该标记；据此把「用户主动改回普通音源」与
-        // 「本次 MV 重载」区分开，并在退出时立即解除绑定。
+        // forceReload=true 的生产者只有两个：refreshCurrentSource（PlaybackService.cpp:1702，
+        // 由音质切换 :1786、云源切换 :1776、歌曲音效 :1765、默认音质变更 :427、投播刷新 :225、
+        // KTV 混音 KtvMixer.cpp:89/110 触发）与「当前形态不是 mv」的失败恢复
+        // （PlaybackRecoveryController.cpp:168-172）。MV 落地后 m_sourceKind 已是 mv，恢复走宿主
+        // 自家 tryMv（同文件 159-166），不会打到这里；playIndex 重播走 startTrack→resolve，
+        // 也不带该标记。所以带 forceReload 就等于「宿主重新要一次音源」，当场解除 MV 绑定。
         if (context.forceReload === true) {
           clearMvBinding(ctx);
           return false;
@@ -999,6 +1006,9 @@ const dropSessionState = (): void => {
   speedrunActive = false;
   speedTrack = null;
   mvBinding = null;
+  // MV 排障日志是内存累积 + 整包覆盖写盘，且没有任何读取方（只有注入器往里写）：
+  // 不跟着会话清空，停用再启用后上一轮的条目会混进本轮，排查时分不清是哪一次会话产生的。
+  mvDiag.length = 0;
 };
 
 /**
@@ -1016,15 +1026,9 @@ export function activate(ctx: EchoPluginContext) {
   const session = ++sessionEpoch;
   disposed = false;
   generation += 1;
-  // 插件可能在同一次会话里被停用再启用；上一轮的曲目/节流状态必须丢弃，
-  // 否则新会话的第一首歌会被旧 seq 或旧时间戳误判。
-  activeTrack = null;
-  lastActivated = { key: '', at: 0 };
-  previewTickAt = 0;
-  // 速刷是会话内开关：重新启用后回到未激活态；宿主高潮模型始终是唯一数据源。
-  speedrunActive = false;
-  speedTrack = null;
-  mvBinding = null;
+  // 插件可能在同一次会话里被停用再启用；上一轮的曲目/节流/绑定状态必须丢弃，
+  // 否则新会话的第一首歌会被旧 seq 或旧时间戳误判。清理清单只在 dropSessionState 一份。
+  dropSessionState();
 
   const sessionActive = (): boolean => session === sessionEpoch && !disposed && ctx.active;
 

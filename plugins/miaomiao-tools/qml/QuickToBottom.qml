@@ -15,8 +15,10 @@ Item {
     // 首帧 plugin.ui.state 可能还没发布：集中兜底一次，不在每个取值点重复判空。
     readonly property var settings: plugin.ui.state || ({})
     readonly property bool switchOn: settings.quickToBottom === true
-    readonly property real position: Number(part.state.position ?? 0)
-    readonly property bool atBottom: part.state.atBottom === true
+    // 走宿主 0.1.16 的直读属性：part.state 每次求值都把整包状态表重编成 JSON，
+    // 而宿主的滚动容器在每个滚动帧都发 stateChanged。
+    readonly property real position: part.scrollPosition
+    readonly property bool atBottom: part.scrollAtBottom
     // 与宿主 EchoBackToTop 一致的滚动阈值。
     readonly property real threshold: 300
     readonly property bool resourceActive: part.valid && part.visible && width > 0 && height > 0 && Window.window !== null && Window.window.visible && Window.window.visibility !== Window.Minimized

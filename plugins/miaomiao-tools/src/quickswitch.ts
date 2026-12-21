@@ -80,8 +80,9 @@ const PERSISTENT_REASONS: Record<string, string> = {
 
 /**
  * 副标题：在途写入的行只说「正在保存」，其余按「这一行自己的原因 → 运行状态」取。
- * `Busy` 不在此列——它是宿主写入期间给整张目录加的全局瞬时锁，念出来只会让每行
- * 看起来都坏了；写入被拒时仍由 quickErrorMessage 单独提示。
+ * `Busy` 不在此列——宿主用它覆盖两种情况（整张目录的写入锁、这一行自己的退役或变更在途，
+ * PluginRuntimeManagement.cpp:72），行数据分不出是哪一种，念出来只会让每行看起来都坏了；
+ * 写入被拒时仍由 quickErrorMessage 单独提示。
  */
 const rowHint = (row: QuickRow, pending: string): string => {
   if (pending && row.installationId === pending) return '正在保存…';

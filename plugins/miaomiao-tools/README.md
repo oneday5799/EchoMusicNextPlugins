@@ -75,6 +75,10 @@
 关闭时 `dispose()`。按钮与宿主一样用 `Loader` 按需创建：滚动超过 300 且未到底时淡入，
 退出后销毁；点击调用 `part.invoke('bottom')`。
 
+滚动位置读宿主的直读属性 `part.scrollPosition` / `part.scrollAtBottom`（feature
+`ui.parts.scrollPosition`），不读 `part.state`：后者每次求值都把整包状态表重编成 JSON，
+而宿主的滚动容器在每个滚动帧都发 `stateChanged`。
+
 ## 速刷模式
 
 设置里只控制「播放页右侧是否出现速刷按钮」；按钮本身是会话内开关（不持久化，重启后默认退出），
@@ -143,8 +147,10 @@ contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身�
 已知局限：MV 音轨与录音室版本时长/时间轴可能不同，进度、歌词与高潮标记按 MV 音轨重新计算；
 需要歌曲关联 MV（`track.songId` 有效）且已登录；开启歌曲音效时不接管（会提示先关闭音效）。
 注入还依赖宿主音质行的 `objectName` 约定：`qml/MvQualityInjector.qml` 的 `isQualityRow` 硬编码了
-宿主当前的 8 个音质键（`standard`、`higher`、`flac`、`hi_res`、`viper_tape`、`viper_clear`、
-`viper_atmos`、`cloud`），宿主新增或改名后这里要跟着更新，否则那一行不会被认作插入锚点。
+锚点后缀——`playbackQualityKeys()` 的 7 个音质键（`standard`、`higher`、`flac`、`hi_res`、
+`viper_tape`、`viper_clear`、`viper_atmos`），外加 `cloud`（不是音质键，而是宿主在有云盘音源时
+插到队首的「云盘文件」行，见 `PlaybackService::qualities()`）。播放模式行复用同一前缀但后缀是
+数字，被显式排除。宿主新增或改名后这里要跟着更新，否则那一行不会被认作插入锚点。
 
 ## 快捷开关
 
@@ -186,3 +192,30 @@ contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身�
 - 所有开关状态通过 `ctx.io` 持久化，重启后恢复。
 - 停用再启用会重置会话内状态（当前曲目、点击去重窗口、节流时间戳），会员请求以启用轮次
   校验，旧请求的回调不会写入新会话的缓存。
+
+## 真机验收清单（测试桩替代不了宿主的部分）
+
+`tests/miaomiao-tools-activation.test.mjs` 里的 harness 按 SDK 契约与宿主源码约束了事件名、
+观察组、选择器键和注册 id，但下面这些只有装进宿主才能确认——「测试全绿」不等于「能用」，
+缝隙就在这一节：
+
+- **授权流程**：首次读目录申请 `pluginsRead`、首次启停申请 `pluginsControl`；被拒绝时的提示、
+  以及「失败会话不留半初始化注册」，只有真宿主会真的判定 `ctx.active` 与注册返回值；
+- **声明与调用一致**：`requires.features` 少写 `ui.parts.changes` / `ui.parts.scrollPosition` 时宿主不拦、
+  功能照常（运行期 `ctx.supports` 只查全局清单，不校验包内声明），只是清单不准；反过来多写一个宿主
+  不认的 id 会被直接判 `incompatible` 装不上——这两个 id 都出自宿主 0.1.16（`7703a1df`），而
+  `hostVersion: ">=0.1.16"` 已经把它们钉在同一个版本上，所以声明影响的是旧宿主挡不挡得住，
+  不是功能坏不坏；
+- **真 `ListModel` 语义**：角色集由首次 `insert` 的键决定，`setProperty` 新键、`move()` / `clear()`
+  是否可用——`applyRows` 的「不重建委托」承诺依赖这套语义；
+- **弹窗时序**：`EchoPluginDialog` 的 `loading` 合成规则，以及 `contentReady` / `errorMessage`
+  与 `changed` 的到达顺序；
+- **滚动部件**：`part.invoke('bottom')` 的动作白名单，以及 `scrollPosition` / `scrollAtBottom` 在长列表
+  快速惯性滚动下的更新频率（决定淡入淡出是否抖动）；
+- **持久化**：`ctx.io` 落盘与跨重启恢复，改设置后宿主是否真的回调 `onSettingsChanged`；
+- **会员 DTO 真实取值**：`userGradeInfo.listening_speed` 与各 `*_code` 字段（字段漂移直接影响经验倍率，
+  识别不准时用设置里的手动倍率兜底）；
+- **标题栏排布**：`order: 110` 与多插件并存时的实际位置；
+- **音源解析上下文**：resolver 实际收到的 `forceReload` / `quality` / `effect` 组合——退出 MV 依赖
+  宿主改音质时走 `refreshCurrentSource()` 并带 `forceReload: true`；
+- **回收**：停用/卸载时宿主是否回收定时器与订阅（测试只在 JS 层调 `dispose()`）。

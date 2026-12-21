@@ -118,6 +118,17 @@ function fakeListModel(entries = []) {
       ops.push(['remove', index, rows[index]?.installId]);
       rows.splice(index, 1);
     },
+    // 真 ListModel 还有这两个：不实现的话「改用 move() 复用行对象」会先撞 TypeError，
+    // 断言 calls('clear') 也恒为 0（桩上根本没有这个方法）。
+    move(from, to, amount = 1) {
+      ops.push(['move', from, to, amount]);
+      const chunk = rows.splice(from, amount);
+      rows.splice(to, 0, ...chunk);
+    },
+    clear() {
+      ops.push(['clear']);
+      rows.length = 0;
+    },
     /** 当前行序（按 installId）。 */
     ids() {
       return rows.map((row) => row.installId);
@@ -843,7 +854,8 @@ test('quick-switch views bind the switch to enabled and the badge to state', () 
   assert.equal(label.loading, '加载中');
   assert.equal(label.broken, '加载失败');
   assert.equal(label.off, '已停用');
-  // 针对这一行的持久原因覆盖运行状态；Busy 是宿主的全局瞬时锁，不该盖掉这一行自己的状态。
+  // 针对这一行的持久原因覆盖运行状态。Busy 不显示：宿主用它同时表示「整张目录正在写入」和
+  // 「这一行正在退役/变更」（PluginRuntimeManagement.cpp:72），行数据分不出两者，念出来会误报。
   assert.equal(label.self, '这是本插件，请在宿主管理页操作');
   assert.equal(label.busy, '依赖阻塞');
 });
@@ -889,8 +901,15 @@ test('plugin QML stays on QtQuick.Controls.Basic like the host deployment', asyn
   // 宿主发布包只部署 Basic 样式（连同 Overlay），基础 QtQuick.Controls 插件不随包分发。
   const directory = new URL('../plugins/miaomiao-tools/qml/', import.meta.url);
   const names = (await readdir(directory)).filter((name) => name.endsWith('.qml'));
-  assert.ok(names.includes('MvQualityInjector.qml'));
-  assert.ok(names.includes('QuickSwitchDialog.qml'));
+  // 整表相等：增删文件必须在这里显式改期望，后面按名读文件的用例才不会以 ENOENT 崩掉。
+  assert.deepEqual(names.sort(), [
+    'MvQualityInjector.qml',
+    'MvQualityRow.qml',
+    'QuickSwitchDialog.qml',
+    'QuickToBottom.qml',
+    'Settings.qml',
+    'SpeedRun.qml',
+  ]);
   let checked = 0;
   for (const name of names) {
     const source = await readFile(new URL(name, directory), 'utf8');
@@ -901,7 +920,8 @@ test('plugin QML stays on QtQuick.Controls.Basic like the host deployment', asyn
       checked += 1;
     }
   }
-  assert.ok(checked > 0);
+  // 用确切条数而不是 checked > 0：后者在全部 Controls import 被删掉时仍然绿。
+  assert.equal(checked, 3, '依赖 Controls 的三个文件（注入器/弹窗/设置页）应各有一条 Basic import');
 });
 
 test('quick-switch dialog body renders published rows and toggles by command', async () => {
@@ -993,6 +1013,7 @@ test('manifest declares the host capabilities the quick-switch entry needs', asy
     ['ui.toast', 'ctx.toast.info / success / warning'],
     ['ui.parts', 'ctx.ui.parts.observeChanges / contribute'],
     ['ui.parts.changes', 'ctx.ui.parts.observeChanges 的变化组参数'],
+    ['ui.parts.scrollPosition', 'qml/QuickToBottom.qml 的 part.scrollPosition/scrollAtBottom'],
     ['ui.composition', 'ctx.ui.parts.contribute'],
     ['ui.titlebar', 'ctx.ui.registerTitlebarActionDefinition'],
     ['ui.dialogs', 'ctx.ui.showDialog'],
@@ -1013,19 +1034,59 @@ test('manifest declares the host capabilities the quick-switch entry needs', asy
 // ── 宿主 0.1.16 移除了全量监听接口（docs/plugin-change-notifications.md）──
 // 这些调用在 0.1.16 上要么 undefined 报错、要么静默不再触发，必须钉住。
 
-test('entry.ts 不用 0.1.16 已移除的监听接口', async () => {
-  const source = await readFile(
+test('插件源码不用 0.1.16 已移除的监听接口', async () => {
+  const entry = await readFile(
     new URL('../plugins/miaomiao-tools/src/entry.ts', import.meta.url),
     'utf8',
   );
-  assert.match(source, /ctx\.ui\.parts\.observeChanges\(/, '单击播放应改用 observeChanges');
-  for (const removed of [
-    /ctx\.ui\.parts\.observe\(/,
-    /ctx\.onPlayerChanged\(/,
-    /ctx\.player\.changed\b/,
-    /ctx\.player\.eventOccurred\b/,
-  ]) {
-    assert.doesNotMatch(source, removed, `0.1.16 已移除 ${removed}`);
+  assert.match(entry, /ctx\.ui\.parts\.observeChanges\(/, '单击播放应改用 observeChanges');
+  const scanned = [
+    ...(await readdir(new URL('../plugins/miaomiao-tools/src/', import.meta.url))).map((name) => [
+      'src/' + name,
+      `../plugins/miaomiao-tools/src/${name}`,
+    ]),
+    ...(await readdir(new URL('../plugins/miaomiao-tools/qml/', import.meta.url))).map((name) => [
+      'qml/' + name,
+      `../plugins/miaomiao-tools/qml/${name}`,
+    ]),
+  ];
+  assert.ok(scanned.length >= 9, '扫描文件数骤降，路径可能写错');
+  // 迁移表按「对象 + 信号」删除（docs/plugin-change-notifications.md:7-15），不是按信号名：
+  // 弹窗、配置、读模型各自的 changed 仍然有效，EchoUiPartRef.eventOccurred 也还在（index.d.ts:2710）。
+  const removed = [
+    // QML 侧接收者是 plugin.ui.parts，所以只锚定 ui.parts.observe。
+    /\bui\.parts\.observe\(/,
+    /ctx\.onPlayerChanged\b/,
+    /\bplayer\.changed\b/,
+    /\bplayer\.eventOccurred\b/,
+    /\bpage\.changed\b/,
+    /\bpart\.changed\b/,
+  ];
+  const legacy = [
+    ['ctx.ui.parts.observe("x", {}, cb, true);', 0],
+    ['plugin.ui.parts.observe("x", {}, cb, true);', 0],
+    ['ctx.onPlayerChanged(cb);', 1],
+    ['ctx.player.changed.connect(cb);', 2],
+    ['ctx.player.eventOccurred.connect(cb);', 3],
+    ['page.changed.connect(cb);', 4],
+    ['part.changed.connect(cb);', 5],
+  ];
+  for (const [snippet, index] of legacy)
+    assert.match(snippet, removed[index], `旧写法不再被抓到：${snippet}`);
+  for (const kept of [
+    'dialog.changed.connect(cb);',
+    'climax.changed.connect(cb);',
+    'part.eventOccurred.connect(cb);',
+    "if (event.type === 'changed') refresh();",
+  ])
+    for (const pattern of removed)
+      assert.doesNotMatch(kept, pattern, `0.1.16 仍支持的写法被误禁：${kept}`);
+  for (const [label, url] of scanned) {
+    if (!/\.(ts|qml)$/.test(label)) continue;
+    const source = await readFile(new URL(url, import.meta.url), 'utf8');
+    for (const pattern of removed) {
+      assert.doesNotMatch(source, pattern, `0.1.16 已移除 ${pattern}，${label} 仍在用`);
+    }
   }
 });
 
@@ -1078,6 +1139,123 @@ test('页面/部件面的贡献项保持宿主配色，不被误绑 Theme.floati
   );
   // 与宿主「回到顶部」同款按钮，透传宿主按钮自身的 colors。
   assert.doesNotMatch(quickToBottom, /colors:\s*Theme\.floating/);
+});
+
+// ── 滚动热路径与注入行生命周期 ──
+// 宿主 0.1.16 给 scroll.container 加了直读属性：EchoUiPartRegistration::setState() 每帧
+// 发 stateChanged，而 EchoUiPartRef::state() 每次都把整包状态表重编成 JSON（64 KiB 预算，
+// 超预算会裁键）。scrollPosition/scrollAtBottom 走 C++ 侧的值变更通知，数据同源。
+
+test('QuickToBottom 走宿主直读滚动属性，不在每帧重编整包 state', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/QuickToBottom.qml', import.meta.url),
+    'utf8',
+  );
+  assert.match(
+    source,
+    /readonly property real position: part\.scrollPosition/,
+    '滚动位置应直读 part.scrollPosition（docs/plugin-change-notifications.md 的推荐式）',
+  );
+  assert.match(
+    source,
+    /readonly property bool atBottom: part\.scrollAtBottom/,
+    '到底状态应直读 part.scrollAtBottom',
+  );
+  assert.doesNotMatch(source, /part\.state\./, 'part.state.* 每次求值都整包重编 JSON');
+});
+
+test('MV 注入行记账到注入器，销毁不再只依赖 Overlay 附着属性', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/MvQualityInjector.qml', import.meta.url),
+    'utf8',
+  );
+  // 行是宿主弹层 contentItem 的子项，不是注入器的子项：注入器随贡献项销毁时，
+  // 行还活在开着的弹层里，它的 plugin 指向正在退役的 presentation 上下文。
+  assert.match(
+    source,
+    /property Item createdRow: null/,
+    '创建的行必须记账；用 Item 类型属性才能在宿主析构行时自动置空',
+  );
+  assert.match(
+    source,
+    /owner\.createdRow = created/,
+    'createObject 的返回值要写回记账属性，否则销毁期找不回这一行',
+  );
+  const remove = source.slice(source.indexOf('function removeRow'));
+  assert.doesNotMatch(
+    remove,
+    /const row = owner\.createdRow;[\s\S]*?return;[\s\S]*?owner\.findMvRow\(overlay/,
+    '销毁记账的行之后仍要扫一次 Overlay：另一处注入实例创建的行本实例记不到',
+  );
+
+  // removeRow 真跑一遍（findMvRow 用文件里抽出来的同一个实现）。
+  const owner = {};
+  Object.assign(
+    owner,
+    new Function(
+      'owner',
+      ['findMvRow', 'removeRow'].map((name) => qmlFunction(source, name)).join('\n;\n') +
+        '\nreturn { findMvRow, removeRow };',
+    )(owner),
+  );
+  const fakeRow = () => {
+    const row = { objectName: 'miaomiaoMvQualityRow', destroyed: 0 };
+    row.destroy = () => {
+      row.destroyed += 1;
+    };
+    return row;
+  };
+  const overlayOf = (...rows) => ({ objectName: 'overlayRoot', children: rows });
+  const fakeNamed = (name) => {
+    const row = { objectName: name, destroyed: 0 };
+    row.destroy = () => {
+      row.destroyed += 1;
+    };
+    return row;
+  };
+
+  // 记账路径：Overlay 附着属性取不到（贡献项正在销毁）也必须销毁行，并先清掉记账。
+  const trackedOnly = fakeRow();
+  owner.overlayItem = null;
+  owner.createdRow = trackedOnly;
+  owner.removeRow();
+  assert.equal(trackedOnly.destroyed, 1, '没有 Overlay 可扫时记账路径仍要销毁行');
+  assert.equal(owner.createdRow, null, '取出记账后立刻清空，别让下一次销毁重复引用');
+
+  // 扫到同一个对象：destroy 是延迟生效的，不能被记一遍再毁一遍。
+  const same = fakeRow();
+  owner.overlayItem = overlayOf(same);
+  owner.createdRow = same;
+  owner.removeRow();
+  assert.equal(same.destroyed, 1, '同一行不得重复 destroy');
+
+  // 另一处实例创建的行（播放页与主窗口背景各挂一份注入器）：本实例记不到，靠扫描收走。
+  const mine = fakeRow();
+  const orphan = fakeRow();
+  owner.overlayItem = overlayOf(orphan);
+  owner.createdRow = mine;
+  owner.removeRow();
+  assert.equal(mine.destroyed, 1);
+  assert.equal(orphan.destroyed, 1, '未记账的残留行也要被扫出来销毁');
+
+  // 树里只有宿主的音质行、且本实例没记账：什么都不该销毁。
+  const decoy = fakeNamed('playbackOptionRow-flac');
+  owner.overlayItem = overlayOf(decoy);
+  owner.createdRow = null;
+  owner.removeRow();
+  assert.equal(decoy.destroyed, 0, '不得误销毁宿主的音质行');
+});
+
+test('MV 注入器的两个树遍历共用同一深度上限且留足余量', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/MvQualityInjector.qml', import.meta.url),
+    'utf8',
+  );
+  const caps = [...source.matchAll(/\|\|\s*depth > (\d+)/g)].map((m) => Number(m[1]));
+  assert.equal(caps.length, 2, 'findQualityAnchor 与 findMvRow 都应有深度上限');
+  assert.equal(new Set(caps).size, 1, '两个遍历的深度上限必须相等，否则锚点找得到而行找不到');
+  // 宿主 0.1.16 的真实链路深度是 5（Overlay → popup item → Flickable → contentItem → ColumnLayout → 音质行）。
+  assert.ok(Math.min(...caps) >= 8, `深度上限 ${caps} 对宿主再加一层包装没有余量`);
 });
 
 // ── 行同步的真行为锁：把 QML 里的 applyRows 抽出来在 Node 里跑 ──
@@ -1170,14 +1348,21 @@ test('applyRows 就地同步 ListModel：收敛、最小增删、行对象身份
   assert.equal(middle.identity('a'), middleA);
 
   // 置换叠加缩容 [C,A,B] → [A,B]：仍然逐位收敛，增删与行数同阶。
-  // 这里刻意不断言行对象身份：长度变化时先定位插入再尾删，被保留 installId 的行也可能以新对象
-  // 重建（真机表现为那一行的委托重建）。若将来改用 move() 复用行对象，本用例照样通过。
+  // 现状是「定位插入 + 尾删」，长度变化时被保留 installId 的行也可能以新对象重建（真机表现为
+  // 那一行的委托重建），所以这里不断言行身份。move() 是合法退路，桩已实现它，先钉住「没在用」。
   const composite = fakeListModel();
   applyRows(composite, [published('c'), published('a'), published('b')]);
   const compositeInserts = composite.calls('insert').length;
   applyRows(composite, [published('a'), published('b')]);
   assert.deepEqual(composite.ids(), ['a', 'b'], '置换叠加缩容必须收敛到发布顺序');
   assert.equal(composite.calls('clear').length, 0, '整表清空会重建全部委托');
+  // 与其留一条永远走不到的条件断言，不如把前提钉住：真改成 move() 复用行对象时这条先红，
+  // 届时再补「move 后行对象身份不变」的断言。
+  assert.equal(
+    composite.calls('move').length,
+    0,
+    'applyRows 目前不使用 move()，身份检查不能挂在永假分支上',
+  );
   assert.ok(
     composite.calls('insert').length - compositeInserts <= 2 &&
       composite.calls('remove').length <= 3,
@@ -1198,4 +1383,212 @@ test('applyRows 就地同步 ListModel：收敛、最小增删、行对象身份
   assert.doesNotThrow(() => applyRows(empty, null));
   assert.deepEqual(empty.ids(), []);
   assert.equal(empty.ops.length, 0, '空发布不得对空模型发出增删');
+});
+
+// ── 跨文件契约：ui.state 的键、设置面板的覆盖面 ──
+
+// ui.state 在各文件里的别名（published / settings / s）。QuickSwitchDialog 的 applyRows 里
+// 有个同名的局部数组变量，只会命中数组成员，故用一张成员表排除，而不是按行号硬编码。
+const STATE_ALIAS = /\b(?:published|settings|s)\.([A-Za-z]\w*)/g;
+const ARRAY_MEMBERS = new Set(['length', 'map', 'filter', 'forEach', 'indexOf', 'join', 'push']);
+
+test('QML 读取的 ui.state 键都由 statePayload 发布', async () => {
+  const entry = await readFile(
+    new URL('../plugins/miaomiao-tools/src/entry.ts', import.meta.url),
+    'utf8',
+  );
+  const body = /function statePayload[\s\S]*?return \{([\s\S]*?)\n  \};/.exec(entry);
+  assert.ok(body, '找不到 statePayload 的返回对象，本测试的抽取方式需要更新');
+  // 设置项经 ...clone(desired) 展开，其余键逐个写出。只认返回对象的顶层键：值被折成多行时，
+  // 嵌套行里的 `foo:` 不是发布的键，否则这个提取会被排版变化带偏。
+  const explicit = new Set();
+  let depth = 0;
+  for (const line of body[1].split('\n')) {
+    const atTop = depth === 0;
+    for (const ch of line) {
+      if (ch === '{' || ch === '[' || ch === '(') depth += 1;
+      else if (ch === '}' || ch === ']' || ch === ')') depth -= 1;
+    }
+    assert.ok(depth >= 0, `statePayload 提取在行「${line.trim()}」处括号失衡，抽取方式需要更新`);
+    const match = atTop ? /^\s*([A-Za-z]\w*)\s*(?::|,)/.exec(line) : null;
+    if (match) explicit.add(match[1]);
+  }
+  assert.equal(depth, 0, 'statePayload 返回对象的括号没配平');
+  const published = new Set([...Object.keys(DEFAULT_SETTINGS), ...explicit]);
+
+  const consumed = new Set();
+  const qmlSources = new Map();
+  const files = await readdir(new URL('../plugins/miaomiao-tools/qml/', import.meta.url));
+  for (const name of files) {
+    if (!name.endsWith('.qml')) continue;
+    qmlSources.set(
+      name,
+      await readFile(new URL('../plugins/miaomiao-tools/qml/' + name, import.meta.url), 'utf8'),
+    );
+  }
+  for (const source of qmlSources.values())
+    for (const match of source.matchAll(STATE_ALIAS))
+      if (!ARRAY_MEMBERS.has(match[1])) consumed.add(match[1]);
+
+  // 别名逃逸闸：STATE_ALIAS 只认 published/settings/s。换别名或就地取值会让键悄悄逃出校验，
+  // 所以要求每个 ui.state 绑定的属性名都在白名单里，且没有就地读 ui.state.<key> 的代码。
+  const ALIASES = new Set(['published', 'settings', 's']);
+  const bound = [];
+  for (const [name, source] of qmlSources) {
+    for (const match of source.matchAll(/property\s+\w+\s+(\w+)\s*:[^\n]*\bui\.state\b/g))
+      bound.push([name, match[1]]);
+    const code = source
+      .split('\n')
+      .filter((line) => !/^\s*\/\//.test(line))
+      .join('\n');
+    assert.deepEqual(
+      [...code.matchAll(/\bui\.state\s*\.\s*[A-Za-z]/g)].map((match) => match[0]),
+      [],
+      `${name} 里就地读 ui.state.<key>：绕过别名后这个键不再受本测试保护`,
+    );
+  }
+  assert.ok(bound.length >= 6, `只找到 ${bound.length} 处 ui.state 绑定，写法变了需要更新本测试`);
+  assert.deepEqual(
+    bound.filter(([, alias]) => !ALIASES.has(alias)),
+    [],
+    '新增了别名：不加进 STATE_ALIAS，键校验就会漏扫整个文件',
+  );
+
+  assert.ok(consumed.size >= 12, `只扫到 ${consumed.size} 个 ui.state 键，别名或写法变了`);
+  assert.deepEqual(
+    [...consumed].filter((key) => !published.has(key)).sort(),
+    [],
+    'QML 读了 entry.ts 不发布的键：宿主端拿到 undefined，功能静默失效',
+  );
+  assert.deepEqual(
+    [...explicit].filter((key) => !consumed.has(key)).sort(),
+    [],
+    'statePayload 发布了没有 QML 读的键：多半是改名只改了一半',
+  );
+});
+
+test('设置面板读取并写回 DEFAULT_SETTINGS 的每个键，且不写别的键', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/Settings.qml', import.meta.url),
+    'utf8',
+  );
+  const keys = Object.keys(DEFAULT_SETTINGS);
+  assert.deepEqual(
+    keys.filter((key) => !new RegExp(`\\bs\\.${key}\\b`).test(source)),
+    [],
+    '新增设置项必须让面板读得到初值，否则开关永远显示默认状态',
+  );
+  const written = new Set();
+  // 允许换行与缩进：只锁「patch 命令的对象顶层键」，不锁某一特定排版。
+  for (const match of source.matchAll(/miaomiao\.patch",\s*\{\s*([A-Za-z]\w*):/g))
+    written.add(match[1]);
+  assert.deepEqual(
+    [...written].sort(),
+    [...keys].sort(),
+    '面板写回的键必须与持久化模型一致：多写会被 normalizeSettings 丢掉，少写等于改了不保存',
+  );
+});
+
+// ── 把注入器与滚动部件的 QML 函数抽出来在 Node 里真跑 ──
+
+test('MV 注入器的锚点与行匹配在宿主弹层形状上真跑一遍', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/MvQualityInjector.qml', import.meta.url),
+    'utf8',
+  );
+  const owner = {};
+  Object.assign(
+    owner,
+    new Function(
+      'owner',
+      ['isQualityRow', 'findQualityAnchor', 'findMvRow']
+        .map((name) => qmlFunction(source, name))
+        .join('\n;\n') + '\nreturn { isQualityRow, findQualityAnchor, findMvRow };',
+    )(owner),
+  );
+
+  const keys = [
+    'standard',
+    'higher',
+    'flac',
+    'hi_res',
+    'viper_tape',
+    'viper_clear',
+    'viper_atmos',
+    // 宿主有云盘音源时在队首插一行「云盘文件」（PlaybackService::qualities()）。
+    'cloud',
+  ];
+  for (const key of keys)
+    assert.equal(owner.isQualityRow(`playbackOptionRow-${key}`), true, `${key} 应当是锚点`);
+  for (const name of [
+    'playbackOptionRow-',
+    // 播放模式行复用同一前缀，后缀是 0..3 的数字。
+    'playbackOptionRow-0',
+    'playbackOptionRow-3',
+    'playbackOptionRow-automatic',
+    'miaomiaoMvQualityRow',
+    'nope-playbackOptionRow-flac',
+  ])
+    assert.equal(owner.isQualityRow(name), false, `${name} 不应当是锚点`);
+
+  const item = (objectName, ...children) => {
+    const node = { objectName, children, parent: null };
+    for (const child of children) child.parent = node;
+    return node;
+  };
+  const layout = item(
+    'qualityLayout',
+    item('playbackOptionRow-standard'),
+    item('playbackOptionRow-cloud'),
+    item('playbackOptionRow-1'),
+    item('miaomiaoMvQualityRow'),
+  );
+  // 宿主 0.1.16 的真实链路：Overlay → popup item → Flickable → contentItem → ColumnLayout → 行。
+  const overlay = item('', item('', item('', item('content', layout))));
+  const anchor = owner.findQualityAnchor(overlay, 0);
+  assert.ok(anchor, '五层包装的音质行必须能找到');
+  assert.equal(anchor.objectName, 'playbackOptionRow-standard');
+  assert.equal(anchor.parent, layout, '注入位置是音质行的父项（内容 ColumnLayout）');
+  assert.equal(owner.findMvRow(layout, 0).objectName, 'miaomiaoMvQualityRow');
+  assert.equal(owner.findQualityAnchor(null, 0), null);
+  assert.equal(owner.findMvRow(undefined, 0), null);
+
+  // 两个遍历的深度上限必须同点失效，否则会出现「锚点找得到、去重的行找不到」而重复注入。
+  // 边界从源码解析，别写死数字：把上限调大是纯加余量，不该把这条变成误报。
+  const caps = [...source.matchAll(/\|\|\s*depth > (\d+)/g)].map((match) => Number(match[1]));
+  assert.equal(caps.length, 2, '两个遍历都该有深度上限，解析方式需要更新');
+  const cap = caps[0];
+  const wrap = (depth, leaf) => {
+    let node = leaf;
+    for (let index = 0; index < depth; index += 1) node = item(`wrapper-${index}`, node);
+    return node;
+  };
+  const qualityRow = item('playbackOptionRow-flac');
+  const mvRow = item('miaomiaoMvQualityRow');
+  assert.ok(owner.findQualityAnchor(wrap(cap, qualityRow), 0), '上限内仍要能找到');
+  assert.ok(owner.findMvRow(wrap(cap, mvRow), 0), '上限内仍要能找到');
+  assert.equal(owner.findQualityAnchor(wrap(cap + 1, qualityRow), 0), null, '超过上限必须停止递归');
+  assert.equal(owner.findMvRow(wrap(cap + 1, mvRow), 0), null, '超过上限必须停止递归');
+});
+
+test('快速到底只向宿主部件发 bottom，部件失效或按钮未渲染时都不发', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/QuickToBottom.qml', import.meta.url),
+    'utf8',
+  );
+  const calls = [];
+  const part = { valid: true, invoke: (name) => calls.push(name) };
+  const scrollToBottom = new Function(
+    'part',
+    qmlFunction(source, 'scrollToBottom') + '\nreturn scrollToBottom;',
+  )(part);
+  scrollToBottom();
+  assert.deepEqual(calls, ['bottom'], '宿主滚动容器的动作名是 bottom');
+  part.valid = false;
+  scrollToBottom();
+  assert.deepEqual(calls, ['bottom'], '部件失效时不得 invoke');
+  // 阈值与显隐条件：与宿主「回到顶部」同款 300px，且到底之后不再显示。
+  assert.match(source, /property real threshold: 300/);
+  assert.match(source, /position > threshold && !atBottom/);
+  assert.match(source, /onClicked: owner\.scrollToBottom\(\)/);
 });

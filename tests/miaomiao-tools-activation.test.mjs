@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import test from 'node:test';
 import { register } from 'node:module';
 
@@ -7,6 +8,86 @@ register('./miaomiao-test-hooks.mjs', new URL('./helpers/', import.meta.url));
 const { activate, deactivate } = await import('../plugins/miaomiao-tools/src/entry.ts');
 
 const operation = (result = undefined) => ({ state: 2, result });
+
+// 宿主只认这些名字，多余的一律当成无效注册（EchoPluginUiParts.cpp:381、EchoUiPartRegistry.cpp:644）。
+// 观察组清单与宿主一一对应：EchoPluginUiParts.cpp:381-392 的字符串比较链 + 'event'。
+const PART_CHANGE_GROUPS = [
+  'event',
+  'state',
+  'scrollPosition',
+  'scrollAtBottom',
+  'modelContext',
+  'geometry',
+  'localSize',
+  'visible',
+  'visuals',
+  'palette',
+  'structure',
+];
+// 选择器校验照抄宿主 EchoUiPartRegistry::validSelector()（EchoUiPartRegistry.cpp:614-661）：
+// 光有键名白名单不够——标量必须是字符串、`*` 只允许出现在 role、state/parentOf/ancestor
+// 各有形状限制，而且 observeChanges 与 contribute 走的是同一个校验（:607）。
+const SELECTOR_SCALAR_KEYS = [
+  'id',
+  'role',
+  'key',
+  'surface',
+  'window',
+  'parentId',
+  'owner',
+  'address',
+  'scope',
+  'resourceKey',
+];
+
+function validSelector(selector, depth = 0) {
+  if (!selector || typeof selector !== 'object' || Array.isArray(selector)) return false;
+  if (depth > 8) return false;
+  for (const [key, value] of Object.entries(selector)) {
+    if (key === 'state') {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+      const fields = Object.entries(value);
+      if (fields.length > 32) return false;
+      for (const [name, field] of fields) {
+        if (!name || name.length > 128) return false;
+        if (!['boolean', 'number', 'string'].includes(typeof field)) return false;
+        if (typeof field === 'number' && !Number.isFinite(field)) return false;
+        if (typeof field === 'string' && field.length > 1024) return false;
+      }
+      continue;
+    }
+    if (key === 'parentOf' || key === 'ancestor') {
+      if (!validSelector(value, depth + 1)) return false;
+      continue;
+    }
+    if (!SELECTOR_SCALAR_KEYS.includes(key)) return false;
+    if (typeof value !== 'string') return false;
+    if (value.length > (key === 'address' || key === 'scope' ? 8192 : 1024)) return false;
+    if (key !== 'role' && value.includes('*')) return false;
+    if (
+      key === 'role' &&
+      value.includes('*') &&
+      value !== '*' &&
+      (!value.endsWith('.*') || value.split('*').length !== 2)
+    )
+      return false;
+  }
+  return true;
+}
+// packages/sdk/index.d.ts:344 的 PlaybackEvent。
+const PLAYER_EVENTS = [
+  'climaxchange',
+  'favoritechange',
+  'trackchange',
+  'statechange',
+  'play',
+  'pause',
+  'ended',
+  'seek',
+  'error',
+  'timeupdate',
+  'clock',
+];
 
 function makeSignal() {
   const listeners = new Set();
@@ -26,7 +107,16 @@ function makeSignal() {
   };
 }
 
+// 宿主对注册 id 有字符集与长度限制，不合规直接 nullptr（EchoPluginContext.cpp:209）。
+// 桩里每个 key 都是「kind:id」，冒号是桩自己的前缀，校验冒号之后的真实 id。
+const REGISTRATION_ID = /^[a-zA-Z0-9_.-]{1,128}$/;
+
 function makeRegistration(key, activeRegistrationIds = null) {
+  const id = String(key).slice(String(key).indexOf(':') + 1);
+  if (!REGISTRATION_ID.test(id)) return null;
+  // 与宿主有意不同：宿主对重复 id 是「后一个顶掉前一个」（EchoPluginContext.cpp:220-230 先插入新租约
+  // 再 dispose 旧的），桩把两个都留在 activeRegistrationIds 里，于是重复注册在测试里比真机更容易被发现。
+  // 别把它改成宿主行为——syncSlot 的去重就是靠这条偏严的闸守住的。
   const handle = {
     key,
     revision: '1',
@@ -54,6 +144,7 @@ async function makeHarness(stored = {}, options = {}) {
   const titlebarActions = [];
   const dialogRequests = [];
   const dialogHandles = [];
+  const settingsRequests = [];
   const quickObservers = [];
   const quickWrites = [];
   const disposers = [];
@@ -74,12 +165,14 @@ async function makeHarness(stored = {}, options = {}) {
       if (observer.handle.active) observer.callback(quickRows.map((entry) => ({ ...entry })));
   };
 
-  const makeDialogHandle = () => {
+  const makeDialogHandle = (request = {}) => {
     const handle = {
       active: true,
-      loading: false,
+      // 宿主的 loading 初值取自 showDialog 的入参（EchoPluginDialog.cpp:29），正文默认未就绪；
+      // 桩写死 false/true 会让「插件清除 loading」那条断言变成恒真。
+      loading: request.loading === true,
       errorMessage: '',
-      contentReady: true,
+      contentReady: false,
       changed: makeSignal(),
       closed: makeSignal(),
       close() {
@@ -120,14 +213,18 @@ async function makeHarness(stored = {}, options = {}) {
       positionMs: 0,
       climax: { count: 0, row: () => ({}) },
       on(id, event, callback, immediate) {
+        // 宿主对不认识的事件名直接返回 nullptr，且不留下任何注册（EchoPluginPlayer.cpp:574）。
+        if (!PLAYER_EVENTS.includes(event)) return null;
+        // id 不合规同样是「没建注册」，桩不能先记账再给空句柄，否则留下影子注册。
         const handle = makeRegistration('player:' + id, activeRegistrationIds);
-        const registration = { id, event, callback, immediate, handle };
-        playerRegistrations.push(registration);
+        if (!handle) return null;
+        playerRegistrations.push({ id, event, callback, immediate, handle });
         return handle;
       },
       audioSource: {
         registerResolver(id, definition) {
           const handle = makeRegistration('audio:' + id, activeRegistrationIds);
+          if (!handle) return null;
           const registration = { id, definition, handle };
           audioSourceRegistrations.push(registration);
           return handle;
@@ -137,27 +234,30 @@ async function makeHarness(stored = {}, options = {}) {
       queue: {
         row: (index) => queueRows[index] ?? null,
       },
-      async playIndex(index) {
+      // 契约里这些方法同步返回 EchoPluginOperation（packages/sdk/index.d.ts:1412-1421），
+      // 写成 async 会把 operation 再包一层 Promise，awaitOperation 当场判它无效并抛错，
+      // 于是「stop 之后再接 play」这类链式续体在测试里永远走不到。
+      playIndex(index) {
         playerActions.push('playIndex');
         playerCalls.push({ name: 'playIndex', index });
         return operation();
       },
-      async control(action) {
+      control(action) {
         playerActions.push('control:' + action);
         playerCalls.push({ name: 'control', action });
         return operation();
       },
-      async play() {
+      play() {
         playerActions.push('play');
         playerCalls.push({ name: 'play' });
         return operation();
       },
-      async next() {
+      next() {
         playerActions.push('next');
         playerCalls.push({ name: 'next' });
         return operation();
       },
-      async seek(position) {
+      seek(position) {
         playerActions.push('seek');
         playerCalls.push({ name: 'seek', position });
         return operation();
@@ -218,12 +318,19 @@ async function makeHarness(stored = {}, options = {}) {
       setState(value) {
         this.state = value;
       },
-      registerSettings() {
+      registerSettings(component) {
+        settingsRequests.push(component);
         if (options.failSettings) throw new Error('无法注册设置面板');
+        // 桩比宿主严：宿主只在路径为空或不以 .qml 结尾时返回 nullptr（EchoPluginUi.cpp:155-159），
+        // 拼错但仍是 .qml 的名字照样拿到租约，真机表现为设置页空白。这里额外查文件是否存在，
+        // 是为了让改名类回归在测试里就失败，而不是绿到运行期。
+        if (!existsSync(new URL('../plugins/miaomiao-tools/' + String(component), import.meta.url)))
+          return null;
         return makeRegistration('settings', activeRegistrationIds);
       },
       registerTitlebarActionDefinition(id, definition) {
         const handle = makeRegistration('titlebar:' + id, activeRegistrationIds);
+        if (!handle) return null;
         titlebarActions.push({ id, definition, handle });
         return Object.assign(handle, {
           revision: '1',
@@ -247,7 +354,7 @@ async function makeHarness(stored = {}, options = {}) {
             completed: makeSignal(),
           };
         }
-        const handle = makeDialogHandle();
+        const handle = makeDialogHandle(options);
         if (dialogOutcome.kind === 'defer') {
           const pending = { state: 0, result: null, completed: makeSignal() };
           dialogOutcome.resolve = () => {
@@ -263,13 +370,23 @@ async function makeHarness(stored = {}, options = {}) {
       parts: {
         errorMessage: '',
         contribute(id, selector, definition) {
+          // 贡献项的选择器同样过 validSelector（EchoPluginUiParts.cpp:607）：
+          // 桩不校验的话，拼错的键在测试里照样注册成功，真机上直接空手而归。
+          if (!validSelector(selector ?? {})) return null;
           const handle = makeRegistration('contribution:' + id, activeRegistrationIds);
+          if (!handle) return null;
           const contribution = { id, selector, definition, handle };
           contributions.push(contribution);
           return handle;
         },
         observeChanges(id, selector, changes, callback, immediate) {
+          // 宿主对不认识的观察组与不合规的选择器是直接返回 nullptr 并记一条 error
+          // （EchoPluginUiParts.cpp:400、EchoUiPartRegistry.cpp:614）：桩无条件答应的话，
+          // 拼错的注册能一路绿到运行期；照宿主返回 null，注册链就按真实后果失败。
+          for (const group of changes) if (!PART_CHANGE_GROUPS.includes(group)) return null;
+          if (!validSelector(selector ?? {})) return null;
           const handle = makeRegistration('parts:' + id, activeRegistrationIds);
+          if (!handle) return null;
           const registration = { id, selector, changes, callback, immediate, handle };
           partsObservations.push(registration);
           return handle;
@@ -351,6 +468,7 @@ async function makeHarness(stored = {}, options = {}) {
     titlebarActions,
     dialogRequests,
     dialogHandles,
+    settingsRequests,
     quickObservers,
     quickWrites,
     activeTitlebar(id) {
@@ -487,8 +605,10 @@ test('singleClick conditionally registers, deduplicates, filters events, release
   const staleHandle = singleClick.handle;
   await h.patch({ singleClick: false });
   assert.equal(staleHandle.active, false);
-  staleCallback(activated(activatedPart({ id: 'stale-old' }).part));
-  assert.deepEqual(invocations, ['play']);
+  // 断言必须看被投递的那个 part：回调只会 invoke 事件里带的对象，盯旧对象的数组恒真。
+  const staleHit = activatedPart({ id: 'stale-old' });
+  staleCallback(activated(staleHit.part));
+  assert.deepEqual(staleHit.invocations, [], 'disposed registration cannot fire');
 
   await h.patch({ singleClick: true });
   const current = h.partsObservations.find(
@@ -496,8 +616,13 @@ test('singleClick conditionally registers, deduplicates, filters events, release
   );
   assert.ok(current);
   assert.notEqual(current.callback, staleCallback);
-  staleCallback(activated(activatedPart({ id: 'stale-old-2' }).part));
-  assert.deepEqual(invocations, ['play'], 'old registration cannot fire after re-enable');
+  const staleAfterReenable = activatedPart({ id: 'stale-old-2' });
+  staleCallback(activated(staleAfterReenable.part));
+  assert.deepEqual(
+    staleAfterReenable.invocations,
+    [],
+    'old registration cannot fire after re-enable',
+  );
 
   const fresh = activatedPart({ id: 'song-row-recreated', key: 'song.row' });
   current.callback(activated(fresh.part));
@@ -506,7 +631,9 @@ test('singleClick conditionally registers, deduplicates, filters events, release
   // Feature checks remain in addition to disposal.
   await h.patch({ singleClick: false });
   const disabled = h.partsObservations.at(-1);
-  disabled.callback(activated(activatedPart({ id: 'x' }).part));
+  const disabledHit = activatedPart({ id: 'x' });
+  disabled.callback(activated(disabledHit.part));
+  assert.deepEqual(disabledHit.invocations, [], 'feature-off callback stays inert');
 });
 
 test('singleClick feature-off duplicate + validity checks are retained', async (t) => {
@@ -518,10 +645,31 @@ test('singleClick feature-off duplicate + validity checks are retained', async (
   registration.callback(activated(part));
   assert.deepEqual(invocations, ['play']);
 
+  // 部件失效或不可见时不 invoke：宿主把行回收后事件仍可能迟到。
+  const broken = activatedPart({ id: 'song-row-invalid', valid: false });
+  registration.callback(activated(broken.part));
+  assert.deepEqual(broken.invocations, [], 'invalid part must not be invoked');
+  const hidden = activatedPart({ id: 'song-row-hidden', visible: false });
+  registration.callback(activated(hidden.part));
+  assert.deepEqual(hidden.invocations, [], 'invisible part must not be invoked');
+
+  await h.patch({ singleClick: true });
+  assert.equal(
+    h.partsObservations.filter(
+      (entry) => entry.id === 'single-click' && entry.handle && entry.handle.active,
+    ).length,
+    1,
+    '重复开启不得叠加第二个观察器',
+  );
+
   await h.patch({ singleClick: false });
-  // Restore a still-queued callback object; it must check both epoch and feature.
-  registration.callback(activated(activatedPart({ id: 'other' }).part));
-  assert.deepEqual(invocations, ['play']);
+  // 迟到的回调必须被挡住。真正承重的是 epoch：关开关时 syncSlot 走 disposeSlot，先自增 epoch
+  // 再 dispose（entry.ts:147），回调里的 `token !== epoch` 判定当场生效；`!desired.singleClick`
+  // 是同一次判定里的第二道门，覆盖「还没走到 dispose」的窗口。
+  // 断言必须落在这一轮新送达的部件上——上一轮的 invocations 早已不再增长，拿它断言等于没断。
+  const staleHit = activatedPart({ id: 'other' });
+  registration.callback(activated(staleHit.part));
+  assert.deepEqual(staleHit.invocations, [], 'feature-off callback stays inert');
 });
 
 test('quickToBottom conditionally contributes + disposes without affecting other insertions', async (t) => {
@@ -666,22 +814,39 @@ test('stale shared callbacks cannot run after feature off + re-enable', async (t
   const h = await makeHarness();
   t.after(() => h.dispose());
 
-  await h.patch({ speedrun: true, nextPreview: true, mvAudio: true });
+  h.setQueueRows([
+    { title: 'A', artistText: 'a', isCurrent: true },
+    { title: 'B', artistText: 'b' },
+  ]);
+  h.ctx.playlist.snapshot = [{ active: true, count: 2, currentIndex: 0 }];
+
+  await h.patch({ speedrun: true, nextPreview: true, mvAudio: true, completionExp: true });
   const stalePreview = h.activePlayer('miaomiao-preview', 'timeupdate').at(-1).callback;
   const staleTrack = h.activePlayer('miaomiao-track', 'trackchange').at(-1).callback;
   const staleClimax = h.activePlayer('miaomiao-climax', 'climaxchange').at(-1).callback;
   const staleEnded = h.activePlayer('miaomiao-ended', 'ended').at(-1).callback;
 
-  await h.patch({ speedrun: false, nextPreview: false, mvAudio: false });
-  await h.patch({ speedrun: true, nextPreview: true, mvAudio: true });
+  await h.patch({ speedrun: false, nextPreview: false, mvAudio: false, completionExp: false });
+  await h.patch({ speedrun: true, nextPreview: true, mvAudio: true, completionExp: true });
 
-  // Current desired flags are true; only stale registration tokens reject old queued work.
-  stalePreview(h.snapshot);
+  // 开关全部重新打开、快照落在预告窗口内：撤掉任一条令牌门，旧回调就会真的弹预告/计经验。
+  h.snapshot.positionMs = 58_000;
+  const toastsBefore = h.toasts.length;
+  const callsBefore = h.playerCalls.length;
   staleTrack(h.snapshot);
+  stalePreview(h.snapshot);
   staleClimax(h.snapshot);
-  staleEnded();
-  // Current callbacks remain callable; no need to trigger player side effects here.
-  assert.ok(h.activePlayer('miaomiao-preview', 'timeupdate').at(-1));
+  staleEnded(h.snapshot);
+  assert.equal(h.toasts.length, toastsBefore, 'stale registrations cannot toast');
+  assert.equal(h.playerCalls.length, callsBefore, 'stale registrations cannot drive playback');
+
+  // 反向对照：同一批副作用必须由当前会话的回调产生，否则上面两条只是恒真。
+  h.latestPlayer('miaomiao-track', 'trackchange').callback(h.snapshot);
+  h.latestPlayer('miaomiao-preview', 'timeupdate').callback(h.snapshot);
+  assert.ok(
+    h.toasts.length > toastsBefore,
+    'current registrations must still produce the same side effects',
+  );
 });
 
 test('initial persisted settings synchronize contributions + subscriptions after first read', async (t) => {
@@ -1401,6 +1566,12 @@ test('a stale dispose from an older session cannot freeze a freshly enabled sess
   assert.notEqual(second.commands.get('miaomiao.get')(), null);
 });
 
+test('设置面板按 qml/ 里真实存在的相对路径注册', async (t) => {
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  assert.deepEqual(h.settingsRequests, ['qml/Settings.qml']);
+});
+
 test('a failed settings registration leaves no half-initialized session behind', async (t) => {
   const h = await makeHarness({ settings: { quickToBottom: true } }, { failSettings: true });
   assert.ok(h.activateError instanceof Error, '注册失败必须抛给宿主');
@@ -1416,4 +1587,135 @@ test('a failed settings registration leaves no half-initialized session behind',
   t.after(() => next.dispose());
   await next.patch({ quickToBottom: true });
   assert.equal(next.activeContribution('quick-to-bottom').length, 1, '下一轮启用不受影响');
+});
+
+test('the MV reload replays the active queue row and only falls back to stop then play', async (t) => {
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  await h.patch({ mvAudio: true });
+
+  h.ctx.playlist.snapshot = [{ active: true, count: 3, currentIndex: 2 }];
+  h.playerCalls.length = 0;
+  h.commands.get('miaomiao.mvAudio')();
+  assert.deepEqual(
+    h.playerCalls,
+    [{ name: 'playIndex', index: 2 }],
+    '有当前队列行时只重播该行（宿主 retry 同款路径），不得停播整首歌',
+  );
+
+  // 换一首才能重新绑定：setMvAudioActive 对已绑定的曲目是空操作。
+  h.ctx.playlist.snapshot = [];
+  h.snapshot.track = { id: 'track-2', hash: 'b'.repeat(32), songId: '456' };
+  h.playerCalls.length = 0;
+  h.commands.get('miaomiao.mvAudio')();
+  // 兜底链是 then 串起来的，control('stop') 之后要等微任务才轮到 play()。
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(
+    h.playerCalls.map((call) => call.name + (call.action ?? '')),
+    ['controlstop', 'play'],
+    '取不到队列行时先停后播；顺序颠倒会直接停在未加载的状态',
+  );
+});
+
+// ── 桩自身的保真闸 ──
+// 选择器、观察组、注册 id 这三道校验是写在测试桩里的宿主规则；规则本身写歪，依赖它的断言
+// 就一起失真。下面直接对规则做正反例断言，宿主那几张表改了会先在这里红。
+
+test('harness 的选择器校验照宿主 validSelector 的正反例', () => {
+  for (const selector of [
+    {},
+    { role: 'scroll.container' },
+    { key: 'lyricOffsetAction-0', surface: 'playback' },
+    // 通配只允许出现在 role，且只能是 '*' 或单层前缀 'x.*'。
+    { role: '*' },
+    { role: 'playback.*' },
+    { id: 'x'.repeat(1024) },
+    { address: 'y'.repeat(8192) },
+    { state: { scope: 'z'.repeat(1024) } },
+    { id: 'x', state: { enabled: true, count: 3, ratio: 1.5, name: 'a' } },
+    { parentOf: { role: 'popup.*' }, ancestor: { id: 'root' } },
+  ])
+    assert.equal(validSelector(selector), true, `宿主接受却被桩拒：${JSON.stringify(selector)}`);
+
+  for (const [label, selector] of [
+    ['未知键', { type: 'song.row' }],
+    ['标量不是字符串', { id: 12 }],
+    ['非 role 键带通配', { id: 'a*b' }],
+    ['role 通配不在末尾', { role: 'playback*page' }],
+    ['role 多个通配', { role: 'a.*.*' }],
+    ['普通键超长', { id: 'x'.repeat(1025) }],
+    ['address 超长', { address: 'y'.repeat(8193) }],
+    ['state 不是 map', { state: [1, 2] }],
+    ['state 空键名', { state: { '': 1 } }],
+    ['state 非标量值', { state: { flag: { deep: 1 } } }],
+    ['state 非有限数', { state: { n: Number.NaN } }],
+    [
+      'state 超 32 项',
+      { state: Object.fromEntries(Array.from({ length: 33 }, (_, i) => ['k' + i, 1])) },
+    ],
+    ['嵌套不是 map', { parentOf: 'x' }],
+  ])
+    assert.equal(validSelector(selector), false, `宿主拒绝却被桩放行：${label}`);
+
+  // 有界递归：超过 8 层即判无效（EchoUiPartRegistry.cpp:617-619）。
+  const nest = (levels) => {
+    let node = { id: 'leaf' };
+    for (let index = 0; index < levels; index += 1) node = { ancestor: node };
+    return node;
+  };
+  assert.equal(validSelector(nest(8)), true);
+  assert.equal(validSelector(nest(9)), false, '宿主的递归深度上限是 8');
+});
+
+test('harness 的选择器与 id 规则真的挂在注册链上，且不留影子记录', async (t) => {
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+
+  assert.equal(h.ctx.ui.parts.contribute('bad-selector', { type: 'song.row' }, {}), null);
+  assert.equal(
+    h.contributions.some((entry) => entry.id === 'bad-selector'),
+    false,
+    '被拒的注册不该进列表：否则 handle 为空时 activeContribution 直接抛 TypeError',
+  );
+  assert.equal(
+    h.ctx.ui.parts.observeChanges('bad-group', { role: 'song.row' }, ['visibile'], () => {}, true),
+    null,
+  );
+  assert.equal(
+    h.partsObservations.some((entry) => entry.id === 'bad-group'),
+    false,
+  );
+  assert.equal(
+    h.ctx.ui.parts.observeChanges('bad-key', { typ: 'song.row' }, ['event'], () => {}, true),
+    null,
+  );
+  // 非法 id：宿主在 registration() 里先校验再建注册（EchoPluginContext.cpp:209）。
+  assert.equal(h.ctx.ui.parts.contribute('bad id', { role: 'song.row' }, {}), null);
+  assert.equal(
+    h.contributions.some((entry) => entry.id === 'bad id'),
+    false,
+  );
+  assert.equal(
+    h.ctx.player.on('bad id', 'trackchange', () => {}, true),
+    null,
+  );
+  assert.equal(
+    h.playerRegistrations.some((entry) => entry.id === 'bad id'),
+    false,
+  );
+  assert.equal(h.ctx.player.audioSource.registerResolver('bad id', {}), null);
+  assert.equal(
+    h.audioSourceRegistrations.some((entry) => entry.id === 'bad id'),
+    false,
+  );
+  assert.equal(h.ctx.ui.registerTitlebarActionDefinition('bad id', {}), null);
+  assert.equal(
+    h.titlebarActions.some((entry) => entry.id === 'bad id'),
+    false,
+  );
+
+  // 正例仍然成功：证明上面那些 null 不是整条链坏掉造成的。
+  assert.ok(h.ctx.ui.parts.contribute('good', { role: 'song.row' }, {}));
+  assert.ok(h.ctx.ui.parts.observeChanges('good', { role: 'song.row' }, ['event'], () => {}, true));
+  assert.ok(h.ctx.player.on('good', 'trackchange', () => {}, true));
 });

@@ -28,6 +28,7 @@
       "ui.toast",
       "ui.parts",
       "ui.parts.changes",
+      "ui.parts.scrollPosition",
       "ui.composition",
       "ui.titlebar",
       "ui.dialogs",

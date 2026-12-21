@@ -138,9 +138,17 @@ const findQueuedNext = (rows: QueueRow[], currentIndex: number): NextTrackHint |
 };
 
 /**
- * 预测普通队列的下一位，顺序对齐宿主 TrackTransitionController::nextIndex：
+ * 预测普通队列的下一位，主序与宿主 TrackTransitionController::nextIndex 一致：
  * 单曲循环直接重复当前；其次「下一首播放」插队；随机不可预测；顺序播放在末尾停止；
  * 列表循环回绕。
+ *
+ * 已知偏差（0.1.16 SDK 拿不到判定依据，无法在插件侧闭合）：
+ * - 多个「下一首播放」时宿主按入队顺序（peekNextPriority 遍历 m_next），插件按行索引顺序；
+ * - 当前曲归属发现队列时宿主强制顺序播放（TrackTransitionController.cpp:225），
+ *   插件只能读 snapshot.playMode，会多给一个回绕预告；
+ * - 宿主会跳过不可播放行（playable()），行角色没暴露该字段；
+ * - 宿主用「最后一个同 id 行」当 current，插件用 playlist.snapshot.currentIndex；
+ * - 一起听抑制自动切歌时宿主根本不切，插件仍给预告。
  */
 export function pickNextTrack(
   rows: QueueRow[],
@@ -159,9 +167,14 @@ export function pickNextTrack(
 }
 
 /**
- * 预测私人 FM 的下一位，顺序对齐宿主 PersonalFmController::decision：
+ * 预测私人 FM 的下一位，主序对齐宿主 PersonalFmController::decision：
  * 队列插队优先，其次是当前行之后的 FM 队列行，最后才从缓冲推荐里取。
- * 缓冲条目与队列行重合时无法区分，直接放弃而不是给出错误预告。
+ *
+ * 最后的兜底扫描本意是「缓冲条目与队列行重合时宁可不预告」，但两侧键空间不同：
+ * 行给的是 resourceId（PlaybackTrack::key() = id + "/" + hash 或本地路径），
+ * 缓冲条目给的是裸 track.id（PersonalFmController.cpp:160），所以这道去重实际不会命中，
+ * 只在宿主某天把两侧统一到同一个键时才生效。已知偏差：宿主还会跨队列查插队、
+ * 跳过不可播放的缓冲条目，插件都拿不到那些字段。
  */
 export function pickFmNext(
   rows: QueueRow[],
