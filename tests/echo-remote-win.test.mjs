@@ -314,6 +314,24 @@ test('the page script compiles and carries the EchoMusicNext adaptations', () =>
   assert.match(script, /replace\(\/\\\.\?0\+\$\/, ''\)/);
 });
 
+// 手机实测（EdgA/159，innerHeight 647.1）：100vh = 771.1，比可见区高 124px，
+// 而 100svh / 100dvh / 100% 都实测等于 647.1。body 拿 100vh 当 flex 居中盒，
+// 655.9px 高的内容被整体下推 57.6px，底部 .foot 落到屏外，overflow:hidden 又让它滚不出来。
+test('the page centers against the visible viewport, not the large one', () => {
+  const bodyRule = PAGE_HTML.slice(PAGE_HTML.indexOf('\nbody {'), PAGE_HTML.indexOf('\n.bg {'));
+  assert.match(bodyRule, /min-height:\s*100vh;\s*min-height:\s*100svh;/);
+  assert.doesNotMatch(bodyRule, /overflow:\s*hidden/);
+  assert.match(bodyRule, /overflow-y:\s*auto/);
+  // 溢出时 auto 边距塌成 0，不像 align-items:center 那样把顶部一起裁掉
+  const wrapRule = PAGE_HTML.slice(PAGE_HTML.indexOf('\n.wrap {'), PAGE_HTML.indexOf('\n.top {'));
+  assert.match(wrapRule, /margin:\s*auto/);
+  // 并排列用的是同一条被撑大的 100vh，也要有可见区口径的兜底
+  assert.equal(
+    (PAGE_HTML.match(/calc\(100vh - 16px\)/g) || []).length,
+    (PAGE_HTML.match(/calc\(100svh - 16px\)/g) || []).length,
+  );
+});
+
 // ---------- 包形态 ----------
 
 test('plugin sources declare the Windows-only package and the bridge the entry launches', () => {

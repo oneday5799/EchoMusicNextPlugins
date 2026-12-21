@@ -44,8 +44,12 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
+  /* 100vh 在动态工具栏的浏览器里是「工具栏收起」的大视口(实测 EdgA 771 vs 可见 647),
+     拿它居中会把内容整体下推、底部滚不出来;svh 才是两种浏览器都成立的可见高度口径。 */
   min-height: 100vh;
-  overflow: hidden;
+  min-height: 100svh;
+  overflow-x: hidden;
+  overflow-y: auto;
   user-select: none;
   -webkit-user-select: none;
   touch-action: manipulation;
@@ -64,12 +68,17 @@ body {
 .wrap {
   position: relative;
   z-index: 1;
+  /* auto 边距代替 align-items:center 做居中:装得下时居中,装不下时塌成 0,
+     不会像 align-items:center 那样把顶部一起裁到滚不到的地方 */
+  margin: auto;
   width: min(430px, 94vw);
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 16px;
-  padding: max(24px, env(safe-area-inset-top)) 0 max(28px, env(safe-area-inset-bottom));
+  /* 上下留白按 375x647 这台实测反推:内容 655.9 比可见区高 8.8,页面因此可滚,
+     浏览器还会把遗留的滚动位置恢复回来把整页顶上去。收 12px 让它彻底滚不动。 */
+  padding: max(20px, env(safe-area-inset-top)) 0 max(20px, env(safe-area-inset-bottom));
 }
 .top {
   display: flex;
@@ -649,6 +658,7 @@ body.lyric-side .col-main {
   width: min(400px, 38vw);
   flex: none;
   max-height: calc(100vh - 16px);
+  max-height: calc(100svh - 16px);
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 2px;
@@ -666,6 +676,7 @@ body.lyric-side .col-lyric {
   flex: 1;
   min-width: 0;
   height: calc(100vh - 16px);
+  height: calc(100svh - 16px);
   max-height: 900px;
   overflow: hidden;
 }
