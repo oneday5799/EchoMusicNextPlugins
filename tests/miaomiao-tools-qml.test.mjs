@@ -19,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { findQmllint } from './helpers/qt-toolchain.mjs';
 
 const repoRoot = fileURLToPath(new URL('../', import.meta.url));
 const qmlRoot = path.join(repoRoot, 'plugins', 'miaomiao-tools', 'qml');
@@ -47,44 +48,10 @@ function relQml(file) {
 }
 
 // ---------------------------------------------------------------- qmllint 闸
-
-/**
- * 解析 qmllint 可执行文件。顺序：ECHO_QMLLINT → ECHO_QT_DIR/bin → ECHO_QSB 同目录
- * （AGENTS.md 要求 ECHO_QSB 指向 Qt 6.12.1 的 qsb.exe，同一 bin 目录里就有 qmllint）
- * → 常见的 Qt/6.12.1 安装位置 → PATH。全部落空返回 null，由调用方 skip。
- */
-function resolveQmllint() {
-  const candidates = [];
-  if (process.env.ECHO_QMLLINT) candidates.push(process.env.ECHO_QMLLINT);
-  if (process.env.ECHO_QT_DIR) {
-    candidates.push(path.join(process.env.ECHO_QT_DIR, 'bin', 'qmllint.exe'));
-    candidates.push(path.join(process.env.ECHO_QT_DIR, 'bin', 'qmllint'));
-  }
-  if (process.env.ECHO_QSB) {
-    candidates.push(path.join(path.dirname(process.env.ECHO_QSB), 'qmllint.exe'));
-    candidates.push(path.join(path.dirname(process.env.ECHO_QSB), 'qmllint'));
-  }
-  for (const root of ['D:/Code/Qt', 'C:/Qt', path.join(os.homedir(), 'Qt')]) {
-    for (const kit of ['6.12.1/mingw_64', '6.12.1/msvc2022_64']) {
-      candidates.push(path.join(root, kit, 'bin', 'qmllint.exe'));
-    }
-  }
-  candidates.push('qmllint.exe', 'qmllint');
-  for (const candidate of candidates) {
-    // PATH 兜底的裸名字交给 which/version 判定，其余必须先确认文件在场
-    if (candidate.includes(path.sep) || candidate.includes('/')) {
-      if (existsSync(candidate)) return candidate;
-      continue;
-    }
-    try {
-      execFileSync(candidate, ['--version'], { stdio: 'ignore' });
-      return candidate;
-    } catch {
-      /* 不在 PATH 上，继续往下找 */
-    }
-  }
-  return null;
-}
+// qmllint 的查找顺序与 npm run check 的属性门共用一份实现（tests/helpers/qt-toolchain.mjs）：
+// 各写一份时，本文件额外认 ECHO_QMLLINT / ECHO_QT_DIR，而门只认 AGENTS.md 承诺的
+// PATH / QT_ROOT_DIR / qtpaths / ECHO_QSB，会出现「门跑过、这里静默跳过」的假绿灯。
+// 缺工具时仍按本文件的 t.skip 处理（CI 通常没有 Qt），不改成失败。
 
 /** 宿主 build/release/qml：EchoMusic.Controls 等类型声明在这里，缺了会退化成一片未知类型 */
 function resolveHostQml() {
@@ -109,7 +76,7 @@ const allowedMap = new Map(QMLLINT_ALLOWED.map((e) => [allowedKey(e.code, e.file
 const QMLLINT_TOTAL_MAX = QMLLINT_ALLOWED.reduce((sum, e) => sum + e.max, 0);
 
 test('qmllint: 告警必须落在白名单棘轮内（缺工具或宿主构建则跳过）', (t) => {
-  const tool = resolveQmllint();
+  const tool = findQmllint();
   if (!tool) return t.skip('未找到 qmllint（可设 ECHO_QMLLINT 或 ECHO_QT_DIR）');
   const hostQml = resolveHostQml();
   if (!hostQml) return t.skip('未找到宿主 build/release/qml（可设 ECHO_HOST_QML）');

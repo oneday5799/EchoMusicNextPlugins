@@ -9,35 +9,13 @@
 // 其余噪音（Unqualified access、Type "EchoPluginContext" not found、
 // incomplete composite type）同样源于宿主类型不在 qmllint 可见范围，一律不拦。
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findQmllint } from './qt-toolchain.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const FATAL = [/Could not find property/, /Syntax error/i, /Expected token/];
-
-function findQmllint() {
-  const candidates = [];
-  if (process.env.ECHO_QSB) candidates.push(join(dirname(process.env.ECHO_QSB), exe('qmllint')));
-  if (process.env.QT_ROOT_DIR)
-    candidates.push(join(process.env.QT_ROOT_DIR, 'bin', exe('qmllint')));
-  candidates.push(exe('qmllint'));
-  for (const candidate of candidates) {
-    const probe = spawnSync(candidate, ['--version'], { encoding: 'utf8' });
-    if (!probe.error && probe.status === 0) return candidate;
-  }
-  const qtpaths = spawnSync(exe('qtpaths'), ['--query', 'QT_INSTALL_BINS'], { encoding: 'utf8' });
-  if (!qtpaths.error && qtpaths.status === 0) {
-    const fromQuery = join(qtpaths.stdout.trim(), exe('qmllint'));
-    const probe = spawnSync(fromQuery, ['--version'], { encoding: 'utf8' });
-    if (!probe.error && probe.status === 0) return fromQuery;
-  }
-  return null;
-}
-
-function exe(name) {
-  return process.platform === 'win32' ? `${name}.exe` : name;
-}
 
 function upstreamPlugins() {
   const build = JSON.parse(readFileSync(join(repoRoot, 'echo-plugin.build.json'), 'utf8'));
@@ -92,6 +70,18 @@ const rel = (line) => line.replace(repoRoot + '/', '').replace(/\\/g, '/');
 if (fatal.length > 0) {
   console.error(`qml-lint: ${fatal.length} 处致命问题（共扫描 ${files.length} 个自研 QML 文件）`);
   for (const line of fatal) console.error('  ' + rel(line));
+  process.exit(1);
+}
+// 实测 qmllint 6.12.1：unqualified / missing-property 都以 0 退出，只有语法错误给非零码。
+// 所以「非零退出却没有可识别的致命行」= 工具本身没跑成（拿错了 exe、Qt 大版本不符、
+// 参数被拒），不能算无问题。
+if (run.status !== 0) {
+  console.error(
+    `qml-lint: qmllint 以退出码 ${run.status} 结束，但未输出可识别的致命行，` +
+      `共 ${files.length} 个自研 QML 文件的结论不可信——请勿当作绿灯。`,
+  );
+  const tail = output.trim() ? output.trim().split('\n').slice(-6).join('\n') : '(无输出)';
+  console.error(rel(tail));
   process.exit(1);
 }
 console.log(`qml-lint: ${files.length} 个自研 QML 文件无 missing-property / 语法问题`);

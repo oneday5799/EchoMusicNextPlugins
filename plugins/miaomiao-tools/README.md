@@ -29,7 +29,10 @@
 
 - 私人 FM：先看队列里「下一首播放」的插队项，再看当前行之后的 FM 队列行，最后才用缓冲推荐；
   缓冲条目与队列行无法区分时宁可不说，也不给出错误预告。
-- 单曲循环：重复当前这首。
+- 单曲循环：重复当前这首。宿主在循环里就地重启解码，既不派 `ended` 也不派 `trackchange`
+  （`crates/echo-audio/src/lib.rs:1110` 跳过 `mark_playback_idle_after_end`；换源才改 revision，
+  同文件 `:1570` 把位置归零），所以「每首轮一次」由插件按「上一拍贴着末尾 + 本拍退回 5s 内」
+  自行复位轮次，判定窗口沿用预告提前量 `PREVIEW_LEAD_MS`。
 - 随机播放：无法预测，不提示。
 - 顺序播放：到末尾不提示；列表循环：回绕到第一首。
 
@@ -70,10 +73,15 @@
 ## 快速到底
 
 `ui.parts.contribute` 在 `scroll.container` 上挂一层前景装饰，按钮与宿主「回到顶部」同款
-（36×36、`EchoIconButton` + `EchoDashedFrame`、hover 位移反馈），位置 `right 12 / bottom 60`——
-在「回到顶部」（bottom 16）正上方，不重叠。contribution 只在 `quickToBottom` 开启时创建，
+（`EchoIconButton` + `EchoDashedFrame`、hover 位移反馈），尺寸与下边距跟着宿主的玻璃态走
+（普通 36×36 / `bottom 60`，`Theme.store.liquidGlass` 下 44×44 / `bottom 68`，与宿主
+`EchoBackToTop.qml:52-60` 的放大一致），右侧一律 `right 12`——始终在「回到顶部」（bottom 16）
+正上方留 8px 间隙，不重叠。玻璃态这一档自 1.0.6 起才跟随，此前两种形态都是固定的
+36×36 / `bottom 60`（玻璃态下会比宿主放大后的「回到顶部」小一圈，间隙也不再是 8px），
+属于有意的可见变化。contribution 只在 `quickToBottom` 开启时创建，
 关闭时 `dispose()`。按钮与宿主一样用 `Loader` 按需创建：滚动超过 300 且未到底时淡入，
-退出后销毁；点击调用 `part.invoke('bottom')`。
+退出后销毁；点击调用 `part.invoke('bottom')`，宿主返回失败操作时提示「快速到底失败」，
+成功与在途一律静默（宿主 `invoke` 返回的操作必已终态，`EchoUiPartRef.cpp:402-409`）。
 
 滚动位置读宿主的直读属性 `part.scrollPosition` / `part.scrollAtBottom`（feature
 `ui.parts.scrollPosition`），不读 `part.state`：后者每次求值都把整包状态表重编成 JSON，
@@ -82,8 +90,13 @@
 ## 速刷模式
 
 设置里只控制「播放页右侧是否出现速刷按钮」；按钮本身是会话内开关（不持久化，重启后默认退出），
-样式与宿主播放页右侧「译」「音」按钮同款（36×36 `EchoSoftButton`、「刷」字文本按钮）。
-通过 `lyricOffsetAction-0` + `position: after` 直接插入宿主 `PlaybackLyricTools`（参照 apple-music-style），
+样式与宿主同一批 `EchoSoftButton` 一致（36×36、「刷」字文本按钮）。
+通过 `lyricOffsetAction-0` + `position: after` 直接插入宿主 `PlaybackLyricTools`（参照 apple-music-style）：
+落点是**歌词偏移组**末尾，即排在「重置单曲偏移」的占位槽之后——那一颗默认 `opacity: 0` 但按宿主注释
+「retains its slot」一直占位（`PlaybackLyricTools.qml:7`），而 `operation: 'insert'` + `before/after`
+的贡献走 sibling 分支，可见性闸门只看锚点的**父项**是否可测量（`EchoUiContribution.cpp:771-772`、
+`:168-181`），排布是 `stackAfter(anchor)`（`:849-854`），所以锚点自身 opacity 为 0 不会连带遮住本按钮。
+「译」「音」「复制」在下一组（`lyricTextAction-*`，整组 `visible` 依赖歌词条数），只是同款外观而非兄弟。
 与宿主按钮共享列布局、`EchoUiPartPalette`、`opacity` / `enabled` 显隐及 200ms 自动隐藏；
 contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身的 `visible` 只作防御性重复检查，
 激活态用强调色区分，不阻止工具栏自动隐藏。
@@ -101,7 +114,9 @@ contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身�
   `timeupdate` 采样；QML 也可直接使用 `climax` 模型或监听 `climax.changed`；
 - 换歌或开启速刷时，若当前位置还没进高潮，跳到所选高潮段的起点。曲目绑定按曲目身份
   （`track.id`，为空时用 hash 兜底）逐拍与实时快照核对——宿主 `clock.trackSeq` 恒为 "0"
-  （`PlaybackService::m_sequence` 从不自增），不能用于区分曲目；
+  （`PlaybackService::m_sequence` 从不自增），不能用于区分曲目；宿主派 `trackchange` 的条件是
+  `revision` 变化（`EchoPluginPlayer.cpp:543`），同曲目换音质/换云源也一样会来，所以身份未变时
+  保留现有绑定，不清零 `skipped` 与重试预算，避免同一段高潮被二次 `next()`；
 - 加载期宿主会静默丢弃 seek（`PlaybackService::seek` 在 `m_loading` 时直接返回），此期间
   不发起跳转也不消耗重试预算，起播后按 1s 节流重试（最多 3 次）；跳转落地后预算归零，
   单曲循环回到开头时还能再跳；
@@ -136,6 +151,11 @@ contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身�
   条目；同一编码先比较最高/最低分辨率；候选哈希大小写不敏感去重。
 - MV 绑定期间速刷模式暂停跳转与切歌（两份音轨时间轴不同）；关闭设置开关会立即退出 MV
   并回到普通音源。
+- **伴唱多轨播放中点「MV音频」会被拒绝**并提示「伴唱多轨播放中，暂不支持切换 MV 音频」：下一条
+  的 `playIndex` 是普通单源起播，会把三条伴唱音轨整个顶成 MV。判据是快照里的 `sourceKind === 'lanes'`
+  ——宿主在多轨起播时就是这么标的（`PlaybackService.cpp:1144` 的 `m_sourceKind = multiSource() ?
+"lanes" : "catalog"`），并经 `EchoPluginPlayer.cpp:460` 交付给插件；快照里没有 laneCount，这是
+  插件侧唯一可得的信号。若宿主日后给多轨换名，这道门会退化成「不拦」，列在真机验收清单里。
 - 进入与退出 MV 都会重播当前歌曲：有队列行时走 `playIndex`（与宿主重试同一条路径），否则
   `stop` + `play`（`entry.ts` 的 `reloadCurrentSource`）。两个方向上播放进度都会归零——重播是
   让宿主重新走一遍音源解析的必要代价，不是多余的状态写入。
@@ -193,6 +213,41 @@ contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身�
 - 停用再启用会重置会话内状态（当前曲目、点击去重窗口、节流时间戳），会员请求以启用轮次
   校验，旧请求的回调不会写入新会话的缓存。
 
+## 已知局限（宿主 API 边界，不是插件缺陷）
+
+这些是审查里逐条核过宿主源码后**刻意不改**的项：要么 0.1.16 的 SDK 根本拿不到判定所需的信息，
+要么改法会把一个正常工作的路径换成有加载风险或效果不同的实现。
+
+- **切歌预告只是「猜」**：`pickNextTrack` / `pickFmNext` 复刻的是宿主选曲逻辑的一部分，剩下五种判定
+  输入在 0.1.16 SDK 里没有暴露——当前曲是否归属发现队列（宿主此时强制按顺序播到底，
+  `TrackTransitionController.cpp:225`）、多个「下一首播放」的入队顺序（队列行只给布尔 `queuedNext`，
+  宿主按 `m_next` 顺序取，`PlaybackQueueModel.cpp:591-600`）、曲目是否可播放（灰掉/需付费的行宿主会跳过，
+  插件看不出）、别的保留队列里的插队项（`PersonalFmController.cpp:550-555`）、一起听对自动切歌的抑制
+  （`TrackTransitionController.cpp:212-213`）。所以在**发现队列、多个「下一首播放」、灰掉曲目、
+  跨队列插队、一起听**这几种场景下预告可能不准。错的是提示，不影响播放本身。
+- **弹窗里的滚动条用页面态组件**：`QuickSwitchDialog.qml` 用 `EchoScrollBar {}` 而不是宿主的
+  `EchoPopupScrollBar {}`。后者声明了 `required property T.Popup surface`（`EchoPopupScrollBar.qml:16`），
+  而宿主递给插件正文的是 `EchoPluginDialog`（C++ 包装，不是 QML Popup），沿 `parent` 爬找 Popup
+  一旦宿主改了正文挂载层级就会让整块面板加载失败。宿主自己在对话框正文里也直接用 `EchoScrollBar {}`
+  （`TaskCenterDialog.qml:378`、`PlaylistEditDialog.qml:173`），差别只是滑轨随 Flickable 的 12px 内缩
+  而不是贴面板边缘。
+- **「MV音频」的音质比对依赖宿主两处音质清单保持一致**：绑定时记的是 `snapshot.quality`
+  （宿主偏好串 `PlaybackService::m_quality`），解析器 `match` 比的是 `context.quality`
+  （由 `PlaybackSourcePlan::qualityKey()` 从枚举反查，`PlaybackSourcePlan.cpp:11-16`）。0.1.16 上这两个
+  取值域是同一份 7 档字面量（`PlaybackPreferences.cpp:8-9`，且 `setQuality` 与读盘都按它校验），所以两者
+  恒等；若宿主将来新增一档却漏进 `qualityKey` 表，`context.quality` 会变空串 → 解析器永不命中，而面板
+  仍显示「MV音频」已选中。这一条属于宿主侧的重复常量风险，插件不预先加防御代码（加了只会掩盖漂移）。
+
+- **单曲循环整轮不计完播经验**：宿主循环时走 `restart_loop_if_enabled` 就地重启解码，跳过
+  `mark_playback_idle_after_end`（`crates/echo-audio/src/lib.rs:1110`），于是根本没有 `playback-end`
+  事件（该事件只在 `:793-816` 里 emit）；C++ 侧 `playbackEnded` 与 `m_listening.flush(true)` 同在这个
+  分支里（`PlaybackOutputController.cpp:338-349`）。也就是说宿主自己也没把这一轮交给服务端结算，
+  插件补发只会与服务端到账不符，所以经验提示在单曲循环里一次都不出。代价是轮次复位只能靠位置
+  启发式：任何「末尾 → 开头 5s 内」的同曲目位置跳变，在数值上都与真回绕不可区分，会多弹一次预告
+  ——手动拖进度条之外，进出 MV 引发的整曲重播（`reloadCurrentSource` 的 `playIndex(同一行)`，与宿主
+  retry 同款路径）也落在这一类里。速刷的重试预算只在这两处插件自己发起的重载点主动复位；
+  预告轮次不跟着复位，因为插件无法把它与真回绕区分开。
+
 ## 真机验收清单（测试桩替代不了宿主的部分）
 
 `tests/miaomiao-tools-activation.test.mjs` 里的 harness 按 SDK 契约与宿主源码约束了事件名、
@@ -219,3 +274,13 @@ contribution 只在 `speedrun` 开启时创建，关闭时撤销；组件自身�
 - **音源解析上下文**：resolver 实际收到的 `forceReload` / `quality` / `effect` 组合——退出 MV 依赖
   宿主改音质时走 `refreshCurrentSource()` 并带 `forceReload: true`；
 - **回收**：停用/卸载时宿主是否回收定时器与订阅（测试只在 JS 层调 `dispose()`）。
+- **单曲循环连播 3 轮**：每轮尾部各一次切歌预告（插件自行复位轮次），整轮都不出现「本次播放预计
+  增加…经验值」；退出循环后 `ended` 恢复、经验照常计。
+- **会员请求退避**：连续换歌时 10 分钟内只出现一轮 `userVipDetail` + `userGradeInfo`（网络面板可看）；
+  刚开通会员的用户最多等一个 TTL 或切一次账号才反映新倍率。
+- **卡拉 OK 三轨**：伴唱多轨播放中点「MV音频」应看到提示且三条音轨不被顶掉；同一首普通目录音源
+  照旧「绑定 + 重播当前行」。
+- **速刷按钮落位**：按钮在歌词偏移组末尾（「重置单曲偏移」占位槽之后）；调节过歌词偏移让重置按钮
+  显形后，速刷按钮仍在其下且不重叠——布局只有真机能判。
+- **快速到底两档几何**：切一次玻璃态开关，按钮应分别落在 36×36 / `bottom 60` 与 44×44 / `bottom 68`，
+  两种形态下与「回到顶部」之间都是 8px 间隙、不裁切到窗口右缘。

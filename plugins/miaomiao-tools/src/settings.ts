@@ -167,14 +167,30 @@ export function pickNextTrack(
 }
 
 /**
+ * 队列行 resourceId 里能代表这条曲目的键。宿主给的是 PlaybackTrack::key()
+ * （PlaybackQueueModel.cpp:208-209 取值、:220-225 暴露角色），形态是 `id + "/" + hash`
+ * 或整条本地路径（PlaybackTrack.h:49-52）；缓冲条目给的是裸 track.id
+ * （PersonalFmController.cpp:160）。所以除了原值（前瞻：宿主哪天把两侧键统一），
+ * 只在明显是复合键时补 id 段——路径含反斜杠或多个斜杠，拆出的前缀不是 id，记进去会误杀候选。
+ */
+const rowKeyIds = (resourceId: string): string[] => {
+  if (!resourceId) return [];
+  const slash = resourceId.indexOf('/');
+  if (slash <= 0) return [resourceId];
+  if (resourceId.includes('\\') || resourceId.indexOf('/', slash + 1) !== -1) return [resourceId];
+  return [resourceId, resourceId.slice(0, slash)];
+};
+
+/**
  * 预测私人 FM 的下一位，主序对齐宿主 PersonalFmController::decision：
  * 队列插队优先，其次是当前行之后的 FM 队列行，最后才从缓冲推荐里取。
  *
- * 最后的兜底扫描本意是「缓冲条目与队列行重合时宁可不预告」，但两侧键空间不同：
- * 行给的是 resourceId（PlaybackTrack::key() = id + "/" + hash 或本地路径），
- * 缓冲条目给的是裸 track.id（PersonalFmController.cpp:160），所以这道去重实际不会命中，
- * 只在宿主某天把两侧统一到同一个键时才生效。已知偏差：宿主还会跨队列查插队、
- * 跳过不可播放的缓冲条目，插件都拿不到那些字段。
+ * 兜底扫描的语义是「缓冲条目已经在队列行里出现就宁可不预告」：宿主提交时会把播过的
+ * 条目从缓冲里摘掉再入队（PersonalFmController.cpp:663-677），两侧平时不重合，只有在
+ * 保留队列的重置（同文件 :469-476 的 preserveQueue 分支）等场合才会撞上；撞上时按
+ * rowKeyIds 认出的 id 段跳过该条，看下一条缓冲候选，全被跳过就不预告。已知偏差：
+ * 宿主还会跨队列查插队、跳过不可播放的缓冲条目（PersonalFmController.cpp:547-570），
+ * 插件都拿不到那些字段。
  */
 export function pickFmNext(
   rows: QueueRow[],
@@ -190,10 +206,7 @@ export function pickFmNext(
     if (hint) return hint;
   }
   const known = new Set<string>();
-  for (const row of rows) {
-    const id = text(row?.resourceId);
-    if (id) known.add(id);
-  }
+  for (const row of rows) for (const id of rowKeyIds(text(row?.resourceId))) known.add(id);
   for (const entry of toArray<unknown>(sideTracks)) {
     const hint = sideHint(entry);
     if (!hint) continue;

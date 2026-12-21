@@ -4,8 +4,11 @@ import EchoMusic.PluginSdk
 import EchoMusic.Controls
 import EchoMusic.Theme
 
-// 直接插入宿主 PlaybackLyricTools，与「译」「音」等按钮共享父级显隐、透明度、
-// 列布局、配色和 200ms 自动隐藏；不再在 playback.page 上单独定位。
+// 直接插入宿主 PlaybackLyricTools：锚点是歌词偏移组里常驻占位的 lyricOffsetAction-* 按钮，
+// 宿主把本项插成该按钮在同一组 Column 里的兄弟（EchoUiContribution.cpp:807-856），因此共享
+// 的是「来源 / ±偏移 / 重置」这一组的列布局与 36px 列宽，以及整条工具栏的显隐、继承透明度
+// 和 200ms 自动隐藏（PlaybackPage.qml:551-568）；「译」「音」在下一个 Column 组里，只是同款
+// 外观而非本项的兄弟。不再在 playback.page 上单独定位。
 EchoSoftButton {
     id: button
 

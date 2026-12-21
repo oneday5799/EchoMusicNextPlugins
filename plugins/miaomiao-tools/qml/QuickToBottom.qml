@@ -5,7 +5,8 @@ import EchoMusic.Controls
 import EchoMusic.Theme
 
 // 挂在 scroll.container 上的前景装饰层：与宿主「回到顶部」同一套视觉与生命周期，
-// 位置在它正上方（right 12 / bottom 60），不与其重叠。
+// 位置在它正上方（right 12 / bottom 60，不与其重叠）。宿主在玻璃态下把「回到顶部」放大到
+// 44（EchoBackToTop.qml:52-60），本层跟着放大并把下边距抬到 68，两种形态都留 8px 间隙。
 Item {
     id: owner
 
@@ -27,8 +28,16 @@ Item {
     readonly property Surface surface: body.item as Surface
 
     function scrollToBottom(): void {
-        if (part.valid)
-            part.invoke("bottom");
+        if (!part.valid)
+            return;
+        const op = part.invoke("bottom");
+        // invoke 只在宿主作用域已销毁时给 null（EchoUiPartRef.cpp:394-395），其余分支返回的操作
+        // 必已终态（同文件 :402-409），所以当场读 state 就够——挂 completed 只会多留一个
+        // 跨对象闭包，换不来任何信息。滚动是主功能，报错只是附加反馈。
+        if (!op || op.state !== 3)
+            return;
+        const detail = op.errorMessage || op.errorCode;
+        owner.plugin.toast.warning(detail ? "快速到底失败：" + detail : "快速到底失败");
     }
 
     function retire(): void {
@@ -52,12 +61,12 @@ Item {
         id: body
 
         active: false
-        width: 36
-        height: 36
+        width: Theme.store.liquidGlass ? 44 : 36
+        height: width
         anchors.right: parent.right
         anchors.rightMargin: 12
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: 60
+        anchors.bottomMargin: Theme.store.liquidGlass ? 68 : 60
         onLoaded: if (owner.surface)
             owner.surface.sync()
         sourceComponent: Surface {}

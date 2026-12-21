@@ -1592,3 +1592,230 @@ test('快速到底只向宿主部件发 bottom，部件失效或按钮未渲染�
   assert.match(source, /position > threshold && !atBottom/);
   assert.match(source, /onClicked: owner\.scrollToBottom\(\)/);
 });
+
+// 按钮几何跟着宿主的 liquidGlass 形态走：宿主 EchoBackToTop.qml:52-60 的 Loader 是
+// bottomMargin 16 + width (liquidGlass ? 44 : 36) + height: width。写死 36/60 时，
+// 玻璃态下宿主按钮长到 [16,60]，插件仍按 60 起 = 两层贴合；非玻璃态必须逐字节等价于旧值。
+test('快速到底的尺寸与下边距跟随宿主 liquidGlass，非玻璃态取值一字不变', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/QuickToBottom.qml', import.meta.url),
+    'utf8',
+  );
+  const [loader] = qmlControlBlocks(source, ['Loader']);
+  assert.ok(loader, '按钮仍由按需 Loader 承载');
+  const bindings = Object.fromEntries(
+    [...loader.text.matchAll(/(?:^|\n)[ \t]*([A-Za-z][\w.]*):[ \t]*(.+?)[ \t]*$/gm)].map(
+      (match) => [match[1], match[2]],
+    ),
+  );
+  // 抽出绑定表达式在 Node 里求值两态：写成常量、三元取反、属性名拼错都会在这里露出来。
+  const evaluate = (liquidGlass) => {
+    const Theme = { store: { liquidGlass } };
+    const run = (key, width) =>
+      new Function('Theme', 'width', `return (${bindings[key]});`)(Theme, width);
+    const width = run('width', 0);
+    return {
+      width,
+      height: run('height', width),
+      bottomMargin: run('anchors.bottomMargin', width),
+      rightMargin: run('anchors.rightMargin', width),
+    };
+  };
+  const flat = evaluate(false);
+  assert.equal(flat.width, 36, '非玻璃态宿主按钮是 36');
+  assert.equal(flat.height, 36);
+  assert.equal(flat.bottomMargin, 60, '非玻璃态的下边距是刻意压在宿主正上方的那个值');
+  assert.equal(flat.rightMargin, 12, '右侧间距与形态无关');
+  const glass = evaluate(true);
+  assert.equal(glass.width, 44, '玻璃态宿主按钮是 44');
+  assert.equal(glass.height, 44, '高度必须跟随宽度');
+  assert.equal(glass.bottomMargin, 68, '宿主按钮长到 60 之后插件要往上让');
+  // 这段布局存在的理由就是那道缝：宿主按钮顶边到插件按钮底边的距离。
+  for (const [liquidGlass, box] of [
+    [false, flat],
+    [true, glass],
+  ])
+    assert.equal(
+      box.bottomMargin - (16 + box.width),
+      8,
+      `liquidGlass=${liquidGlass} 时两层按钮之间必须留 8px 间隙`,
+    );
+});
+
+// part.invoke 的返回值是 EchoPluginOperation（packages/sdk/index.d.ts:2711）。宿主三条返回路径给的
+// 都是终态操作：作用域已销毁给 nullptr（EchoUiPartRef.cpp:394-395），部件/动作不可用与参数超限给
+// rejected(...)（同文件 :397-399），派发完当场 succeed/fail（:402-409）。
+// 行号按插件声明的最低宿主 0.1.16（`7703a1df`）核；宿主工作树更晚，行号会漂。
+// 丢掉返回值 = 用户点了没反应也没提示。
+test('快速到底把宿主操作的失败态提示出来，非失败态与残缺形状都保持静默', async () => {
+  const source = await readFile(
+    new URL('../plugins/miaomiao-tools/qml/QuickToBottom.qml', import.meta.url),
+    'utf8',
+  );
+  const script = qmlFunction(source, 'scrollToBottom') + '\nreturn scrollToBottom;';
+  const build = (part) => {
+    const calls = [];
+    const warnings = [];
+    const owner = { plugin: { toast: { warning: (message) => warnings.push(message) } } };
+    const wrapped = {
+      valid: true,
+      invoke: (name) => {
+        calls.push(name);
+        return part(name);
+      },
+    };
+    return { calls, warnings, run: new Function('part', 'owner', script)(wrapped, owner) };
+  };
+
+  // 1) 宿主返回 null：滚动本身已经发出，不得抛、也不得凭空弹提示。
+  const missing = build(() => null);
+  missing.run();
+  assert.deepEqual(missing.calls, ['bottom'], '返回形状变化不能影响主功能');
+  assert.deepEqual(missing.warnings, [], '拿不到操作对象时静默');
+
+  // 2) 失败态当场提示。completed 一概不挂：宿主返回时操作必已终态，挂信号只是多留一个
+  //    跨对象闭包，所以 connect 一旦被调用就当作实现跑偏（抛错让这条断言直接可见）。
+  const boom = () => {
+    throw new Error('不该挂 completed：宿主 invoke 返回的操作必已终态');
+  };
+  const failed = build(() => ({
+    state: 3,
+    errorCode: 'Unavailable',
+    errorMessage: '',
+    completed: { connect: boom },
+  }));
+  failed.run();
+  assert.equal(failed.warnings.length, 1, '失败必须当场给一条提示');
+  assert.match(
+    failed.warnings[0],
+    /到底|滚动/,
+    `提示文案要指明是哪件事失败了：${failed.warnings[0]}`,
+  );
+
+  // 3) 其余状态一律静默：成功与取消没有可报的失败；非终态在 0.1.16 上不可达，真出现也只可能是
+  //    宿主改了契约，此时宁可不报也不能误报。
+  for (const shape of [
+    { state: 2, completed: { connect: boom } },
+    { state: 4, errorCode: 'Canceled', errorMessage: '', completed: { connect: boom } },
+    { state: 1, completed: { connect: boom } },
+  ]) {
+    const quiet = build(() => shape);
+    quiet.run();
+    assert.deepEqual(quiet.calls, ['bottom'], `state=${shape.state} 仍要发出滚动请求`);
+    assert.deepEqual(quiet.warnings, [], `state=${shape.state} 不得报失败`);
+  }
+
+  // 4) 残缺返回形状：缺 state、缺字段、undefined 都不能炸按钮，也不能误报失败。
+  for (const shape of [{}, { state: 1, completed: {} }, undefined]) {
+    const odd = build(() => shape);
+    odd.run();
+    assert.deepEqual(odd.calls, ['bottom'], '返回形状残缺时按钮照样发 bottom');
+    assert.deepEqual(odd.warnings, [], '残缺形状不得误报失败');
+  }
+
+  // 5) 失败提示只跟着 invoke 的结果走：部件失效时一步都不发，也就没有失败可提示。
+  const dead = build(() => ({ state: 3 }));
+  dead.run();
+  assert.equal(dead.warnings.length, 1, '部件有效时失败要提示');
+  const invalidCalls = [];
+  const invalidWarnings = [];
+  const invalidOwner = {
+    plugin: { toast: { warning: (message) => invalidWarnings.push(message) } },
+  };
+  new Function('part', 'owner', script)(
+    {
+      valid: false,
+      invoke: (name) => {
+        invalidCalls.push(name);
+        return { state: 3 };
+      },
+    },
+    invalidOwner,
+  )();
+  assert.deepEqual(invalidCalls, [], '部件失效时不该发动作');
+  assert.deepEqual(invalidWarnings, [], '部件失效时既不 invoke 也不提示');
+});
+
+// D-4：队列行的 resourceId 是 PlaybackTrack::key()（PlaybackQueueModel.cpp:208-209），
+// 即 localPath 或 id + "/" + hash（PlaybackTrack.h:49-52）；缓冲条目给的是裸 track.id
+// （PersonalFmController.cpp:160）。拿整串 resourceId 去比裸 id 永不成立，那道去重形同虚设。
+test('FM 兜底扫描按 resourceId 的 id 段去重，队列内候选不受影响', () => {
+  const hash = '0123456789abcdef0123456789abcdef';
+  const rows = [
+    row('A', 'a', { isCurrent: true, resourceId: `11/${hash}` }),
+    row('B', 'b', { resourceId: `22/${hash}` }),
+  ];
+  // 前两个分支先返回：候选来自队列行本身，键修没修都一样。
+  assert.deepEqual(pickFmNext(rows, 0, [{ id: '22', title: 'B2', artist: 'b2' }]), {
+    title: 'B',
+    artist: 'b',
+  });
+  const queued = [
+    row('A', 'a', { isCurrent: true, resourceId: `11/${hash}` }),
+    row('Q', 'q', { queuedNext: true, resourceId: `33/${hash}` }),
+    row('B', 'b', { resourceId: `22/${hash}` }),
+  ];
+  assert.deepEqual(pickFmNext(queued, 0, [{ id: '33', title: 'Q2', artist: 'q2' }]), {
+    title: 'Q',
+    artist: 'q',
+  });
+  // 兜底扫描：复合键拆出的 id 段命中即跳过，未命中的下一条照常返回。
+  // current 落在末行，前两个分支都没有候选，才会走到扫描。
+  const tail = [
+    row('A', 'a', { resourceId: `11/${hash}` }),
+    row('B', 'b', { isCurrent: true, resourceId: `22/${hash}` }),
+  ];
+  assert.deepEqual(
+    pickFmNext(tail, 1, [
+      { id: '11', title: 'A', artist: 'a' },
+      { id: '99', title: 'N', artist: 'n' },
+    ]),
+    { title: 'N', artist: 'n' },
+    '队列里已有的缓冲条目必须被跳过',
+  );
+  assert.deepEqual(pickFmNext(tail, 1, [{ id: '99', title: 'N', artist: 'n' }]), {
+    title: 'N',
+    artist: 'n',
+  });
+  // 全部重合时按「宁可不预告」返回 null，而不是硬塞一个已在队列里的条目。
+  assert.equal(
+    pickFmNext(tail, 1, [
+      { id: '11', title: 'A', artist: 'a' },
+      { id: '22', title: 'B', artist: 'b' },
+    ]),
+    null,
+  );
+  // 裸键（两侧已统一的将来形态 / 测试桩给的形状）继续生效。
+  assert.equal(
+    pickFmNext([row('A', 'a', { isCurrent: true, resourceId: '77' })], 0, [
+      { id: '77', title: 'X', artist: 'x' },
+    ]),
+    null,
+  );
+  // 本地路径形态不可拆：PlaybackTrack::key() 的另一支是整条路径，不能拿它的前缀当 id，
+  // 否则一段碰巧同名的路径会让 FM 永远没有候选。
+  const local = [row('A', 'a', { isCurrent: true, resourceId: 'D:/Music/123.mp3' })];
+  assert.deepEqual(
+    pickFmNext(local, 0, [{ id: 'D:', title: 'X', artist: 'x' }]),
+    { title: 'X', artist: 'x' },
+    '路径首段不能被当成 id 记入',
+  );
+  assert.deepEqual(pickFmNext(local, 0, [{ id: '123', title: 'Y', artist: 'y' }]), {
+    title: 'Y',
+    artist: 'y',
+  });
+  // hash 为空的复合键（id + "/"）仍然要能认出 id 段。
+  assert.equal(
+    pickFmNext([row('A', 'a', { isCurrent: true, resourceId: '55/' })], 0, [
+      { id: '55', title: 'Z', artist: 'z' },
+    ]),
+    null,
+  );
+  // 没有 resourceId 的行不动候选。
+  assert.deepEqual(
+    pickFmNext([row('A', 'a', { isCurrent: true, resourceId: '' })], 0, [
+      { id: '5', title: 'K', artist: 'k' },
+    ]),
+    { title: 'K', artist: 'k' },
+  );
+});

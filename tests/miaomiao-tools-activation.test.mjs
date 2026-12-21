@@ -6,6 +6,8 @@ import { register } from 'node:module';
 register('./miaomiao-test-hooks.mjs', new URL('./helpers/', import.meta.url));
 
 const { activate, deactivate } = await import('../plugins/miaomiao-tools/src/entry.ts');
+const { VIP_CACHE_TTL_MS, experienceMessage } =
+  await import('../plugins/miaomiao-tools/src/settings.ts');
 
 const operation = (result = undefined) => ({ state: 2, result });
 
@@ -196,6 +198,11 @@ async function makeHarness(stored = {}, options = {}) {
     displayState: 'playing',
     playMode: 0,
     personalFm: false,
+    // 宿主 snapshot() 里插件会读的键补齐（EchoPluginPlayer.cpp:430-480）：
+    // sourceKind 来自 m_host.sourceKind()（伴唱多轨时是 "lanes"，PlaybackService.cpp:1144），
+    // fm 是一张 map，插件只取 sideTracks。缺了它们，守卫与 FM 分支在桩里无从触发。
+    sourceKind: 'catalog',
+    fm: { sideTracks: [] },
   };
 
   const ctx = {
@@ -1614,6 +1621,609 @@ test('the MV reload replays the active queue row and only falls back to stop the
     h.playerCalls.map((call) => call.name + (call.action ?? '')),
     ['controlstop', 'play'],
     '取不到队列行时先停后播；顺序颠倒会直接停在未加载的状态',
+  );
+});
+
+// ── 单曲循环的一轮状态 ──
+// 宿主在 LoopFile 下由 `restart_loop_if_enabled` 就地重启解码并跳过 playback-end
+// （crates/echo-audio/src/lib.rs:1108-1112 与 :793-816：只有走 mark_playback_idle_after_end
+// 才会 emit playback_end("eof")），EchoPluginPlayer.cpp:120 的 dispatch("ended") 于是永不触发；
+// 同曲目也不会发 trackchange（revision = sourceRevision，EchoPluginPlayer.cpp:246 只在换源时变），
+// previewShown 没有任何地方复位。下面三拍一组：尾部 → 回绕 → 再到尾部。
+test('single-loop wrap re-arms the preview; manual seeks and other modes do not', async (t) => {
+  const clock = withClock(t);
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  h.setQueueRows([
+    { title: 'A', artistText: 'a', isCurrent: true },
+    { title: 'B', artistText: 'b' },
+  ]);
+  h.ctx.playlist.snapshot = [{ active: true, count: 2, currentIndex: 0 }];
+  h.snapshot.playMode = 1;
+  await h.patch({ nextPreview: true });
+  const tick = () => h.latestPlayer('miaomiao-preview', 'timeupdate').callback(h.snapshot);
+  const previews = () => h.toasts.filter((entry) => /即将播放/.test(entry.message));
+  const round = async (position) => {
+    clock.advance(1000);
+    h.snapshot.positionMs = position;
+    tick();
+  };
+
+  await round(58000);
+  // 单曲循环的下一位就是自己（settings.ts:160 与宿主 TrackTransitionController.cpp:227 同序）。
+  assert.deepEqual(
+    previews().map((entry) => entry.message),
+    ['即将播放：A - a'],
+  );
+  await round(59800);
+  assert.equal(previews().length, 1, '尾部相邻几拍不得重复预告');
+  await round(400);
+  await round(58200);
+  assert.equal(previews().length, 2, '单曲循环第二轮必须能再预告一次');
+
+  // 反向对照一：同一串位置放在列表循环下不得复位（列表循环由 ended 负责轮次）。
+  h.snapshot.playMode = 0;
+  await round(59900);
+  await round(600);
+  await round(58400);
+  assert.equal(previews().length, 2, '非单曲循环的回绕判定不由插件负责');
+
+  // 反向对照二：单曲循环里从末尾拖到中段不是回绕（开头窗口之外）。
+  h.snapshot.playMode = 1;
+  await round(59500);
+  await round(30000);
+  await round(58600);
+  assert.equal(previews().length, 2, '手动 seek 到中段不得当成完播');
+
+  // 反向对照三：中段 → 开头 这一对位置同样不是回绕——上一拍离末尾还远，
+  // 只认「上一拍已在结尾窗口内」才复位（拖拽回开头不该白送一次预告）。
+  await round(30000);
+  await round(800);
+  await round(58800);
+  assert.equal(previews().length, 2, '中段拖回开头不是回绕');
+});
+
+// loopWrapped 的第一道门：时长必须大于两个结尾窗口，否则「末尾→开头」的手动回拖
+// 与真回绕在位置上不可区分（短曲目的整条时间轴都落在两个窗口里）。
+test('a track shorter than two lead windows never counts as wrapped', async (t) => {
+  const clock = withClock(t);
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  h.setQueueRows([
+    { title: 'A', artistText: 'a', isCurrent: true },
+    { title: 'B', artistText: 'b' },
+  ]);
+  h.ctx.playlist.snapshot = [{ active: true, count: 2, currentIndex: 0 }];
+  h.snapshot.playMode = 1;
+  h.snapshot.durationMs = 8_000;
+  await h.patch({ nextPreview: true });
+  const tick = () => h.latestPlayer('miaomiao-preview', 'timeupdate').callback(h.snapshot);
+  const previews = () => h.toasts.filter((entry) => /即将播放/.test(entry.message));
+  const round = async (position) => {
+    clock.advance(1000);
+    h.snapshot.positionMs = position;
+    tick();
+  };
+
+  await round(7_500);
+  assert.equal(previews().length, 1, '短曲目照常预告');
+  // 8s 曲目里 7500→300 这一对，位置特征与真回绕完全一致（上一拍在结尾窗口，本拍在开头窗口）。
+  await round(300);
+  await round(7_600);
+  assert.equal(previews().length, 1, '时长不足两个窗口时不得按回绕复位');
+
+  // 非恒真对照：将时长抬回 2×窗口之上，同一类「结尾 → 开头」跳变就应当被认作回绕。
+  h.snapshot.durationMs = 60_000;
+  await round(58_000);
+  await round(400);
+  await round(58_200);
+  assert.equal(previews().length, 2, '时长达标后同样的位置跳变算回绕');
+});
+
+// armLoopRound 只写 previewShown：回绕那一拍被节流挡下时必须原样留在预览时戳上，
+// 下一拍的 250ms 窗口仍从「上一次真正走完节流的时刻」算起。若回绕顺手清了时戳，
+// 这层节流会改从回绕时刻重算，把第二次预告整整推后一个窗口。
+test('the wrap reset leaves the preview throttle timestamp alone', async (t) => {
+  const clock = withClock(t);
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  h.setQueueRows([
+    { title: 'A', artistText: 'a', isCurrent: true },
+    { title: 'B', artistText: 'b' },
+  ]);
+  h.ctx.playlist.snapshot = [{ active: true, count: 2, currentIndex: 0 }];
+  h.snapshot.playMode = 1;
+  await h.patch({ nextPreview: true });
+  const tick = () => h.latestPlayer('miaomiao-preview', 'timeupdate').callback(h.snapshot);
+  const previews = () => h.toasts.filter((entry) => /即将播放/.test(entry.message));
+  const at = (offset, position) => {
+    clock.advance(offset);
+    h.snapshot.positionMs = position;
+    tick();
+  };
+
+  at(1_000, 58_000);
+  assert.equal(previews().length, 1);
+  // 回绕落在节流窗口内：只复位轮次，不重置时戳。
+  at(100, 400);
+  assert.equal(previews().length, 1, '回绕当拍不弹预告');
+  // 距上一条预告还差 10ms 才满窗口：时戳若被回绕组重写，这里必然被挡（窗口从回绕时刻重算）。
+  at(140, 58_200);
+  assert.equal(previews().length, 1, '窗口未满不得提前再弹');
+  at(10, 58_300);
+  assert.equal(previews().length, 2, '第二轮预告按原时戳准点到达');
+});
+
+// showPreview 用的是 timeupdate 事件自带的那份快照：桩里 ctx.player.snapshot 与事件负载本是
+// 同一对象，这里故意把共享快照冻在 0，只有事件副本在走动。若改动成回落 player.snapshot，
+// 位置永远读成 0 —— 既不预告，也认不出回绕。
+test('preview accounting reads the event payload, not the shared snapshot', async (t) => {
+  const clock = withClock(t);
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  h.setQueueRows([
+    { title: 'A', artistText: 'a', isCurrent: true },
+    { title: 'B', artistText: 'b' },
+  ]);
+  h.ctx.playlist.snapshot = [{ active: true, count: 2, currentIndex: 0 }];
+  h.snapshot.playMode = 1;
+  h.snapshot.positionMs = 0;
+  await h.patch({ nextPreview: true });
+  const tick = (positionMs) =>
+    h.latestPlayer('miaomiao-preview', 'timeupdate').callback({ ...h.snapshot, positionMs });
+  const previews = () => h.toasts.filter((entry) => /即将播放/.test(entry.message));
+
+  clock.advance(1000);
+  tick(58_000);
+  assert.equal(previews().length, 1, '位置只存在于事件副本里，必须照样预告');
+  clock.advance(1000);
+  tick(400);
+  clock.advance(1000);
+  tick(58_200);
+  assert.equal(previews().length, 2, '回绕判定同样只由事件副本给出');
+});
+
+test('a same-track revision change keeps the speedrun binding (skip flag + seek budget)', async (t) => {
+  const clock = withClock(t);
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  h.ctx.player.climax = climaxModel([{ start: 0.6, end: 0.9 }]);
+  h.snapshot.positionMs = 5000;
+  await h.patch({ speedrun: true });
+  h.commands.get('miaomiao.speedrun')({ active: true });
+  const tick = () => h.latestPlayer('miaomiao-preview', 'timeupdate').callback(h.snapshot);
+  const trackChange = () => h.latestPlayer('miaomiao-track', 'trackchange').callback(h.snapshot);
+  assert.deepEqual(seekTargets(h), [36000]);
+  // 先把重试预算耗到上限，之后任何「重建绑定」都会把 seekAttempts 清零并立刻再跳一次。
+  for (let index = 0; index < 3; index += 1) {
+    clock.advance(1000);
+    tick();
+  }
+  assert.equal(seekTargets(h).length, 3, '预算耗尽后不再发起');
+  // 宿主 trackchange 的派发条件是 revision 变化（EchoPluginPlayer.cpp:543），
+  // 同曲目换源/重发同样落在这里。
+  trackChange();
+  clock.advance(1000);
+  tick();
+  assert.equal(seekTargets(h).length, 3, '同曲目 trackchange 不得重建绑定并重新发起 seek');
+
+  // 真换歌必须照旧重建：新曲目立刻拿到自己的跳转与预算。
+  h.snapshot.track = { id: 'track-2', hash: 'b'.repeat(32), songId: '456' };
+  trackChange();
+  assert.deepEqual(seekTargets(h).slice(3), [36000], '换歌后立即为新曲目跳转');
+  clock.advance(1000);
+  h.snapshot.positionMs = 55000;
+  tick();
+  assert.equal(callsOf(h, 'next').length, 1, '新曲目高潮结束后切一次');
+  trackChange();
+  clock.advance(1000);
+  tick();
+  assert.equal(callsOf(h, 'next').length, 1, '同曲目 revision 变更不得复活 skipped');
+  // 回到段起点之前才算新一轮（既有行为，证明上面不是恒真）。
+  h.snapshot.positionMs = 5000;
+  clock.advance(1000);
+  tick();
+  h.snapshot.positionMs = 55000;
+  clock.advance(1000);
+  tick();
+  assert.equal(callsOf(h, 'next').length, 2, '重播同一段仍可再切');
+});
+
+// 上一条锁的是「同曲目换源不清预算」；这条锁它的对偶：MV 进/出是**插件自己**发起的整曲重播
+// （reloadCurrentSource → playIndex），位置回到 0，必须重新装填，否则重试预算耗尽过的曲目
+// 在 MV 往返之后再也跳不到高潮——那是本轮改动引入的新行为，不是宿主既有的。
+test('进出 MV 的整曲重播让速刷重新装填，同曲目换源不会', async (t) => {
+  const clock = withClock(t);
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  h.ctx.player.climax = climaxModel([{ start: 0.6, end: 0.9 }]);
+  h.snapshot.positionMs = 5000;
+  await h.patch({ speedrun: true, mvAudio: true });
+  h.ctx.playlist.snapshot = [{ active: true, count: 3, currentIndex: 2 }];
+  h.commands.get('miaomiao.speedrun')({ active: true });
+  const tick = () => h.latestPlayer('miaomiao-preview', 'timeupdate').callback(h.snapshot);
+  const trackChange = () => h.latestPlayer('miaomiao-track', 'trackchange').callback(h.snapshot);
+  assert.deepEqual(seekTargets(h), [36000]);
+  for (let index = 0; index < 3; index += 1) {
+    clock.advance(1000);
+    tick();
+  }
+  assert.equal(seekTargets(h).length, 3, '重试预算已耗尽');
+
+  // 进 MV：绑定成立后宿主按 playIndex 重播同一行 → 同曲目 trackchange、位置归零。
+  h.commands.get('miaomiao.mvAudio')();
+  assert.equal(h.ctx.ui.state.mvActive, true);
+  h.snapshot.positionMs = 0;
+  trackChange();
+  // 出 MV：同样是插件发起的整曲重播。
+  await h.patch({ mvAudio: false });
+  assert.equal(h.ctx.ui.state.mvActive, false, '关闭开关已解除绑定');
+  h.snapshot.positionMs = 0;
+  trackChange();
+  clock.advance(1000);
+  tick();
+  assert.deepEqual(
+    seekTargets(h).slice(3),
+    [36000],
+    'MV 往返之后必须重新发起高潮跳转（绑定需重新装填）',
+  );
+
+  // 反向对照：紧接着的一次同曲目换源（不是插件发起的重播）仍旧不得清掉 skipped/预算。
+  const seeks = seekTargets(h).length;
+  h.snapshot.positionMs = 55000;
+  tick();
+  trackChange();
+  clock.advance(1000);
+  tick();
+  assert.equal(seekTargets(h).length, seeks, '普通同曲目换源仍然不重建绑定');
+});
+
+test('伴唱多轨播放中拒绝切换 MV 音频，普通目录音源路径不变', async (t) => {
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  await h.patch({ mvAudio: true });
+  h.ctx.playlist.snapshot = [{ active: true, count: 3, currentIndex: 2 }];
+  h.snapshot.sourceKind = 'lanes';
+  h.playerCalls.length = 0;
+  h.commands.get('miaomiao.mvAudio')();
+  assert.deepEqual(h.playerCalls, [], '不得用 reloadCurrentSource 把三条伴唱音轨顶成 MV');
+  assert.equal(h.ctx.ui.state.mvActive, false, '不建立 MV 绑定');
+  assert.deepEqual(
+    h.toasts.map((entry) => [entry.level, entry.message, entry.options.durationMs]),
+    [['info', '伴唱多轨播放中，暂不支持切换 MV 音频', 3000]],
+  );
+
+  // 反向对照：同一首歌在普通目录音源下照旧「绑定 + 重播当前行」，
+  // 证明上面三条不是因为整条命令链坏掉才通过的。
+  h.snapshot.sourceKind = 'catalog';
+  h.commands.get('miaomiao.mvAudio')();
+  assert.equal(h.ctx.ui.state.mvActive, true);
+  assert.deepEqual(h.playerCalls, [{ name: 'playIndex', index: 2 }]);
+  assert.equal(h.toasts.length, 1, '正常路径不新增提示');
+});
+
+// 这道门只在宿主真的上报了音源种类时才生效：sourceKind 是 0.1.16 才进 snapshot 的键
+// （EchoPluginPlayer.cpp:460），更早的宿主给的是 undefined。缺字段必须当成「不是多轨」，
+// 否则 MV 功能在旧宿主上整体失效。
+test('宿主未上报 sourceKind 时 MV 切换照旧生效', async (t) => {
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  await h.patch({ mvAudio: true });
+  h.ctx.playlist.snapshot = [{ active: true, count: 3, currentIndex: 2 }];
+  delete h.snapshot.sourceKind;
+  h.playerCalls.length = 0;
+  h.commands.get('miaomiao.mvAudio')();
+  assert.equal(h.ctx.ui.state.mvActive, true, '缺字段时照常建立绑定');
+  assert.deepEqual(h.playerCalls, [{ name: 'playIndex', index: 2 }]);
+  assert.equal(h.toasts.length, 0, '不得弹出多轨提示');
+});
+
+// ── 会员缓存的新鲜度与退避 ──
+
+const settleMicrotasks = async (turns = 6) => {
+  for (let index = 0; index < turns; index += 1)
+    await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+test('会员信息永远拿不到 listening_speed 时按 TTL 退避，换账号与到期仍重新请求', async (t) => {
+  const clock = withClock(t);
+  const h = await makeHarness({ settings: { completionExp: true } });
+  t.after(() => h.dispose());
+  const names = [];
+  h.ctx.kugou.account = { loggedIn: true, userId: 'u-1' };
+  h.ctx.kugou.request = (name) => {
+    names.push(name);
+    // 免费/降级账号：detail 有结构字段，userGradeInfo 里就是没有 listening_speed。
+    if (name === 'userVipDetail') return operation({ user_type_code: 0 });
+    return operation({});
+  };
+  const trackChange = () => h.latestPlayer('miaomiao-track', 'trackchange').callback(h.snapshot);
+  const before = { ...h.ctx.ui.state };
+  trackChange();
+  await settleMicrotasks();
+  assert.deepEqual(names, ['userVipDetail', 'userGradeInfo'], '一轮只发这两个请求');
+  // 旧判定要求 detail 与 listening_speed 同时到位，这类账号永远过不了 → 每次触发都重发。
+  trackChange();
+  trackChange();
+  clock.advance(60_000);
+  trackChange();
+  await settleMicrotasks();
+  assert.equal(names.length, 2, 'TTL 窗口内不得重发（换歌也只认 userId + 时间窗）');
+  assert.equal(h.ctx.ui.state.vipSpeed, before.vipSpeed, '复用缓存不得改变识别出的倍速');
+  assert.equal(h.ctx.ui.state.vipSpeedKnown, true);
+
+  clock.advance(VIP_CACHE_TTL_MS);
+  trackChange();
+  await settleMicrotasks();
+  assert.equal(names.length, 4, 'TTL 到期后照常刷新一次');
+
+  h.ctx.kugou.account = { loggedIn: true, userId: 'u-2' };
+  h.ctx.kugou.accountChanged.emit();
+  await settleMicrotasks();
+  assert.equal(names.length, 6, '换账号必须立即为新账号补发一轮');
+});
+
+test('两个会员请求全失败时在内存里退避，且不写盘、不改识别结果', async (t) => {
+  const clock = withClock(t);
+  const h = await makeHarness({ settings: { completionExp: true } });
+  t.after(() => h.dispose());
+  let calls = 0;
+  h.ctx.kugou.account = { loggedIn: true, userId: 'u-1' };
+  h.ctx.kugou.request = () => {
+    calls += 1;
+    return { state: 3, errorCode: 'Unavailable', errorMessage: 'network down' };
+  };
+  const trackChange = () => h.latestPlayer('miaomiao-track', 'trackchange').callback(h.snapshot);
+  trackChange();
+  await settleMicrotasks();
+  assert.equal(calls, 2, '第一轮确实发了两个请求');
+  assert.deepEqual(
+    h.ioWrites.filter((entry) => entry.key === 'vip-cache'),
+    [],
+    '全失败不得把壳记录写到磁盘',
+  );
+  trackChange();
+  trackChange();
+  await settleMicrotasks();
+  assert.equal(calls, 2, '持续失败也要按 TTL 退避，不能每首歌重发');
+  // 壳记录必须解析出与「无缓存」完全相同的倍速：未知来源 + 1× 保守兜底。
+  assert.equal(h.ctx.ui.state.vipSpeed, 1);
+  assert.equal(h.ctx.ui.state.vipSpeedKnown, false);
+
+  // 换账号仍然立刻重试：退避只针对同一个 userId。
+  h.ctx.kugou.account = { loggedIn: true, userId: 'u-2' };
+  h.ctx.kugou.accountChanged.emit();
+  await settleMicrotasks();
+  assert.equal(calls, 4, 'accountChanged 清空缓存后必须重试');
+
+  // 有旧数据时壳必须逐字段复用：彻底失败只该换来退避，不该把已识别出的倍速打回未知。
+  let failNow = false;
+  const grade = { 'u-3': { listening_speed: 3 }, 'u-4': {} };
+  h.ctx.kugou.request = (name) => {
+    calls += 1;
+    if (failNow) return { state: 3, errorCode: 'Unavailable', errorMessage: 'network down' };
+    if (name === 'userGradeInfo') return operation(grade[h.ctx.kugou.account.userId] ?? {});
+    return operation(h.ctx.kugou.account.userId === 'u-4' ? { user_type_code: 13 } : {});
+  };
+  const failRound = async (userId, expected, points) => {
+    h.ctx.kugou.account = { loggedIn: true, userId };
+    h.ctx.kugou.accountChanged.emit();
+    await settleMicrotasks();
+    assert.equal(h.ctx.ui.state.vipSpeed, expected, `${userId} 的成功轮先取到倍率`);
+    const writesBefore = h.ioWrites.filter((entry) => entry.key === 'vip-cache').length;
+    const callsBefore = calls;
+    failNow = true;
+    // 先让 TTL 到期，否则新鲜度闸门直接把这一轮挡住，测不到失败分支。
+    clock.advance(VIP_CACHE_TTL_MS);
+    h.snapshot.track = { id: 'track-' + userId, hash: 'd'.repeat(32), songId: '999' };
+    trackChange();
+    await settleMicrotasks();
+    assert.equal(calls, callsBefore + 2, `${userId} 失败轮确实发了两个请求`);
+    // 失败分支不推 setState，能观察 effectiveSpeed 的只有完播经验这一路（ended → 估算）。
+    h.latestPlayer('miaomiao-ended', 'ended').callback(h.snapshot);
+    assert.equal(
+      h.toasts.filter((entry) => /经验值/.test(entry.message)).at(-1)?.message,
+      experienceMessage(points),
+      `${userId} 彻底失败后仍复用旧字段，不得打回 1× 兜底`,
+    );
+    assert.equal(
+      h.ioWrites.filter((entry) => entry.key === 'vip-cache').length,
+      writesBefore,
+      '壳记录只写内存，不落盘',
+    );
+    h.snapshot.track = { id: 'track-' + userId + '-b', hash: 'e'.repeat(32), songId: '998' };
+    trackChange();
+    clock.advance(VIP_CACHE_TTL_MS - 1000);
+    trackChange();
+    await settleMicrotasks();
+    assert.equal(calls, callsBefore + 2, `${userId} 失败后同样按 TTL 退避`);
+    failNow = false;
+  };
+  // 来源一：userGradeInfo.listening_speed。丢掉它会把 3× 打回 1×（60s → 1 经验）。
+  await failRound('u-3', 3, 3);
+  // 来源二：userVipDetail 的会员结构（该账号没有 listening_speed）。丢掉 detail 同样打回 1×。
+  await failRound('u-4', 1.5, 2);
+});
+
+// ── 完播经验与 FM 预测（只锁既有行为，不改产品代码）──
+
+test('完播经验端到端：ended 出提示、时长取自快照、换账号后按新倍速重算', async (t) => {
+  const h = await makeHarness({ settings: { completionExp: true } });
+  t.after(() => h.dispose());
+  const byUser = { 'u-1': 2, 'u-2': 3 };
+  const names = [];
+  h.ctx.kugou.account = { loggedIn: true, userId: 'u-1' };
+  h.ctx.kugou.request = (name) => {
+    names.push(name);
+    if (name !== 'userGradeInfo') return operation({});
+    return operation({ listening_speed: byUser[h.ctx.kugou.account.userId] });
+  };
+  assert.ok(h.latestPlayer('miaomiao-ended', 'ended'), 'completionExp 必须挂上 ended');
+  const expToasts = () => h.toasts.filter((entry) => /经验值/.test(entry.message));
+  const ended = () => h.latestPlayer('miaomiao-ended', 'ended').callback(h.snapshot);
+  h.latestPlayer('miaomiao-track', 'trackchange').callback(h.snapshot);
+  await settleMicrotasks();
+  assert.equal(h.ctx.ui.state.vipSpeed, 2, '当前账号的 listening_speed 参与估算');
+
+  ended();
+  assert.deepEqual(
+    expToasts().map((entry) => [entry.level, entry.message, entry.options.durationMs]),
+    [['success', experienceMessage(2), 3000]],
+    '60s × 2 倍速 = 2 经验',
+  );
+  // 字面量锁：文案模板改了这里必须炸，不能只靠 experienceMessage 同义回算。
+  assert.equal(expToasts().at(-1).message, '本次播放预计增加2经验值');
+
+  // 审查项里「第二次 ended 必须静默（去重）」的前提被证伪：showCompletionExperience
+  // 只读快照时长（entry.ts:428-438），activeTrack=null 根本不参与判定，插件端没有去重闸。
+  // 宿主每首歌只在 eof 发一次 ended（crates/echo-audio/src/lib.rs:793-816），所以这里锁住
+  // 既有行为「重复投递会重复提示」，而不是伪造一个不存在的去重。
+  ended();
+  assert.equal(expToasts().length, 2, '既有行为：重复 ended 仍会提示（无去重）');
+
+  // 时长来源是快照优先，不是上一轮记住的曲目时长。
+  h.snapshot.durationMs = 180_000;
+  ended();
+  assert.equal(expToasts().at(-1).message, '本次播放预计增加6经验值');
+  h.snapshot.durationMs = 60_000;
+
+  // 换账号：清缓存 → 立刻重发一轮 → 新倍率参与下一次完播。
+  const beforeSwitch = names.length;
+  h.ctx.kugou.account = { loggedIn: true, userId: 'u-2' };
+  h.ctx.kugou.accountChanged.emit();
+  await settleMicrotasks();
+  assert.deepEqual(
+    names.slice(beforeSwitch),
+    ['userVipDetail', 'userGradeInfo'],
+    'accountChanged 必须清空缓存并重新请求',
+  );
+  assert.equal(h.ctx.ui.state.vipSpeed, 3);
+  ended();
+  assert.equal(expToasts().at(-1).message, '本次播放预计增加3经验值');
+});
+
+test('私人 FM 的预告走 pickFmNext：随机模式照样预告，缓冲兜底跳过已在队列的行', async (t) => {
+  const clock = withClock(t);
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  h.setQueueRows([
+    { title: 'A', artistText: 'a', resourceId: 'a-1' },
+    { title: 'B', artistText: 'b', resourceId: 'b-2' },
+  ]);
+  h.snapshot.personalFm = true;
+  // 随机模式在普通队列里明确「不可预测」（settings.ts:163 直接 return null）。
+  // FM 判定排在 playMode 之前（entry.ts:254-258），否则这里一条预告都不会有。
+  h.snapshot.playMode = 2;
+  await h.patch({ nextPreview: true });
+  const tick = () => h.latestPlayer('miaomiao-preview', 'timeupdate').callback(h.snapshot);
+  const previews = () => h.toasts.filter((entry) => /即将播放/.test(entry.message));
+  const round = (trackId, index) => {
+    h.snapshot.track = { id: trackId, hash: 'c'.repeat(32), songId: '789' };
+    h.ctx.playlist.snapshot = [{ active: true, count: 2, currentIndex: index }];
+    clock.advance(1000);
+    h.latestPlayer('miaomiao-track', 'trackchange').callback(h.snapshot);
+    h.snapshot.positionMs = 58000;
+    clock.advance(1000);
+    tick();
+  };
+
+  h.ctx.playlist.snapshot = [{ active: true, count: 2, currentIndex: 0 }];
+  h.snapshot.positionMs = 58000;
+  tick();
+  assert.deepEqual(
+    previews().map((entry) => entry.message),
+    ['即将播放：B - b'],
+    'FM 下一位取队列后一行，且不受随机模式影响',
+  );
+
+  // 走到末行：队列里没有后一位，改从 fm.sideTracks 兜底；与队列行 resourceId 重合的
+  // 缓冲条目（b-2）必须跳过，否则会把已经在队列里的歌再预告一次。
+  h.snapshot.fm.sideTracks = [
+    { id: 'b-2', title: 'dup', artist: 'd' },
+    { id: 's-9', title: 'S', artist: 's' },
+  ];
+  round('track-2', 1);
+  assert.deepEqual(
+    previews().map((entry) => entry.message),
+    ['即将播放：B - b', '即将播放：S - s'],
+  );
+
+  // 缓冲也空了 → 没有 hint：既不预告，也不烧掉本轮（下一条仍能预告）。
+  h.snapshot.fm.sideTracks = [];
+  round('track-3', 1);
+  assert.equal(previews().length, 2, 'FM 无候选时保持静默');
+  h.snapshot.fm.sideTracks = [{ id: 's-8', title: 'T', artist: 't' }];
+  h.snapshot.personalFm = false;
+  h.snapshot.playMode = 0;
+  round('track-4', 1);
+  assert.deepEqual(
+    previews()
+      .map((entry) => entry.message)
+      .at(-1),
+    '即将播放：A - a',
+    '退出 FM 后回到列表循环的回绕预测，不再读 sideTracks',
+  );
+
+  // 兜底对照：宿主整张 fm map 都没给（0.1.15 及以前的 snapshot 形态）。公共夹具现在恒带
+  // fm.sideTracks，不显式删掉就等于永远测不到 snapshot.fm?.sideTracks 的可选链那一侧。
+  const before = previews().length;
+  delete h.snapshot.fm;
+  h.snapshot.personalFm = true;
+  round('track-5', 1);
+  assert.equal(previews().length, before, '缺整张 fm map 时按无候选处理，不得抛错');
+  h.snapshot.personalFm = false;
+  round('track-6', 1);
+  assert.equal(previews().length, before + 1, '缺 fm map 不影响退出 FM 后的队列预测');
+});
+
+test('顺序播放到末行不预告；队列数据未就绪只推迟不烧轮次', async (t) => {
+  const clock = withClock(t);
+  const h = await makeHarness();
+  t.after(() => h.dispose());
+  h.setQueueRows([
+    { title: 'A', artistText: 'a' },
+    { title: 'B', artistText: 'b' },
+  ]);
+  // 宿主 PlayMode：0 列表循环、1 单曲循环、2 随机、3 顺序（PlaybackService.h:147-152）。
+  h.snapshot.playMode = 3;
+  await h.patch({ nextPreview: true });
+  const tick = () => h.latestPlayer('miaomiao-preview', 'timeupdate').callback(h.snapshot);
+  const previews = () => h.toasts.filter((entry) => /即将播放/.test(entry.message));
+
+  h.ctx.playlist.snapshot = [{ active: true, count: 2, currentIndex: 1 }];
+  h.snapshot.positionMs = 58000;
+  tick();
+  assert.equal(previews().length, 0, '顺序播放在末行会停下，不该预告');
+
+  // 正向对照：同一轮里只把 currentIndex 挪回非末行就必须预告，
+  // 证明上一条不是链路坏掉（时长/节流/注册）造成的恒真。
+  h.ctx.playlist.snapshot = [{ active: true, count: 2, currentIndex: 0 }];
+  clock.advance(1000);
+  tick();
+  assert.deepEqual(
+    previews().map((entry) => entry.message),
+    ['即将播放：B - b'],
+  );
+
+  // 换到新曲目 + 队列还没就绪（count 0 → 空行表）：同样只推迟。
+  h.snapshot.track = { id: 'track-2', hash: 'b'.repeat(32), songId: '456' };
+  clock.advance(1000);
+  h.latestPlayer('miaomiao-track', 'trackchange').callback(h.snapshot);
+  h.ctx.playlist.snapshot = [{ active: true, count: 0, currentIndex: 0 }];
+  h.setQueueRows([]);
+  clock.advance(1000);
+  tick();
+  assert.equal(previews().length, 1, '无候选时留到下一次 timeupdate');
+
+  // 队列到达后同一轮照常预告。
+  h.setQueueRows([{ title: 'C', artistText: 'c' }]);
+  h.ctx.playlist.snapshot = [{ active: true, count: 1, currentIndex: 0 }];
+  h.snapshot.playMode = 0;
+  clock.advance(1000);
+  tick();
+  assert.deepEqual(
+    previews().map((entry) => entry.message),
+    ['即将播放：B - b', '即将播放：C - c'],
   );
 });
 

@@ -13,6 +13,7 @@ import {
 } from 'echo:plugin-sdk';
 import {
   DEFAULT_SETTINGS,
+  PREVIEW_LEAD_MS,
   UNKNOWN_SPEED,
   VIP_CACHE_TTL_MS,
   estimateExperience,
@@ -55,8 +56,9 @@ const VIP_STORAGE_KEY = 'vip-cache';
 const CLICK_GUARD_MS = 350;
 /** 每次 timeupdate 都要扫一遍队列，节流到 250ms。 */
 const PREVIEW_TICK_MS = 250;
-/** 播放模式：0 列表循环、1 单曲循环、2 随机、3 顺序。 */
+/** 播放模式：0 列表循环、1 单曲循环、2 随机、3 顺序（PlaybackService.h:147-152 的 PlayMode）。 */
 const MODE_LIST_LOOP = 0;
+const MODE_SINGLE_LOOP = 1;
 
 let desired: Settings = normalizeSettings(DEFAULT_SETTINGS);
 let writes: Promise<unknown> = Promise.resolve();
@@ -73,6 +75,8 @@ interface ActiveTrack {
   identity: string;
   durationMs: number;
   previewShown: boolean;
+  /** 上一次可观测位置（ms）；-1 表示本轮还没读到过位置。仅用于单曲循环的回绕判定。 */
+  lastPositionMs: number;
 }
 
 let activeTrack: ActiveTrack | null = null;
@@ -234,7 +238,12 @@ const rememberTrack = (ctx: EchoPluginContext): void => {
     if (track.durationMs > 0) activeTrack.durationMs = track.durationMs;
     return;
   }
-  activeTrack = { identity: track.identity, durationMs: track.durationMs, previewShown: false };
+  activeTrack = {
+    identity: track.identity,
+    durationMs: track.durationMs,
+    previewShown: false,
+    lastPositionMs: -1,
+  };
   previewTickAt = 0;
 };
 
@@ -277,12 +286,10 @@ const loadVipDetail = (ctx: EchoPluginContext): void => {
   const session = sessionEpoch;
   const now = Date.now();
   const current = vipCache.userId === userId ? vipCache : null;
-  if (
-    current &&
-    current.detail &&
-    current.listeningSpeed !== null &&
-    now - current.fetchedAt < VIP_CACHE_TTL_MS
-  ) {
+  // 新鲜度只看「同一个 userId + 时间窗」：旧判定还要求 detail 与 listening_speed 同时到位，
+  // 而免费/降级账号的 userGradeInfo 根本没有 listening_speed（settings.ts 的 resolveSpeed
+  // 本来就有「只有 detail」这条降级路径），于是这类账号每一首歌、每一次激活都重发两个请求。
+  if (current && now - current.fetchedAt < VIP_CACHE_TTL_MS) {
     refreshSpeed(ctx);
     return;
   }
@@ -299,7 +306,20 @@ const loadVipDetail = (ctx: EchoPluginContext): void => {
         ctx.kugou.account.userId !== userId
       )
         return;
-      if (!detailResult.ok && !gradeResult.ok) return;
+      if (!detailResult.ok && !gradeResult.ok) {
+        // 彻底失败也要留下时间戳，否则零退避：每次 trackchange / 激活都重发一对请求。
+        // 只写内存、不写盘——网络抖动不该被固化成持久缓存；字段沿用旧值，
+        // 空壳经 resolveSpeed 解析出的结果与「无缓存」逐字段相同（UNKNOWN_SPEED 兜底），
+        // 所以退避不会改变识别结论，只减少请求次数。
+        vipCache = normalizeVipCache({
+          userId,
+          fetchedAt: Date.now(),
+          detail: current?.detail ?? null,
+          listeningSpeed: current?.listeningSpeed ?? null,
+        });
+        refreshSpeed(ctx);
+        return;
+      }
       const detail =
         detailResult.ok &&
         detailResult.value &&
@@ -341,15 +361,63 @@ const loadVipDetail = (ctx: EchoPluginContext): void => {
   });
 };
 
-const showPreview = (ctx: EchoPluginContext): void => {
-  if (!desired.nextPreview || !activeTrack || activeTrack.previewShown) return;
+/**
+ * 单曲循环的回绕判定。宿主在 LoopFile 下由 `restart_loop_if_enabled` 就地重启解码并跳过
+ * `mark_playback_idle_after_end`（crates/echo-audio/src/lib.rs:1108-1112、:793-816），
+ * 于是这一轮既不发 `ended`（EchoPluginPlayer.cpp:120 只在 playbackEnded 时派发），
+ * 也不发 `trackchange`（revision = sourceRevision，同文件 :246，循环不换源），
+ * `previewShown` 没有任何地方复位——第二轮之后不再弹预告。
+ *
+ * 窗口宽度沿用 PREVIEW_LEAD_MS（settings.ts:2 的 5s），依据三条宿主事实：
+ * - `time_update` 每 250ms 最多一条（lib.rs:1002 的 tick，:1130 用它做节拍），插件自己也按
+ *   PREVIEW_TICK_MS=250ms 节流，相邻两拍最多差 ~500ms，5s 的末尾窗口不会漏掉回绕前的位置；
+ * - `previewShown` 为真就意味着上一拍读到过 [duration-5s, duration)（shouldPreview），
+ *   所以「上一次位置 >= duration-5s」本身就是跑到过末尾的充分证据，不必另立阈值；
+ * - 回绕后宿主把 time_pos 归零（lib.rs:1570）再异步重开解码器（:1588-1596），
+ *   第一条位置回报必然贴着 0。
+ * 两个窗口各取 5s，并要求时长 > 2×5s 才判定，否则「从末尾拖到开头」的手动 seek
+ * 与真回绕在位置上不可区分。加上 playMode 门（见 armLoopRound），非循环模式的行为不变。
+ */
+const loopWrapped = (previous: number, position: number, durationMs: number): boolean => {
+  if (!Number.isFinite(previous) || !Number.isFinite(position)) return false;
+  if (!(durationMs > PREVIEW_LEAD_MS * 2)) return false;
+  if (previous < durationMs - PREVIEW_LEAD_MS) return false;
+  return position >= 0 && position <= PREVIEW_LEAD_MS;
+};
+
+/**
+ * 回绕后复位「本轮已预告」。只写 previewShown，绝不碰 previewTickAt；模式门在调用点，
+ * 未命中回绕时 showPreview 的状态写入序列与改动前完全一致。
+ * 完播经验（ended 路径）不在此补发——宿主在循环里根本不结束这一轨，服务端这一轮也还没
+ * 结算（PlaybackOutputController.cpp:338-349 的 m_listening.flush(true) 同被跳过），
+ * 补发会与实际到账不符，留作已知局限。
+ */
+const armLoopRound = (previous: number, position: number, durationMs: number): void => {
+  const track = activeTrack;
+  if (!track?.previewShown) return;
+  if (!loopWrapped(previous, position, durationMs)) return;
+  track.previewShown = false;
+};
+
+const showPreview = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot): void => {
+  if (!desired.nextPreview || !activeTrack) return;
+  // 位置记账从「只在未预告时读」变成每拍都读，所以复用 timeupdate 自带的快照，
+  // 不再额外走一次 player.snapshot（宿主每次取值都重编整包状态表）。
+  const snapshot = eventSnapshot ?? ctx.player.snapshot;
+  const reported = Number(snapshot?.durationMs);
+  const durationMs = Number.isFinite(reported) && reported > 0 ? reported : activeTrack.durationMs;
+  const position = Number(snapshot?.positionMs ?? ctx.player.positionMs);
+  // 位置要在任何早退之前记账：否则 previewShown 为真的那几拍会把 lastPositionMs 冻在
+  // 结尾窗口里，「中段拖回开头」与真回绕就无法区分（loopWrapped 的上一拍判据失效）。
+  const previous = activeTrack.lastPositionMs;
+  activeTrack.durationMs = durationMs;
+  if (Number.isFinite(position) && position >= 0) activeTrack.lastPositionMs = position;
+  // 只有单曲循环需要插件自己判轮回；其余模式交给宿主的 ended / trackchange。
+  if (Number(snapshot?.playMode) === MODE_SINGLE_LOOP) armLoopRound(previous, position, durationMs);
+  if (activeTrack.previewShown) return;
   const now = Date.now();
   if (now - previewTickAt < PREVIEW_TICK_MS) return;
   previewTickAt = now;
-  const snapshot = ctx.player.snapshot;
-  const durationMs = Number(snapshot?.durationMs);
-  if (Number.isFinite(durationMs) && durationMs > 0) activeTrack.durationMs = durationMs;
-  const position = Number(snapshot?.positionMs ?? ctx.player.positionMs);
   if (!shouldPreview(position, activeTrack.durationMs)) return;
   const hint = nextTrackHint(ctx);
   // 队列/FM 数据尚未就绪时留到下一次 timeupdate 再试，而不是提前放弃。
@@ -418,12 +486,18 @@ const jumpToClimaxStart = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnaps
 };
 
 const beginSpeedTrack = (ctx: EchoPluginContext, eventSnapshot?: PlaybackSnapshot): void => {
+  const snapshot = eventSnapshot ?? ctx.player.snapshot;
+  const identity = trackIdentity(snapshot);
+  // 宿主按 revision 变化派发 trackchange（EchoPluginPlayer.cpp:543），同曲目换源/重发也会来；
+  // 无条件重建会把 skipped 与 seekAttempts 一起清零 → 同一段高潮可能二次 next()。
+  // 身份没变就保留现有绑定：宿主 clock.trackSeq 恒为 "0"，只有 track.id/hash 能区分曲目
+  // （见 trackIdentity 注释），所以比对口径与 runSpeedTick 的换绑判定一致。
+  if (speedTrack && identity && speedTrack.identity === identity) return;
   speedTrack = null;
   if (!speedrunActive || !desired.speedrun || disposed || !ctx.active) return;
-  const snapshot = eventSnapshot ?? ctx.player.snapshot;
   if (!snapshot || !snapshot.hasTrack) return;
   speedTrack = {
-    identity: trackIdentity(snapshot),
+    identity,
     seekAttempts: 0,
     lastSeekAt: 0,
     skipped: false,
@@ -528,6 +602,12 @@ const clearMvBinding = (ctx: EchoPluginContext): void => {
 
 /** 重新解析当前曲目音源：有队列行时重播该行（宿主 retry 同款路径），否则停后重播。 */
 const reloadCurrentSource = (ctx: EchoPluginContext): void => {
+  // 我们自己发起的整曲重播会让速刷从头再走一遍，但同曲目重播不派发 trackchange
+  // （宿主只在 revision 变化时派，EchoPluginPlayer.cpp:543），beginSpeedTrack 的身份门
+  // 因此不会重建 —— 上一轮耗尽的 seekAttempts 会跟着留下，这一轮永远不跳。
+  // 只补预算、不清绑定：绑定还在，起播后的首个 timeupdate 就会重新跳转；
+  // 而绑定期间（MV 播放中）不该跳，runSpeedTick 的 mvBindingActive 门保持权威。
+  if (speedTrack) speedTrack.seekAttempts = 0;
   const index = activeQueueIndex(ctx);
   if (index >= 0) {
     void awaitOperation(ctx.player.playIndex(index)).then(
@@ -553,6 +633,18 @@ const setMvAudioActive = (ctx: EchoPluginContext): void => {
   if (mvBindingActive(ctx)) return;
   const snapshot = ctx.player.snapshot;
   if (!snapshot || !snapshot.hasTrack) return;
+  // 伴唱多轨进行中（宿主 `m_sourceKind = multiSource() ? "lanes" : "catalog"`，
+  // services/playback/PlaybackService.cpp:1144；快照键出自 EchoPluginPlayer.cpp:460）：
+  // 下面的 reloadCurrentSource 会把三条伴唱音轨整个顶成 MV，且不留任何提示。
+  // 这个值在一轮多轨里不会被换掉：唯一能改写它的 adoptResolvedSource（:1220-1226）只在
+  // m_pendingSourceIdentity 非空时动手，而挂 pending 的 resolve() 要么在多轨分支的 else 里
+  // （:1184-1190），要么被 live() 门挡下（:1361），要么在 refreshCurrentSource 的
+  // multiSource 早退之后（:1709）——换音质/切模式都不会把 "lanes" 洗成 "catalog"。
+  // 与上一行的 mvBindingActive 同形状早退，区别是这里必须把原因说出来——用户确实点了。
+  if (String(snapshot.sourceKind ?? '') === 'lanes') {
+    void ctx.toast.info('伴唱多轨播放中，暂不支持切换 MV 音频', { durationMs: 3000 });
+    return;
+  }
   const hash = mvTrackHash(snapshot);
   const songId = Number(snapshot.track?.songId ?? 0);
   if (!/^[0-9a-f]{32}$/.test(hash) || !Number.isFinite(songId) || songId <= 0) {
@@ -852,6 +944,13 @@ function syncRegistrations(ctx: EchoPluginContext): void {
     ),
   );
 
+  // 锚点选 lyricOffsetAction-0（宿主 PlaybackLyricTools.qml:50-53 的 Repeater model
+  // [-1, 1, 0] 生成，即「重置单曲偏移」那颗）：它默认 opacity 为 0 但按文件头注释
+  // 「retains its slot」一直占位，落点是第一组末尾，与上游 apple-music-style 同锚点。
+  // opacity 为 0 不会压住贡献——operation:'insert' + position:'after' 的工厂走 sibling
+  // 分支（EchoUiContribution.cpp:771-772 传 sibling=true，:168-181 的 suspended() 只看
+  // 锚点父项 measurable(parent)），排布是 stackAfter(anchor)（:853-854），与锚点自身的
+  // visible/opacity 无关。不用 lyricTextAction-copy：它整组 visible 依赖 lyrics.count（:78）。
   syncSlot(speedrunSlot, desired.speedrun, () =>
     ctx.ui.parts.contribute(
       'speed-run',
@@ -937,7 +1036,7 @@ function syncRegistrations(ctx: EchoPluginContext): void {
         syncMvBinding(ctx);
         runSpeedTick(ctx, snapshot);
         if (!desired.nextPreview || !activeTrack) return;
-        showPreview(ctx);
+        showPreview(ctx, snapshot);
       },
       false,
     ),
