@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "id": "apple-music-style",
   "name": "Apple Music 风格播放页",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "苹果风味播放页皮肤：左侧封面与播放控制，右侧 AMLL 风格逐字歌词，封面模糊背景。",
   "author": "Oneday5799",
   "license": "MIT",
@@ -21,6 +21,7 @@
       "ui.lyricsPage.hostBackground",
       "playback.context",
       "playback.climax",
+      "playback.properties",
       "ui.navigation",
       "text.glyphs",
       "graphics.glyphRun.canvas",
@@ -36,7 +37,7 @@
   "contexts": ["main"],
   "tags": ["播放页", "歌词", "皮肤"],
   "distribution": {
-    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/apple-music-style-v1.0.3/apple-music-style-1.0.3.echomod",
-    "sha256": "196a1ce95ed297d92b89439fe7173b6e1dae268967db2aceb089240daa374c3e"
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/apple-music-style-v1.0.4/apple-music-style-1.0.4.echomod",
+    "sha256": "02fada41f8cba1e7707935f725e477f4cc65648c318022c717e8a5a343016e9f"
   }
 }
