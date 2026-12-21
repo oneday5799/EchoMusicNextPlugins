@@ -793,7 +793,8 @@ declare module 'echo:plugin-sdk' {
     readonly surface: string;
     readonly player: EchoPluginPlayer;
     readonly snapshot: PlaybackSnapshot;
-    readonly changed: QtSignal;
+    readonly activeChanged: QtSignal;
+    readonly snapshotChanged: QtSignal;
     readonly aboutToClose: QtSignal;
     closeSkinSettings(): EchoPluginOperation;
     command(action: PresentationCommand, arguments?: PresentationArguments): EchoPluginOperation;
@@ -1339,6 +1340,32 @@ declare module 'echo:plugin-sdk' {
     readonly track: PluginTrack;
   }
   export interface EchoPluginPlayer {
+    /** Same data as snapshot.track. Updated on source revision or track metadata changes. */
+    readonly currentTrack: PluginTrack;
+    readonly playMode: number;
+    readonly playModeChanged: QtSignal;
+    readonly favorite: boolean;
+    readonly favoriteChanged: QtSignal;
+    readonly favoriteBusy: boolean;
+    readonly favoriteBusyChanged: QtSignal;
+    readonly personalFm: boolean;
+    readonly personalFmChanged: QtSignal;
+    readonly coverColor: QtColor;
+    readonly coverColorChanged: QtSignal;
+    readonly currentTrackChanged: QtSignal;
+    readonly revisionChanged: QtSignal;
+    readonly titleChanged: QtSignal;
+    readonly artistChanged: QtSignal;
+    readonly albumChanged: QtSignal;
+    readonly coverUrlChanged: QtSignal;
+    readonly loadingChanged: QtSignal;
+    readonly hasTrackChanged: QtSignal;
+    readonly errorMessageChanged: QtSignal;
+    readonly playingChanged: QtSignal;
+    readonly durationMsChanged: QtSignal;
+    readonly volumeChanged: QtSignal;
+    readonly speedChanged: QtSignal;
+
     readonly clock: PlaybackClockSnapshot;
     readonly clockChanged: QtSignal;
     readonly snapshotChanged: QtSignal;
@@ -1350,7 +1377,6 @@ declare module 'echo:plugin-sdk' {
     readonly lyricsInfo: LyricsInfo;
     readonly revision: string;
     readonly lyricChanged: QtSignal;
-    readonly eventOccurred: QtSignal<[event: string, payload: PlaybackSnapshot]>;
     lyricSnapshot(): LyricsSnapshot;
     /** Requires mediaRead authorization. Reads the resolved local/HTTP audio file.
      * Canceled on source/account/grant/scope changes; playlists/live are unsupported. */
@@ -1382,7 +1408,6 @@ declare module 'echo:plugin-sdk' {
      * start === end represents a point. No kugouApi capability is needed.
      * Observe climax.changed or player.on(..., 'climaxchange', ...). */
     readonly climax: EchoPluginReadModel;
-    readonly changed: QtSignal;
     readonly positionChanged: QtSignal;
     play(): EchoPluginOperation;
     pause(): EchoPluginOperation;
@@ -2500,6 +2525,10 @@ declare module 'echo:plugin-sdk' {
     translateX?: number;
     translateY?: number;
   }
+  export interface QtSize {
+    readonly width: number;
+    readonly height: number;
+  }
   export interface QtRect {
     readonly x: number;
     readonly y: number;
@@ -2610,7 +2639,35 @@ declare module 'echo:plugin-sdk' {
     readonly changed: QtSignal;
     configure(owner: string, surface: string, key: string): void;
   }
+  export type UiPartChange =
+    | 'scrollPosition'
+    | 'scrollAtBottom'
+    | 'state'
+    | 'visuals'
+    | 'palette'
+    | 'localSize'
+    | 'geometry'
+    | 'visible'
+    | 'structure'
+    | 'modelContext'
+    | 'event';
   export interface EchoUiPartRef {
+    /** scroll.container only. Defaults to 0 / false for other roles and invalid references. */
+    readonly scrollPosition: number;
+    readonly scrollAtBottom: boolean;
+    readonly scrollPositionChanged: QtSignal;
+    readonly scrollAtBottomChanged: QtSignal;
+    /** Logical size of the target before transforms, independent of its position. */
+    readonly localSize: QtSize;
+    readonly stateChanged: QtSignal;
+    readonly visualsChanged: QtSignal;
+    readonly paletteChanged: QtSignal;
+    readonly localSizeChanged: QtSignal;
+    readonly geometryChanged: QtSignal;
+    readonly visibleChanged: QtSignal;
+    readonly structureChanged: QtSignal;
+    readonly modelContextChanged: QtSignal;
+
     readonly modelContext: UiModelContext;
     readonly address: string;
     readonly scope: string;
@@ -2649,7 +2706,6 @@ declare module 'echo:plugin-sdk' {
     readonly properties: readonly string[];
     readonly actions: readonly string[];
     readonly replaceable: boolean;
-    readonly changed: QtSignal;
     readonly invalidated: QtSignal;
     readonly eventOccurred: QtSignal<[event: string, payload: Record<string, JsonValue>]>;
     invoke(action: string, arguments?: Record<string, JsonValue>): EchoPluginOperation;
@@ -2683,6 +2739,14 @@ declare module 'echo:plugin-sdk' {
     dispose(): void;
   }
   export interface EchoPluginUiParts {
+    /** Requires ui.parts.changes. Membership events are always included. */
+    observeChanges(
+      id: string,
+      selector: UiPartSelector,
+      changes: readonly UiPartChange[],
+      callback: (event: UiPartEvent) => void,
+      immediate?: boolean,
+    ): EchoPluginRegistration | null;
     /** Requires ui.transactions. Resolves 1..256 current targets for 1..64 entries. */
     applyBatch(id: string, entries: readonly UiBatchEntry[]): EchoUiBatch | null;
     /** Scoped virtual data projection; native rows/columns retain their original indices. */
@@ -2716,12 +2780,6 @@ declare module 'echo:plugin-sdk' {
       readonly entries: readonly (UiPreflight & { readonly id: string })[];
     };
     queryAll(selector?: UiPartSelector): EchoUiPartRef[];
-    observe(
-      id: string,
-      selector: UiPartSelector,
-      callback: (event: UiPartEvent) => void,
-      immediate?: boolean,
-    ): EchoPluginRegistration | null;
     mount(
       id: string,
       part: EchoUiPartRef,
@@ -2839,6 +2897,48 @@ declare module 'echo:plugin-sdk' {
     miniLyricFont: string;
     taskbarLyricFont: string;
   }
+  /** Original spacing domains provided by settings.lyricSpacing. */
+  export type HostLyricSpacingDomain = 'lyrics.cover' | 'lyrics.simple' | 'lyrics.portrait';
+  export interface HostLyricSpacingSettings {
+    /** Space between lyric blocks relative to the skin default. Range 0.5–2, default 1. */
+    lineSpacingScale: number;
+    /** Gap before translations or romanization. Range 0–2, default 1. */
+    secondarySpacingScale: number;
+  }
+  /** settings.lyricTypography. Each built-in playback skin has its own settings. */
+  export type HostLyricTypographyDomain =
+    HostLyricSpacingDomain | 'lyrics.fullCover' | 'lyrics.photoWall' | 'lyrics.ktv';
+  export interface HostLyricTypographySettings extends HostLyricSpacingSettings {
+    /** Font size multiplier. Range 0.7–1.4, default 1. */
+    fontScale: number;
+    /** Portrait defaults to 700, all other native skins to 900. */
+    fontWeight: 100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900;
+  }
+  /** settings.lyricStyle. Empty ink and a false cover flag inherit global settings. */
+  export type HostLyricStyleDomain = HostLyricTypographyDomain;
+  export interface HostLyricStyleSettings extends HostLyricTypographySettings {
+    textColor: string;
+    useCoverColor: boolean;
+    unplayedTextColor: string;
+    unplayedUseCoverColor: boolean;
+    secondaryTextColor: string;
+    secondaryUseCoverColor: boolean;
+    highRefreshRate: boolean;
+    /** 0.05–1 em. KTV defaults to 0.05, other skins to 0.5. */
+    wordFadeWidth: number;
+  }
+  export interface HostScrollingLyricSettings extends HostLyricStyleSettings {
+    /** Position of the active line within the viewport, from 0 to 1. */
+    alignPosition: number;
+    hidePassedLines: boolean;
+    enableSpring: boolean;
+    enableBlur: boolean;
+    enableScale: boolean;
+  }
+  export type HostLyricStyleFor<D extends HostLyricStyleDomain> = D extends 'lyrics.ktv'
+    ? HostLyricStyleSettings
+    : HostScrollingLyricSettings;
+  /** Legacy text and animation fields address the ordinary cover. Global ink remains shared. */
   export interface HostLyricSettings {
     /** settings.lyricControls. Snap pointer seeks to the start of a lyric. */
     readonly snapToLyric: boolean;
@@ -2854,7 +2954,9 @@ declare module 'echo:plugin-sdk' {
     dynamicAlbumCover: boolean;
     textColor: string;
     useCoverColor: boolean;
+    /** Ordinary cover only, shared with lyrics.cover. */
     fontScale: number;
+    /** Ordinary cover only, shared with lyrics.cover. */
     fontWeight: number;
     backgroundBlur: boolean;
     backgroundRhythm: boolean;
@@ -2927,6 +3029,9 @@ declare module 'echo:plugin-sdk' {
     read(domain: 'playback'): EchoPluginOperation<Readonly<HostPlaybackSettings>>;
     read(domain: 'shell'): EchoPluginOperation<Readonly<HostShellSettings>>;
     read(domain: 'appearance'): EchoPluginOperation<Readonly<HostAppearanceSettings>>;
+    read<D extends HostLyricStyleDomain>(
+      domain: D,
+    ): EchoPluginOperation<Readonly<HostLyricStyleFor<D>>>;
     read(domain: 'lyrics'): EchoPluginOperation<Readonly<HostLyricSettings>>;
     read(domain: 'mini'): EchoPluginOperation<Readonly<HostMiniSettings>>;
     read(domain: 'desktop'): EchoPluginOperation<Readonly<HostDesktopSettings>>;
@@ -2946,6 +3051,10 @@ declare module 'echo:plugin-sdk' {
       domain: 'appearance',
       patch: Partial<HostAppearanceSettings>,
     ): EchoPluginOperation<Readonly<HostAppearanceSettings>>;
+    update<D extends HostLyricStyleDomain>(
+      domain: D,
+      patch: Partial<HostLyricStyleFor<D>>,
+    ): EchoPluginOperation<Readonly<HostLyricStyleFor<D>>>;
     update(
       domain: 'lyrics',
       patch: Partial<Omit<HostLyricSettings, 'snapToLyric' | 'playerBarLyrics'>> & {
@@ -2980,6 +3089,11 @@ declare module 'echo:plugin-sdk' {
       id: string,
       domain: 'appearance',
       callback: (values: Readonly<HostAppearanceSettings>) => void,
+    ): EchoPluginOperation<EchoPluginRegistration>;
+    observe<D extends HostLyricStyleDomain>(
+      id: string,
+      domain: D,
+      callback: (values: Readonly<HostLyricStyleFor<D>>) => void,
     ): EchoPluginOperation<EchoPluginRegistration>;
     observe(
       id: string,
@@ -6379,7 +6493,6 @@ declare module 'echo:plugin-sdk' {
       repeat: boolean,
       callback: () => void,
     ): EchoPluginRegistration | null;
-    onPlayerChanged(id: string, callback: () => void): EchoPluginRegistration | null;
     registerCommand(
       id: string,
       callback: (
