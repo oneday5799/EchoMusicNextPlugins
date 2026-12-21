@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createController, switchable, trackKey } from '../plugins/cloud-priority/src/entry.ts';
+import {
+  activate,
+  createController,
+  switchable,
+  trackKey,
+} from '../plugins/cloud-priority/src/entry.ts';
 
 const SWITCH_DELAYS_MS = [500, 700, 1500, 3000, 6000];
 const RESOLVE_POLL_MS = 1000;
@@ -57,6 +62,76 @@ function snapshot(overrides = {}) {
     sourceKind: 'catalog',
     track: { id: 'catalog:1', hash: 'ABC' },
     ...overrides,
+  };
+}
+
+function activateHost(overrides = {}) {
+  const m = mockHost(overrides);
+  const subscriptions = new Map();
+  const commands = new Map();
+  const controls = [];
+  const trackListeners = new Set();
+  const cleanups = [];
+  let snapshotReads = 0;
+  const ctx = {
+    player: {
+      get snapshot() {
+        snapshotReads += 1;
+        return m.snapshot;
+      },
+      currentTrackChanged: {
+        connect: (callback) => trackListeners.add(callback),
+        disconnect: (callback) => trackListeners.delete(callback),
+      },
+      on(id, event, callback) {
+        subscriptions.get(id)?.dispose();
+        const lease = {
+          event,
+          callback,
+          active: true,
+          dispose() {
+            this.active = false;
+          },
+        };
+        subscriptions.set(id, lease);
+        return lease;
+      },
+      control(action, arguments_) {
+        controls.push({ action, arguments: arguments_ });
+        m.host.switchToCloud();
+      },
+    },
+    onDispose(callback) {
+      cleanups.push(callback);
+    },
+    setTimer(id, intervalMs, repeat, callback) {
+      assert.equal(id, 'cycle');
+      assert.equal(repeat, false);
+      return m.host.setTimer(intervalMs, callback);
+    },
+    registerCommand(id, callback) {
+      commands.set(id, callback);
+    },
+  };
+  activate(ctx);
+  return {
+    ...m,
+    controls,
+    snapshotReads: () => snapshotReads,
+    notifyTrack() {
+      for (const callback of trackListeners) callback();
+    },
+    command: (id) => commands.get(id)(),
+    emit(event) {
+      for (const lease of subscriptions.values()) {
+        if (lease.active && lease.event === event) lease.callback(m.snapshot);
+      }
+    },
+    dispose() {
+      for (const lease of subscriptions.values()) lease.dispose();
+      for (const cleanup of cleanups.toReversed()) cleanup();
+      m.pending()?.dispose();
+    },
   };
 }
 
@@ -259,4 +334,96 @@ test('a stabilization window consumed by a reload re-arms instead of stalling', 
   assert.equal(m.pending()?.delayMs, SWITCH_DELAYS_MS[0]);
   m.tick();
   assert.equal(m.switches(), 1);
+});
+
+test('activation works on host 0.1.16 without onPlayerChanged and preserves commands', (t) => {
+  const h = activateHost({ sourceNoticeCode: 'cloud-not-ready', errorMessage: '' });
+  t.after(() => h.dispose());
+  assert.equal(h.switches(), 0);
+  assert.equal(h.pending()?.delayMs, 500);
+  h.tick();
+  assert.deepEqual(h.controls, [{ action: 'quality', arguments: { value: 'cloud' } }]);
+  assert.deepEqual(h.command('status'), {
+    sourceKind: 'catalog',
+    noticeCode: 'cloud-not-ready',
+    errorMessage: '',
+  });
+  assert.deepEqual(h.command('apply'), { sourceKind: 'catalog' });
+  assert.equal(h.switches(), 2);
+});
+
+test('currentTrackChanged starts a fresh cycle without requiring a statechange event', (t) => {
+  const h = activateHost({ sourceKind: 'cloud' });
+  t.after(() => h.dispose());
+  assert.equal(h.pending(), null);
+  h.snapshot.track = { id: 'catalog:2', hash: 'HASH2' };
+  h.snapshot.sourceKind = 'catalog';
+  h.notifyTrack();
+  assert.equal(h.pending()?.delayMs, 500);
+  assert.equal(h.switches(), 0);
+  h.tick();
+  assert.equal(h.switches(), 1);
+});
+
+test('statechange observes resolution without requiring a trackchange event', (t) => {
+  const h = activateHost({ loading: true });
+  t.after(() => h.dispose());
+  assert.equal(h.pending()?.delayMs, 1000);
+  h.snapshot.loading = false;
+  h.emit('statechange');
+  assert.equal(h.pending()?.delayMs, 500);
+  h.tick();
+  assert.equal(h.switches(), 1);
+});
+
+test('statechange observes reload fallback and cancels further cloud retries', (t) => {
+  const h = activateHost();
+  t.after(() => h.dispose());
+  h.tick();
+  assert.equal(h.switches(), 1);
+  assert.equal(h.pending()?.delayMs, 700);
+  h.snapshot.loading = true;
+  h.emit('statechange');
+  h.snapshot.loading = false;
+  h.emit('statechange');
+  assert.equal(h.pending(), null);
+  h.emit('statechange');
+  assert.equal(h.switches(), 1);
+});
+
+test('gapless adoption observes a new track after an earlier event with the same revision', (t) => {
+  const h = activateHost({ sourceKind: 'cloud', revision: '1' });
+  t.after(() => h.dispose());
+  h.snapshot.revision = '2';
+  h.notifyTrack();
+  h.emit('trackchange');
+  assert.equal(h.pending(), null);
+  h.snapshot.track = { id: 'catalog:2', hash: 'HASH2' };
+  h.snapshot.sourceKind = 'catalog';
+  h.notifyTrack();
+  assert.equal(h.pending()?.delayMs, 500);
+  h.tick();
+  assert.deepEqual(h.controls, [{ action: 'quality', arguments: { value: 'cloud' } }]);
+});
+
+test('disposing activation disconnects direct track notifications', () => {
+  const h = activateHost({ sourceKind: 'cloud' });
+  h.dispose();
+  const reads = h.snapshotReads();
+  h.snapshot.track = { id: 'catalog:2', hash: 'HASH2' };
+  h.snapshot.sourceKind = 'catalog';
+  h.notifyTrack();
+  assert.equal(h.snapshotReads(), reads);
+  assert.equal(h.pending(), null);
+  assert.equal(h.switches(), 0);
+});
+
+test('unrelated playback ticks do not read full snapshots or re-arm switching', (t) => {
+  const h = activateHost({ sourceKind: 'cloud' });
+  t.after(() => h.dispose());
+  const reads = h.snapshotReads();
+  h.emit('timeupdate');
+  h.emit('clock');
+  assert.equal(h.snapshotReads(), reads);
+  assert.equal(h.pending(), null);
 });

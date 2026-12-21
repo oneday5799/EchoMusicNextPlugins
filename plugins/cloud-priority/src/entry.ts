@@ -162,7 +162,9 @@ export function activate(ctx: EchoPluginContext) {
     setTimer: (delayMs, callback) => ctx.setTimer('cycle', delayMs, false, callback),
   });
   controller.observe();
-  ctx.onPlayerChanged('cloud-priority', () => controller.observe());
+  ctx.player.currentTrackChanged.connect(controller.observe);
+  ctx.onDispose(() => ctx.player.currentTrackChanged.disconnect(controller.observe));
+  ctx.player.on('cloud-priority-state', 'statechange', controller.observe);
   ctx.registerCommand('apply', () => ({ sourceKind: controller.apply() }));
   ctx.registerCommand('status', () => {
     const snapshot = ctx.player.snapshot;

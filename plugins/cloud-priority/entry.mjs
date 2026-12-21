@@ -1,5 +1,5 @@
 // plugins/cloud-priority/src/entry.ts
-var RETRY_DELAYS_MS = [700, 1500, 3e3, 6e3, 1e4];
+var SWITCH_DELAYS_MS = [500, 700, 1500, 3e3, 6e3];
 var RESOLVE_POLL_MS = 1e3;
 var MAX_RESOLVE_POLLS = 30;
 function trackKey(snapshot) {
@@ -14,6 +14,7 @@ function createController(host) {
   let reloaded = false;
   let attempt = 0;
   let polls = MAX_RESOLVE_POLLS;
+  let stabilizing = false;
   let timer = null;
   function disposeTimer() {
     if (timer) {
@@ -22,8 +23,7 @@ function createController(host) {
     }
   }
   function schedule(delayMs) {
-    disposeTimer();
-    timer = host.setTimer("cycle", delayMs, false, () => {
+    timer = host.setTimer(delayMs, () => {
       timer = null;
       evaluate(true);
     });
@@ -35,6 +35,7 @@ function createController(host) {
     reloaded = false;
     attempt = 0;
     polls = MAX_RESOLVE_POLLS;
+    stabilizing = false;
   }
   function evaluate(viaTick) {
     const snapshot = host.snapshot();
@@ -61,21 +62,34 @@ function createController(host) {
         disposeTimer();
         return;
       }
-      if (viaTick && attempt < RETRY_DELAYS_MS.length) {
-        attempt += 1;
-        host.switchToCloud();
-      }
-      if (attempt >= RETRY_DELAYS_MS.length) {
-        disposeTimer();
-        return;
-      }
-      if (!timer) schedule(RETRY_DELAYS_MS[attempt]);
-      return;
     }
     if (switchable(snapshot)) {
+      if (requested) {
+        if (!viaTick) return;
+        attempt += 1;
+        if (attempt > SWITCH_DELAYS_MS.length) {
+          disposeTimer();
+          return;
+        }
+        host.switchToCloud();
+        if (attempt < SWITCH_DELAYS_MS.length) schedule(SWITCH_DELAYS_MS[attempt]);
+        else disposeTimer();
+        return;
+      }
+      if (!stabilizing) {
+        stabilizing = true;
+        schedule(SWITCH_DELAYS_MS[0]);
+        return;
+      }
+      if (!viaTick) {
+        if (!timer) schedule(SWITCH_DELAYS_MS[0]);
+        return;
+      }
+      stabilizing = false;
       requested = true;
+      attempt = 1;
       host.switchToCloud();
-      schedule(RETRY_DELAYS_MS[0]);
+      schedule(SWITCH_DELAYS_MS[1]);
       return;
     }
     if (!snapshot.loading && snapshot.sourceKind !== "catalog") {
@@ -100,12 +114,21 @@ function activate(ctx) {
     switchToCloud: () => {
       ctx.player.control("quality", { value: "cloud" });
     },
-    setTimer: (id, intervalMs, repeat, callback) => ctx.setTimer(id, intervalMs, repeat, callback)
+    setTimer: (delayMs, callback) => ctx.setTimer("cycle", delayMs, false, callback)
   });
   controller.observe();
-  ctx.onPlayerChanged("cloud-priority", () => controller.observe());
+  ctx.player.currentTrackChanged.connect(controller.observe);
+  ctx.onDispose(() => ctx.player.currentTrackChanged.disconnect(controller.observe));
+  ctx.player.on("cloud-priority-state", "statechange", controller.observe);
   ctx.registerCommand("apply", () => ({ sourceKind: controller.apply() }));
-  ctx.registerCommand("status", () => ({ sourceKind: ctx.player.snapshot.sourceKind }));
+  ctx.registerCommand("status", () => {
+    const snapshot = ctx.player.snapshot;
+    return {
+      sourceKind: snapshot.sourceKind,
+      noticeCode: snapshot.sourceNoticeCode,
+      errorMessage: snapshot.errorMessage
+    };
+  });
 }
 export {
   activate,
