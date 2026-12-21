@@ -203,7 +203,7 @@ export function placeholderSvg(accent: string): Uint8Array {
   );
 }
 
-/** 局域网地址 → 手机访问地址；IPv6 字面量要加方括号。 */
+/** 局域网 IPv4 地址 → 手机访问地址。 */
 export function lanUrl(ip: string, port: number): string {
-  return ip.includes(':') ? `http://[${ip}]:${port}` : `http://${ip}:${port}`;
+  return `http://${ip}:${port}`;
 }

@@ -238,10 +238,9 @@ function settle(result: Promise<void> | void): CommandResult | Promise<CommandRe
   );
 }
 
+/** 上报的地址里能当手机访问地址用的：局域网 IPv4（桥接只在 IPv4 上监听）。 */
 function isLanIp(ip: string): boolean {
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return !/^127\.|^169\.254\./.test(ip);
-  // IPv6 字面量：排除回环与链路本地地址
-  return /^[0-9a-f:]+$/i.test(ip) && ip.includes(':') && ip !== '::1' && !/^fe[89ab]/i.test(ip);
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && !/^127\.|^169\.254\./.test(ip);
 }
 
 export function createRemote(host: RemoteHost): RemoteController {
@@ -249,7 +248,7 @@ export function createRemote(host: RemoteHost): RemoteController {
     running: false,
     busy: false,
     port: 0,
-    autoStart: true,
+    autoStart: false,
     urls: [],
     message: '',
     version: PLUGIN_VERSION,

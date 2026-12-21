@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createTcpServer, connect } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { PNG } from 'pngjs';
@@ -112,10 +114,10 @@ test('normalizeSettings fills defaults for missing or mistyped fields', () => {
     port: 2000,
     autoStart: false,
   });
-  // autoStart 只认布尔：字符串 "false" 不能被当成真值
-  assert.deepEqual(normalizeSettings({ port: 10, autoStart: 'false' }), {
+  // autoStart 只认布尔：字符串 "true" 不能被当成开启，回退默认的关闭
+  assert.deepEqual(normalizeSettings({ port: 10, autoStart: 'true' }), {
     port: 1024,
-    autoStart: true,
+    autoStart: false,
   });
 });
 
@@ -214,7 +216,6 @@ test('trackKeyOf, lanUrl, placeholderSvg and hashText are stable helpers', () =>
   // FNV-1a 32 位
   assert.equal(hashText(''), '811c9dc5');
   assert.equal(lanUrl('192.168.1.5', 1987), 'http://192.168.1.5:1987');
-  assert.equal(lanUrl('fd00::12', 1987), 'http://[fd00::12]:1987');
   assert.match(utf8Decode(placeholderSvg('#FF0000')), /fill="#ff0000"/);
 });
 
@@ -328,7 +329,11 @@ test('plugin sources declare the Windows-only package and the bridge the entry l
   assert.equal(config.entry, 'src/entry.ts');
   assert.equal(manifest.distribution, undefined);
   assert.ok(config.assets.includes('bin') && config.assets.includes('qml'));
-  assert.match(readPlugin('bridge-src/main.go'), new RegExp(`version\\s*=\\s*"${BRIDGE_VERSION}"`));
+  // 桥接程序自报的版本号与插件协议版本保持一致
+  assert.match(
+    readPlugin('bridge-src/bridge.hpp'),
+    new RegExp(`kVersion\\[\\]\\s*=\\s*"${BRIDGE_VERSION}"`),
+  );
   // 入口没有候选与回退：其它平台的二进制和 sh 启动器已移除
   assert.match(
     readPlugin('src/entry.ts'),
@@ -352,7 +357,19 @@ test('the locally built bridge is the Windows x64 binary the entry launches', (t
   assert.equal(exe.subarray(0, 2).toString('latin1'), 'MZ');
   assert.equal(exe.subarray(peOffset, peOffset + 4).toString('latin1'), 'PE\0\0');
   assert.equal(exe.readUInt16LE(peOffset + 4), 0x8664);
-  assert.ok(exe.length > 1_000_000, 'echo-remote-bridge-x64.exe looks truncated');
+  // C++ 版只有几百 KB：过小像被截断，超过 1 MiB 说明不是这个构建脚本产出的
+  assert.ok(exe.length > 64 * 1024, 'echo-remote-bridge-x64.exe looks truncated');
+  assert.ok(
+    exe.length < 1024 * 1024,
+    `echo-remote-bridge-x64.exe is unexpectedly large: ${exe.length} bytes`,
+  );
+  // CRT 静态链接：不依赖用户机器上装没装 Visual C++ 运行库
+  for (const name of ['VCRUNTIME', 'MSVCP', 'ucrtbase', 'api-ms-win-crt']) {
+    assert.ok(
+      !exe.includes(Buffer.from(name, 'latin1')),
+      `${name} must not be a dependency of the bridge`,
+    );
+  }
 
   if (process.platform !== 'win32') {
     // 插件只支持 Windows，这个 exe 在别的系统上跑不起来
@@ -371,6 +388,604 @@ test('the locally built bridge is the Windows x64 binary the entry launches', (t
   assert.equal(run(['--listen', '0', '--target', 'http://127.0.0.1:80', '--extra']).status, 2);
   assert.equal(run(['--listen', 'abc']).status, 2);
   assert.equal(run([]).status, 2);
+});
+
+// ---------- 桥接程序：真实二进制 ----------
+// 下面几条用例拉起真实的 bin/echo-remote-bridge-x64.exe，对着假的插件服务做协议级断言：
+// 桥接程序换实现或改规则时，这套用例就是「对外行为没变」的依据。
+// 只监听 127.0.0.1：不碰局域网，也不会触发防火墙提示。
+
+const BRIDGE_EXE = fileURLToPath(new URL('bin/echo-remote-bridge-x64.exe', PLUGIN_ROOT));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function until(condition, timeoutMs = 5000, what = 'condition') {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await sleep(20);
+  }
+}
+
+/** 没构建桥接程序（或不在 Windows 上）时跳过，返回 false。 */
+function bridgeTestable(t) {
+  if (process.platform !== 'win32' || !existsSync(BRIDGE_EXE)) {
+    t.skip('bridge not built locally (run bridge-src/build.ps1)');
+    return false;
+  }
+  return true;
+}
+
+/** 借一个当前空闲的端口（关掉临时监听后返回，竞争窗口很小）。 */
+const freePort = () =>
+  new Promise((resolve, reject) => {
+    const server = createTcpServer();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+
+/** chunked 正文的结束位置（含尾块与 trailer 的空行）；还没收完返回 -1。 */
+function chunkedEnd(buffer) {
+  let at = 0;
+  for (;;) {
+    const lineEnd = buffer.indexOf('\r\n', at);
+    if (lineEnd < 0) return -1;
+    const size = parseInt(buffer.subarray(at, lineEnd).toString('latin1'), 16);
+    if (!Number.isFinite(size)) return -1;
+    at = lineEnd + 2;
+    if (size === 0) {
+      for (;;) {
+        const trailerEnd = buffer.indexOf('\r\n', at);
+        if (trailerEnd < 0) return -1;
+        const empty = trailerEnd === at;
+        at = trailerEnd + 2;
+        if (empty) return at;
+      }
+    }
+    if (at + size + 2 > buffer.length) return -1;
+    at += size + 2;
+  }
+}
+
+function dechunk(buffer) {
+  const parts = [];
+  let at = 0;
+  for (;;) {
+    const lineEnd = buffer.indexOf('\r\n', at);
+    const size = parseInt(buffer.subarray(at, lineEnd).toString('latin1'), 16);
+    at = lineEnd + 2;
+    if (size === 0) return Buffer.concat(parts);
+    parts.push(buffer.subarray(at, at + size));
+    at += size + 2;
+  }
+}
+
+/** 带缓冲的裸 TCP 客户端：能精确控制请求头，也能按 HTTP 分帧读回一整个响应。 */
+class RawClient {
+  static connect(port) {
+    const socket = connect(port, '127.0.0.1');
+    // 写出错只表现为连接关闭，断言交给读数据的一方
+    socket.on('error', () => {});
+    return new Promise((resolve, reject) => {
+      socket.once('connect', () => resolve(new RawClient(socket)));
+      socket.once('error', reject);
+    });
+  }
+
+  constructor(socket) {
+    this.socket = socket;
+    this.buffer = Buffer.alloc(0);
+    this.closed = false;
+    socket.on('data', (chunk) => {
+      this.buffer = Buffer.concat([this.buffer, chunk]);
+    });
+    socket.on('close', () => {
+      this.closed = true;
+    });
+  }
+
+  write(data) {
+    this.socket.write(data);
+  }
+
+  async waitFor(condition, timeoutMs = 5000, what = 'data') {
+    const deadline = Date.now() + timeoutMs;
+    while (!condition()) {
+      if (this.closed) throw new Error(`connection closed while waiting for ${what}`);
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+      await sleep(5);
+    }
+  }
+
+  /** 读回接下来的 n 个字节（WebSocket 透传用）。 */
+  async nextBytes(count, timeoutMs = 5000) {
+    const start = this.buffer.length;
+    await this.waitFor(() => this.buffer.length >= start + count, timeoutMs, `${count} bytes`);
+    const bytes = this.buffer.subarray(start, start + count);
+    this.buffer = this.buffer.subarray(start + count);
+    return bytes;
+  }
+
+  /** 读一整个 HTTP 响应：按 Content-Length / chunked / 连接关闭三种分帧取正文。 */
+  async readResponse(timeoutMs = 5000) {
+    const headEnd = () => {
+      const at = this.buffer.indexOf('\r\n\r\n');
+      return at < 0 ? -1 : at + 4;
+    };
+    await this.waitFor(() => headEnd() > 0, timeoutMs, 'response head');
+    const head = this.buffer.subarray(0, headEnd() - 4).toString('latin1');
+    this.buffer = this.buffer.subarray(headEnd());
+    const [statusLine, ...lines] = head.split('\r\n');
+    const match = /^HTTP\/(\d\.\d) (\d{3})(?: (.*))?$/.exec(statusLine);
+    assert.ok(match, `bad status line: ${statusLine}`);
+    const [, version, code, reason = ''] = match;
+    const headers = new Map();
+    for (const line of lines) {
+      const colon = line.indexOf(':');
+      const name = line.slice(0, colon).toLowerCase();
+      if (!headers.has(name)) headers.set(name, line.slice(colon + 1).trim());
+    }
+    const status = Number(code);
+    const noBody = status < 200 || status === 204 || status === 304;
+    let body = Buffer.alloc(0);
+    const length = Number(headers.get('content-length'));
+    if (!noBody && headers.has('transfer-encoding')) {
+      await this.waitFor(() => chunkedEnd(this.buffer) >= 0, timeoutMs, 'chunked body');
+      const end = chunkedEnd(this.buffer);
+      body = dechunk(this.buffer.subarray(0, end));
+      this.buffer = this.buffer.subarray(end);
+    } else if (!noBody && Number.isInteger(length)) {
+      await this.waitFor(() => this.buffer.length >= length, timeoutMs, 'response body');
+      body = this.buffer.subarray(0, length);
+      this.buffer = this.buffer.subarray(length);
+    } else if (!noBody) {
+      // 没有长度的响应以连接关闭为界
+      await this.waitFor(() => this.closed, timeoutMs, 'connection close');
+      body = this.buffer;
+      this.buffer = Buffer.alloc(0);
+    }
+    return { version, status, reason, headers, body, get: (name) => headers.get(name) };
+  }
+}
+
+/** 假的插件服务：记录收到的请求，按 handler 应答；WebSocket 握手走 upgrade 事件。 */
+function startUpstream(t, handler) {
+  const requests = [];
+  const sockets = new Set();
+  const server = createHttpServer((request, response) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(chunk));
+    request.on('end', () => {
+      requests.push({
+        method: request.method,
+        url: request.url,
+        headers: request.headers,
+        body: Buffer.concat(chunks),
+        at: Date.now(),
+      });
+      handler(request, response);
+    });
+  });
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      t.after(() => {
+        for (const socket of sockets) socket.destroy();
+        return new Promise((done) => server.close(() => done()));
+      });
+      resolve({ port: server.address().port, server, requests, sockets });
+    });
+  });
+}
+
+/** 回环上问一次 /__info；连不上或没应答返回 null。 */
+async function fetchInfo(port) {
+  let client;
+  try {
+    client = await RawClient.connect(port);
+    client.write(`GET /__info HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+    const response = await client.readResponse(1000);
+    if (response.status !== 200) return null;
+    return { response, json: JSON.parse(response.body.toString()) };
+  } catch {
+    return null;
+  } finally {
+    client?.socket.destroy();
+  }
+}
+
+/**
+ * 拉起桥接程序并等 /__info 应答（它不依赖插件服务）。
+ * 本机没有物理网卡的 IPv4 地址时桥接程序以 2 退出，用例跳过并返回 null。
+ */
+async function startBridge(t, targetPort, { port = null } = {}) {
+  const bridgePort = port ?? (await freePort());
+  const child = spawn(
+    BRIDGE_EXE,
+    ['--listen', `127.0.0.1:${bridgePort}`, '--target', `http://127.0.0.1:${targetPort}`],
+    { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true },
+  );
+  let stderr = '';
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  const exited = new Promise((resolve) => child.on('exit', resolve));
+  t.after(async () => {
+    if (child.exitCode === null) child.kill();
+    await exited;
+  });
+  for (;;) {
+    if (child.exitCode !== null) {
+      if (child.exitCode === 2) {
+        t.skip('no usable network interface address on this machine');
+        return null;
+      }
+      throw new Error(`bridge exited with code ${child.exitCode}: ${stderr}`);
+    }
+    const info = await fetchInfo(bridgePort);
+    if (info) return { child, port: bridgePort, info, stderr: () => stderr };
+    await sleep(100);
+  }
+}
+
+const upgradeRequest = (port, path) =>
+  `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`;
+
+test('bridge: forwards requests, strips hop-by-hop headers and streams the response', async (t) => {
+  if (!bridgeTestable(t)) return;
+  const upstream = await startUpstream(t, (request, response) => {
+    if (request.url === '/api/stream') {
+      response.flushHeaders();
+      response.write('part-one|');
+      setTimeout(() => response.end('part-two|'), 300);
+      return;
+    }
+    response.writeHead(201, {
+      'Content-Type': 'text/plain',
+      'X-Api': 'yes',
+      Connection: 'close, X-Hop',
+      'X-Hop': 'drop-me',
+    });
+    response.end('hello');
+  });
+  const bridge = await startBridge(t, upstream.port);
+  if (!bridge) return;
+  const client = await RawClient.connect(bridge.port);
+  t.after(() => client.socket.destroy());
+  const host = `127.0.0.1:${bridge.port}`;
+  client.write(
+    `GET /api/state?x=1 HTTP/1.1\r\nHost: ${host}\r\nOrigin: http://${host}\r\nUser-Agent: bridge-test/1\r\nConnection: keep-alive, X-Hop\r\nX-Hop: drop-me\r\nProxy-Connection: drop-me\r\nX-Keep: yes\r\n\r\n`,
+  );
+  const response = await client.readResponse();
+  assert.equal(response.status, 201);
+  assert.equal(response.get('x-api'), 'yes');
+  assert.equal(response.get('x-hop'), undefined);
+  assert.equal(response.get('keep-alive'), undefined);
+  assert.equal(response.body.toString(), 'hello');
+  // 同一条连接复用
+  client.write(`GET /api/info HTTP/1.1\r\nHost: ${host}\r\n\r\n`);
+  assert.equal((await client.readResponse()).body.toString(), 'hello');
+  // 流式转发：上游分两次写，第一段不必等第二段
+  client.write(`GET /api/stream HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+  await client.waitFor(() => client.buffer.includes('part-one|'), 250, 'the first part');
+  assert.equal((await client.readResponse()).body.toString(), 'part-one|part-two|');
+
+  // 上报发往插件服务，也就是这个假上游：只看转发的请求
+  const forwarded = upstream.requests.filter((r) => r.url !== '/__bridge-report');
+  assert.deepEqual(
+    forwarded.map((r) => `${r.method} ${r.url}`),
+    ['GET /api/state?x=1', 'GET /api/info', 'GET /api/stream'],
+  );
+  const seen = forwarded[0].headers;
+  assert.equal(seen.host, `127.0.0.1:${upstream.port}`);
+  assert.equal(seen['user-agent'], 'bridge-test/1');
+  assert.equal(seen['x-keep'], 'yes');
+  // Origin 不带给插件；逐跳头与 Connection 里点名的头两个方向都摘掉
+  for (const name of ['origin', 'keep-alive', 'x-hop', 'proxy-connection']) {
+    assert.equal(seen[name], undefined, `${name} must not reach the plugin server`);
+  }
+  // 手机给的 Connection 列表不转过去：桥接程序每个请求新建一条上游连接，只告诉插件服务用完即关
+  assert.equal(seen.connection, 'close');
+});
+
+test('bridge: refuses foreign Host headers and cross-origin requests before forwarding', async (t) => {
+  if (!bridgeTestable(t)) return;
+  const upstream = await startUpstream(t, (request, response) => response.end('ok'));
+  const bridge = await startBridge(t, upstream.port);
+  if (!bridge) return;
+  const port = bridge.port;
+  const exchange = async (head) => {
+    const client = await RawClient.connect(port);
+    t.after(() => client.socket.destroy());
+    client.write(head);
+    return await client.readResponse();
+  };
+  const refused = async (head, text) => {
+    const response = await exchange(head);
+    assert.equal(response.status, 403);
+    assert.equal(response.get('content-type'), 'text/plain; charset=utf-8');
+    assert.equal(response.body.toString(), `${text}\n`);
+  };
+  await refused('GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n', 'forbidden host');
+  await refused('GET / HTTP/1.1\r\nHost: 8.8.8.8\r\n\r\n', 'forbidden host');
+  await refused('GET / HTTP/1.0\r\n\r\n', 'forbidden host');
+  await refused(
+    `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://evil.example\r\n\r\n`,
+    'cross-origin request refused',
+  );
+  await refused(
+    `GET / HTTP/1.1\r\nHost: localhost:${port}\r\nOrigin: http://127.0.0.1:${port}\r\n\r\n`,
+    'cross-origin request refused',
+  );
+  // localhost、回环地址做 Host，以及不分大小写的同源 Origin 都放行
+  const client = await RawClient.connect(port);
+  t.after(() => client.socket.destroy());
+  client.write(`GET /a HTTP/1.1\r\nHost: localhost:${port}\r\n\r\n`);
+  assert.equal((await client.readResponse()).body.toString(), 'ok');
+  client.write(
+    `GET /b HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: HTTP://127.0.0.1:${port}\r\n\r\n`,
+  );
+  assert.equal((await client.readResponse()).body.toString(), 'ok');
+  client.write(`GET /c HTTP/1.1\r\nHost: [::1]:${port}\r\n\r\n`);
+  assert.equal((await client.readResponse()).body.toString(), 'ok');
+  await until(() => upstream.requests.length >= 4);
+  assert.deepEqual(
+    upstream.requests.map((r) => r.url),
+    ['/__bridge-report', '/a', '/b', '/c'],
+  );
+});
+
+test('bridge: keeps /__ paths away from the plugin server and answers /__info on loopback', async (t) => {
+  if (!bridgeTestable(t)) return;
+  const upstream = await startUpstream(t, (request, response) => {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end('{"ok":true}');
+  });
+  const bridge = await startBridge(t, upstream.port);
+  if (!bridge) return;
+  const port = bridge.port;
+  // 编码过的、带相对段的写法同样不许到达插件服务
+  for (const path of [
+    '/__bridge-report',
+    '/%5F%5Fbridge-report',
+    '/__info/',
+    '/x/../__bridge-report',
+  ]) {
+    const client = await RawClient.connect(port);
+    t.after(() => client.socket.destroy());
+    client.write(
+      `POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 15\r\n\r\n{"ok":true,"x":1}`,
+    );
+    const response = await client.readResponse();
+    assert.ok(response.status === 404 || response.status === 301, `${path} → ${response.status}`);
+  }
+  // 插件服务只收到桥接程序自己的那一次上报
+  await until(() => upstream.requests.length >= 1);
+  assert.deepEqual(
+    upstream.requests.map((r) => `${r.method} ${r.url}`),
+    ['POST /__bridge-report'],
+  );
+
+  const { response, json } = await fetchInfo(port);
+  assert.equal(response.get('content-type'), 'application/json; charset=utf-8');
+  assert.equal(response.get('cache-control'), 'no-store');
+  assert.equal(json.ok, true);
+  assert.equal(json.version, BRIDGE_VERSION);
+  assert.equal(json.listen, `127.0.0.1:${port}`);
+  assert.equal(json.port, port);
+  assert.equal(json.target, `http://127.0.0.1:${upstream.port}`);
+  assert.ok(Array.isArray(json.ips) && json.ips.length > 0, 'lists at least one address');
+  // 只列物理网卡的 IPv4：IPv6 与虚拟网卡（Hyper-V、VPN 等）的地址手机连不上
+  assert.ok(
+    json.ips.every((ip) => typeof ip === 'string' && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip)),
+    'lists IPv4 addresses only',
+  );
+});
+
+test('bridge: answers 502 while the plugin server is down and stays up', async (t) => {
+  if (!bridgeTestable(t)) return;
+  const bridge = await startBridge(t, await freePort());
+  if (!bridge) return;
+  const client = await RawClient.connect(bridge.port);
+  t.after(() => client.socket.destroy());
+  client.write(
+    `GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:${bridge.port}\r\nConnection: close\r\n\r\n`,
+  );
+  const response = await client.readResponse();
+  assert.equal(response.status, 502);
+  assert.equal(response.body.length, 0);
+  // 上报失败只打一条等待日志并每秒重试，进程不会因此退出
+  await until(
+    () => /waiting for plugin server/.test(bridge.stderr()),
+    5000,
+    'the waiting log line',
+  );
+  assert.equal(bridge.child.exitCode, null);
+  assert.equal((await fetchInfo(bridge.port)).json.ok, true);
+});
+
+test('bridge: passes WebSocket upgrades through in both directions', async (t) => {
+  if (!bridgeTestable(t)) return;
+  const upstream = await startUpstream(t, (request, response) => response.end('ok'));
+  const upgrades = [];
+  // 只跟踪升级后的连接：上报用的 keep-alive 空闲连接会一直留着，不能算进来
+  const upgraded = new Set();
+  upstream.server.on('upgrade', (request, socket) => {
+    upgraded.add(socket);
+    socket.on('close', () => upgraded.delete(socket));
+    upgrades.push({ url: request.url, headers: request.headers });
+    if (request.url === '/ws-refused') {
+      socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+    );
+    if (request.url === '/ws-silent') return;
+    // 像 WebSocket 服务端那样：对端读完就收尾
+    socket.on('end', () => socket.end());
+    socket.on('data', (chunk) => socket.write(chunk));
+  });
+  const bridge = await startBridge(t, upstream.port);
+  if (!bridge) return;
+  const port = bridge.port;
+
+  const client = await RawClient.connect(port);
+  t.after(() => client.socket.destroy());
+  client.write(upgradeRequest(port, '/ws'));
+  const switched = await client.readResponse();
+  assert.equal(switched.status, 101);
+  assert.equal(switched.get('upgrade'), 'websocket');
+  assert.equal(switched.get('connection'), 'Upgrade');
+  // 手机 → 插件（上游回显）
+  client.write(Buffer.from([0x81, 0x03, 0x01, 0x02, 0x03]));
+  assert.deepEqual([...(await client.nextBytes(5))], [0x81, 0x03, 0x01, 0x02, 0x03]);
+  // 插件 → 手机
+  for (const socket of upgraded) socket.write(Buffer.from([0x89, 0x00]));
+  assert.deepEqual([...(await client.nextBytes(2))], [0x89, 0x00]);
+
+  assert.equal(upgrades.length, 1);
+  assert.equal(upgrades[0].url, '/ws');
+  const seen = upgrades[0].headers;
+  assert.equal(seen.host, `127.0.0.1:${upstream.port}`);
+  assert.equal(seen.connection, 'Upgrade');
+  assert.equal(seen.upgrade, 'websocket');
+  assert.equal(seen['sec-websocket-key'], 'dGhlIHNhbXBsZSBub25jZQ==');
+  assert.equal(seen.origin, undefined);
+
+  // 插件不升级时，它的应答原样交给手机
+  const refused = await RawClient.connect(port);
+  t.after(() => refused.socket.destroy());
+  refused.write(upgradeRequest(port, '/ws-refused'));
+  assert.equal((await refused.readResponse()).status, 503);
+
+  // 手机断开后，桥接程序把半关闭传给插件，插件随之收尾，连接两端都放开
+  client.socket.end();
+  await until(() => upgraded.size === 0, 3000, 'the upstream socket to close');
+
+  // 插件服务不收尾（收到 FIN 后既不关也不回）时连接也不能一直挂着：
+  // 桥接程序等约半秒后自己把手机这一侧断开
+  const stubborn = await RawClient.connect(port);
+  t.after(() => stubborn.socket.destroy());
+  stubborn.write(upgradeRequest(port, '/ws-silent'));
+  assert.equal((await stubborn.readResponse()).status, 101);
+  stubborn.socket.end();
+  await until(() => stubborn.closed, 3000, 'the bridge to drop the phone side');
+});
+
+test('bridge: forwards request bodies and rejects ones over 1 MiB', async (t) => {
+  if (!bridgeTestable(t)) return;
+  const upstream = await startUpstream(t, (request, response) => response.end('received'));
+  const bridge = await startBridge(t, upstream.port);
+  if (!bridge) return;
+  const port = bridge.port;
+  const post = async (head, body) => {
+    const client = await RawClient.connect(port);
+    t.after(() => client.socket.destroy());
+    client.write(head);
+    for (let at = 0; at < body.length; at += 256 * 1024)
+      client.write(body.subarray(at, at + 256 * 1024));
+    return await client.readResponse();
+  };
+  const limit = 1024 * 1024;
+  const head = (length) =>
+    `POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: ${length}\r\nConnection: close\r\n\r\n`;
+
+  const json = Buffer.from('{"action":"play"}');
+  assert.equal((await post(head(json.length), json)).body.toString(), 'received');
+  // chunked 请求体同样转过去
+  const chunked = Buffer.from('5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n');
+  const client = await RawClient.connect(port);
+  t.after(() => client.socket.destroy());
+  client.write(
+    `POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n`,
+  );
+  client.write(chunked);
+  assert.equal((await client.readResponse()).body.toString(), 'received');
+
+  // 正好 1 MiB 放行，多 1 个字节拒绝，且不会把请求交给插件服务
+  const full = Buffer.alloc(limit, 0x78);
+  assert.equal((await post(head(limit), full)).body.toString(), 'received');
+  const oversized = await post(head(limit + 1), Buffer.alloc(limit + 1, 0x78));
+  assert.equal(oversized.status, 502);
+  assert.equal(oversized.body.length, 0);
+
+  await until(() => upstream.requests.filter((r) => r.url === '/api/command').length >= 3);
+  const bodies = upstream.requests.filter((r) => r.url === '/api/command').map((r) => r.body);
+  assert.deepEqual(bodies[0], json);
+  assert.equal(bodies[1].toString(), 'hello world');
+  assert.equal(bodies[2].length, limit);
+});
+
+test('bridge: reports its addresses to the plugin server, retrying until accepted', async (t) => {
+  if (!bridgeTestable(t)) return;
+  let attempts = 0;
+  const upstream = await startUpstream(t, (request, response) => {
+    if (request.url === '/__bridge-report') {
+      attempts += 1;
+      // 前两次拒绝：首次上报按 1 秒的节奏重试
+      response.writeHead(attempts <= 2 ? 503 : 200, { 'Content-Type': 'application/json' });
+      response.end('{"ok":true}');
+      return;
+    }
+    response.end('ok');
+  });
+  const bridge = await startBridge(t, upstream.port);
+  if (!bridge) return;
+  const reports = () => upstream.requests.filter((r) => r.url === '/__bridge-report');
+  await until(() => reports().length >= 3, 8000, 'three report attempts');
+
+  const [first, second, third] = reports();
+  assert.equal(first.method, 'POST');
+  assert.equal(first.headers['content-type'], 'application/json');
+  const report = JSON.parse(first.body.toString());
+  assert.equal(report.ok, true);
+  assert.equal(report.version, BRIDGE_VERSION);
+  assert.equal(report.listen, `127.0.0.1:${bridge.port}`);
+  assert.equal(report.port, bridge.port);
+  assert.equal(report.target, `http://127.0.0.1:${upstream.port}`);
+  assert.deepEqual(report.ips, bridge.info.json.ips);
+  assert.ok(Array.isArray(report.ips) && report.ips.length > 0, 'reports at least one address');
+  for (const [earlier, later] of [
+    [first, second],
+    [second, third],
+  ]) {
+    assert.ok(later.at - earlier.at >= 900, 'retries wait about a second');
+    assert.ok(later.at - earlier.at < 4000, 'retries do not wait for the 30 second interval');
+  }
+});
+
+test('bridge: a listen port that is already taken is exit code 3', async (t) => {
+  if (!bridgeTestable(t)) return;
+  const target = await freePort();
+  const first = await startBridge(t, target);
+  if (!first) return;
+  let stderr = '';
+  const second = spawn(
+    BRIDGE_EXE,
+    ['--listen', `127.0.0.1:${first.port}`, '--target', `http://127.0.0.1:${target}`],
+    { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true },
+  );
+  second.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  const code = await Promise.race([
+    new Promise((resolve) => second.on('exit', resolve)),
+    sleep(10_000).then(() => {
+      second.kill();
+      throw new Error(`second bridge kept running: ${stderr}`);
+    }),
+  ]);
+  assert.equal(code, 3);
+  assert.match(stderr, /cannot listen/);
+  // 先来的那个不受影响
+  assert.equal((await fetchInfo(first.port)).json.port, first.port);
 });
 
 // ---------- service.ts：假宿主 ----------
@@ -1100,12 +1715,8 @@ test('bridge reports update the LAN urls once per start and reject foreign paylo
   assert.equal(notices.length, 0);
 
   assert.equal(remote.reportBridge(report), true);
-  // 回环、链路本地地址与 IPv6 字面量：前两者剔除，后者加方括号
-  assert.deepEqual(remote.status().urls, [
-    'http://192.168.1.8:1987',
-    'http://[fd00::12]:1987',
-    'http://10.0.0.5:1987',
-  ]);
+  // 回环、链路本地地址与 IPv6 字面量一律剔除（桥接只在 IPv4 上监听）
+  assert.deepEqual(remote.status().urls, ['http://192.168.1.8:1987', 'http://10.0.0.5:1987']);
   assert.equal(remote.status().message, '');
   assert.deepEqual(published.at(-1).urls, remote.status().urls);
   assert.deepEqual(notices, [['success', '局域网遥控已启动: http://192.168.1.8:1987']]);
@@ -1807,17 +2418,35 @@ function context({
   };
 }
 
-/** 走完「激活 → 提交后定时器 → 启动链路」后的夹具。 */
+/** 走完「激活 → 提交后定时器 → 启动链路」后的夹具。存有 autoStart: true（默认是关的）。 */
 async function started(options) {
-  const f = context(options);
+  const f = context({ stored: { autoStart: true }, ...options });
   await activate(f.ctx);
   f.timers.get('remote-start')?.();
   await drain();
   return f;
 }
 
-test('activation registers commands but starts nothing until after commit', async () => {
+test('autoStart defaults to off: a fresh install stays down until the user starts it', async () => {
   const f = context();
+  await activate(f.ctx);
+  assert.equal(f.state().autoStart, false);
+  assert.equal(f.timers.has('remote-start'), false);
+  await drain();
+  assert.equal(f.launches.length, 0);
+  assert.equal(f.listeners.length, 0);
+  await f.commands.get('remote.toggle')();
+  assert.equal(f.state().running, true);
+
+  // 存过的值不是布尔，同样回退为关闭
+  const g = context({ stored: { port: 2400, autoStart: 'true' } });
+  await activate(g.ctx);
+  assert.equal(g.state().autoStart, false);
+  assert.equal(g.timers.has('remote-start'), false);
+});
+
+test('activation registers commands but starts nothing until after commit', async () => {
+  const f = context({ stored: { autoStart: true } });
   await activate(f.ctx);
   assert.deepEqual(
     [...f.commands.keys()],
@@ -2021,7 +2650,7 @@ test('session invalidation leaves the teardown to the host; a retired context st
   assert.deepEqual(f.terminates, []);
 
   // 插件被重新激活时走的是全新的 activate：autoStart 在那里生效
-  const next = context();
+  const next = context({ stored: { autoStart: true } });
   await activate(next.ctx);
   next.timers.get('remote-start')();
   await drain();
@@ -2047,7 +2676,10 @@ test('a start that is overtaken by stop terminates the bridge as soon as the use
 test('a listen approved after stop closes the stale port only when no newer run owns one', async () => {
   const stale = pendingOp();
   let listens = 0;
-  const f = context({ listen: () => (listens++ === 0 ? stale.operation : op({ port: 55555 })) });
+  const f = context({
+    stored: { autoStart: true },
+    listen: () => (listens++ === 0 ? stale.operation : op({ port: 55555 })),
+  });
   await activate(f.ctx);
   f.timers.get('remote-start')();
   await drain();
@@ -2066,7 +2698,10 @@ test('a listen approved after stop closes the stale port only when no newer run 
   // 停止后马上又启动：新一轮先拿到端口，迟到的旧授权不能把新监听关掉
   const late = pendingOp();
   let round = 0;
-  const g = context({ listen: () => (round++ === 0 ? late.operation : op({ port: 55555 })) });
+  const g = context({
+    stored: { autoStart: true },
+    listen: () => (round++ === 0 ? late.operation : op({ port: 55555 })),
+  });
   await activate(g.ctx);
   g.timers.get('remote-start')();
   await drain();
@@ -2123,49 +2758,144 @@ test('rapid toggles share one teardown and never interleave two chains', async (
   assert.equal(f.listeners.length, 2);
 });
 
-test('remote.save persists settings and restarts the bridge only when the port changed', async () => {
+test('remote.save persists settings and stops the bridge only when the port changed', async () => {
   const f = await started();
+  // 运行中改端口：落盘后把服务停下，不自动重启
   await f.commands.get('remote.save')({ port: 2500, autoStart: true });
   assert.deepEqual(f.writes, [['settings', { port: 2500, autoStart: true }]]);
   assert.deepEqual(f.terminates, ['p1']);
   assert.equal(f.closes(), 1);
-  assert.equal(f.launches.length, 2);
-  assert.equal(f.launches[1].args[1], '0.0.0.0:2500');
-  assert.equal(f.state().running, true);
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.state().running, false);
   assert.equal(f.state().port, 2500);
   assert.ok(f.notices.includes('success:[局域网遥控 (WIN)] 设置已保存'));
+  assert.ok(f.notices.includes('info:[局域网遥控 (WIN)] 局域网遥控已停止'));
 
-  // 只改 autoStart 不打断正在运行的服务，但面板状态要跟着变
+  // 只改 autoStart 不动服务，但面板状态要跟着变
   await f.commands.get('remote.save')({ port: 2500, autoStart: false });
-  assert.equal(f.launches.length, 2);
   assert.equal(f.state().autoStart, false);
   // 缺的字段沿用当前值；非法端口被夹回范围
   await f.commands.get('remote.save')({ port: 80 });
   assert.deepEqual(f.writes.at(-1), ['settings', { port: 1024, autoStart: false }]);
-  assert.equal(f.launches.length, 3);
-  assert.equal(f.launches[2].args[1], '0.0.0.0:1024');
+  // 内容没变的保存不重写
   await f.commands.get('remote.save')({});
-  assert.deepEqual(f.writes.at(-1), ['settings', { port: 1024, autoStart: false }]);
-  assert.equal(f.launches.length, 3);
+  assert.equal(f.writes.length, 3);
 
   // 服务停着时改端口：只落盘，不启动
-  await f.commands.get('remote.stop')();
   await f.commands.get('remote.save')({ port: 2600, autoStart: false });
+  assert.equal(f.writes.length, 4);
   assert.equal(f.state().port, 2600);
-  assert.equal(f.launches.length, 3);
+  assert.equal(f.launches.length, 1);
   assert.equal(f.state().running, false);
 
-  // 写入失败：设置不生效，正在运行的服务不受影响
+  // 新端口等手动启动才生效
   await f.commands.get('remote.start')();
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.launches[1].args[1], '0.0.0.0:2600');
+  assert.equal(f.state().running, true);
+
+  // 写入失败：设置不生效，正在运行的服务不受影响
   f.ctx.io.writeValue = () => opReject('disk full');
   await assert.rejects(f.commands.get('remote.save')({ port: 2700, autoStart: true }), /disk full/);
   assert.equal(f.state().port, 2600);
   assert.equal(f.state().autoStart, false);
-  assert.equal(f.launches.length, 4);
+  assert.equal(f.launches.length, 2);
   assert.equal(f.state().running, true);
 });
 
-test('a port change while the chain is still starting restarts it on the new port', async () => {
+test('saves queue up in submission order; a repeat of what was just written writes nothing', async () => {
+  const f = await started();
+  const first = pendingOp();
+  const written = [];
+  f.ctx.io.writeValue = (key, value) => {
+    written.push([key, value]);
+    return written.length === 1 ? first.operation : op(undefined);
+  };
+  // 改完端口直接切开关：按下时输入框失焦保存一次，松开又保存一次，后提交的必须后落盘
+  const a = f.commands.get('remote.save')({ port: 2500, autoStart: true });
+  const b = f.commands.get('remote.save')({ port: 2500, autoStart: false });
+  const c = f.commands.get('remote.save')({ port: 2500, autoStart: false });
+  await drain();
+  assert.equal(written.length, 1, 'later saves wait for the one in flight');
+  first.resolve(undefined);
+  await Promise.all([a, b, c]);
+  assert.deepEqual(written, [
+    ['settings', { port: 2500, autoStart: true }],
+    ['settings', { port: 2500, autoStart: false }],
+  ]);
+  assert.equal(f.state().port, 2500);
+  assert.equal(f.state().autoStart, false);
+  assert.equal(
+    f.launches.length,
+    1,
+    'the port change stopped the bridge; a new port starts by hand',
+  );
+  assert.equal(f.state().running, false);
+});
+
+test('back-to-back saves raise a single notice', async () => {
+  const f = await started();
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  try {
+    await f.commands.get('remote.save')({ port: 2500, autoStart: true });
+    await f.commands.get('remote.save')({ port: 2500, autoStart: false });
+    now += 500;
+    await f.commands.get('remote.save')({ port: 2500, autoStart: true });
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(f.writes.length, 3);
+  assert.equal(f.notices.filter((notice) => notice.endsWith('设置已保存')).length, 2);
+});
+
+test('remote.toggle with unchanged settings writes nothing and raises no notice', async () => {
+  const f = await started();
+  await f.commands.get('remote.toggle')({ port: 1987, autoStart: true });
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.state().running, false);
+  assert.ok(!f.notices.some((notice) => notice.endsWith('设置已保存')));
+});
+
+test('remote.toggle saves the settings it is given first, then applies the running state itself', async () => {
+  const f = await started();
+  // 运行中改了端口直接点「停止服务」：落盘、停下
+  await f.commands.get('remote.toggle')({ port: 2500, autoStart: false });
+  assert.deepEqual(f.writes, [['settings', { port: 2500, autoStart: false }]]);
+  assert.deepEqual(f.terminates, ['p1']);
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.state().running, false);
+  assert.equal(f.state().port, 2500);
+  assert.equal(f.state().autoStart, false);
+
+  // 失焦保存还在落盘时点了「启动服务」：等它写完直接用新端口起，不重复写盘，
+  // 也不会刚起来又被「端口变了自动停止」停掉
+  const busy = pendingOp();
+  let held = true;
+  f.ctx.io.writeValue = (key, value) => {
+    f.writes.push([key, value]);
+    return held ? busy.operation : op(undefined);
+  };
+  const saving = f.commands.get('remote.save')({ port: 2600, autoStart: false });
+  const toggling = f.commands.get('remote.toggle')({ port: 2600, autoStart: false });
+  await drain();
+  assert.equal(f.launches.length, 1);
+  busy.resolve(undefined);
+  held = false;
+  await Promise.all([saving, toggling]);
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.launches[1].args[1], '0.0.0.0:2600');
+  assert.equal(f.state().running, true);
+
+  // 不带设置就是纯启停
+  await f.commands.get('remote.toggle')();
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.state().running, false);
+});
+
+test('a port change while the chain is still starting stops it', async () => {
   const pending = pendingOp();
   let attempts = 0;
   const f = await started({
@@ -2173,16 +2903,16 @@ test('a port change while the chain is still starting restarts it on the new por
   });
   assert.equal(f.state().busy, true);
   await f.commands.get('remote.save')({ port: 2500, autoStart: true });
-  assert.equal(f.launches.length, 2);
-  assert.equal(f.launches[1].args[1], '0.0.0.0:2500');
-  assert.equal(f.launches[1].args[3], 'http://127.0.0.1:54321');
-  assert.equal(f.closes(), 1, 'the first loopback server was closed');
-  assert.equal(f.state().running, true);
-  // 被取代的那次启动授权迟到：进程一起来就收掉，不影响新一轮
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.closes(), 1, 'the loopback server was closed');
+  assert.equal(f.state().running, false);
+  assert.equal(f.state().port, 2500);
+  // 被取代的那次启动授权迟到：进程一起来就收掉
   pending.resolve({ id: 'p7' });
   await drain();
   assert.deepEqual(f.terminates, ['p7']);
-  assert.equal(f.state().running, true);
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.state().running, false);
   assert.equal(f.state().busy, false);
 });
 
@@ -2201,21 +2931,21 @@ test('remote.copy puts a LAN url on the clipboard once the bridge has reported',
       ok: true,
       version: BRIDGE_VERSION,
       target: 'http://127.0.0.1:54321',
-      ips: ['192.168.1.8', '2001:db8::5'],
+      ips: ['192.168.1.8', '10.0.0.5'],
     }),
   });
   assert.deepEqual(report.body, { ok: true });
-  assert.deepEqual(f.state().urls, ['http://192.168.1.8:1987', 'http://[2001:db8::5]:1987']);
+  assert.deepEqual(f.state().urls, ['http://192.168.1.8:1987', 'http://10.0.0.5:1987']);
   assert.ok(
     f.notices.includes('success:[局域网遥控 (WIN)] 局域网遥控已启动: http://192.168.1.8:1987'),
   );
   // 只复制面板上列出的地址：别的 url 回退到第一个
   await f.commands.get('remote.copy')({});
-  await f.commands.get('remote.copy')({ url: 'http://[2001:db8::5]:1987' });
+  await f.commands.get('remote.copy')({ url: 'http://10.0.0.5:1987' });
   await f.commands.get('remote.copy')({ url: 'http://evil.example:1987' });
   assert.deepEqual(f.clipboardWrites, [
     'http://192.168.1.8:1987',
-    'http://[2001:db8::5]:1987',
+    'http://10.0.0.5:1987',
     'http://192.168.1.8:1987',
   ]);
   // 目标端口对不上的上报被忽略（上一轮遗留的桥接进程）
@@ -2250,7 +2980,7 @@ test('handler registration failures stop the start before anything listens', asy
     ['onConnection', /无法注册遥控 WebSocket 连接处理器/],
   ];
   for (const [name, expected] of cases) {
-    const f = context();
+    const f = context({ stored: { autoStart: true } });
     f.ctx.webServer[name] = () => false;
     await activate(f.ctx);
     f.timers.get('remote-start')();

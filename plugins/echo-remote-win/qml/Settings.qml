@@ -16,27 +16,54 @@ ColumnLayout {
     readonly property bool running: settingsRoot.s.running === true
     readonly property bool busy: settingsRoot.s.busy === true
     readonly property int port: typeof settingsRoot.s.port === "number" ? settingsRoot.s.port : 1987
-    // 「自动启动」开关：未加载前视为默认开启。
-    readonly property bool autoStart: settingsRoot.s.autoStart !== false
+    // 「自动启动」开关：未加载前视为默认关闭。
+    readonly property bool autoStart: settingsRoot.s.autoStart === true
     // ui.state 是 QVariantMap，其嵌套 QVariantList 在 QML 中是宿主引擎的序列对象
     // 而非真数组：JSON.stringify/下标可用，但 Array.isArray 为 false。归一化成真数组。
     readonly property var urls: settingsRoot.toList(settingsRoot.s.urls)
     readonly property string message: typeof settingsRoot.s.message === "string" ? settingsRoot.s.message : ""
     readonly property string versionLabel: typeof settingsRoot.s.version === "string" ? settingsRoot.s.version : ""
-    // 端口草稿：只在面板里改，点「保存设置」才落到设置并按需重启服务。
+    // 面板上两个设置的目标值：改了就存，存成后端状态（port / autoStart）会跟上来。
     property int portDraft: 1987
+    property bool autoStartDraft: false
+    /** 启停等命令的在途操作。 */
     property EchoPluginOperation pending: null
-    readonly property bool working: settingsRoot.busy || (settingsRoot.pending !== null && (settingsRoot.pending.state === 0 || settingsRoot.pending.state === 1))
+    /** 保存设置的在途操作；改端口时包含它触发的自动停止。 */
+    property EchoPluginOperation saveOp: null
+    readonly property bool saving: settingsRoot.saveOp !== null && (settingsRoot.saveOp.state === 0 || settingsRoot.saveOp.state === 1)
+    // 保存期间不禁用控件：按下按钮或开关的那一刻输入框先失焦保存，这时禁用会把那次点击吞掉。
+    readonly property bool working: (settingsRoot.busy && !settingsRoot.saving) || (settingsRoot.pending !== null && (settingsRoot.pending.state === 0 || settingsRoot.pending.state === 1))
     property string lastResult: ""
 
     spacing: 14
 
     onPortChanged: settingsRoot.portDraft = settingsRoot.port
-    Component.onCompleted: settingsRoot.portDraft = settingsRoot.port
+    onAutoStartChanged: settingsRoot.autoStartDraft = settingsRoot.autoStart
+    Component.onCompleted: {
+        settingsRoot.portDraft = settingsRoot.port
+        settingsRoot.autoStartDraft = settingsRoot.autoStart
+    }
 
     function run(command: string, args: var): void {
         lastResult = "";
         pending = plugin.executeCommand(command, args);
+    }
+
+    /** 把面板上的设置存下来；和已保存的一样就不发。 */
+    function save(): void {
+        portSaveTimer.stop();
+        if (settingsRoot.portDraft === settingsRoot.port && settingsRoot.autoStartDraft === settingsRoot.autoStart)
+            return;
+        lastResult = "";
+        saveOp = plugin.executeCommand("remote.save", {
+            port: settingsRoot.portDraft,
+            autoStart: settingsRoot.autoStartDraft
+        });
+    }
+
+    /** 命令失败的原因显示在面板的操作行。 */
+    function report(operation: EchoPluginOperation): void {
+        if (operation && operation.state === 3) settingsRoot.lastResult = operation.errorMessage;
     }
 
     function toList(value: var): var {
@@ -63,10 +90,23 @@ ColumnLayout {
     Connections {
         target: settingsRoot.pending
         function onCompleted(): void {
-            const op = settingsRoot.pending;
-            if (!op) return;
-            if (op.state === 3) settingsRoot.lastResult = op.errorMessage;
+            settingsRoot.report(settingsRoot.pending);
         }
+    }
+
+    Connections {
+        target: settingsRoot.saveOp
+        function onCompleted(): void {
+            settingsRoot.report(settingsRoot.saveOp);
+        }
+    }
+
+    // 箭头、滚轮的修改没有「离开输入框」的时刻：停手 400ms 后保存。
+    Timer {
+        id: portSaveTimer
+        interval: 400
+
+        onTriggered: settingsRoot.save()
     }
 
     // ── 概览：品牌 + 状态 ──
@@ -272,13 +312,14 @@ ColumnLayout {
                     }
                     Label {
                         Layout.fillWidth: true
-                        text: qsTr("手机访问 http://电脑IP:端口；保存时若服务正在运行会自动重启")
+                        text: qsTr("手机访问 http://电脑IP:端口；修改后自动保存，服务运行中改端口会自动停止，需重新启动")
                         font: Theme.font(12, Theme.regularWeight)
                         color: Theme.floatingSecondaryText
                         wrapMode: Text.Wrap
                     }
                 }
                 EchoSpinBox {
+                    id: portInput
                     objectName: "echoRemotePort"
                     enabled: !settingsRoot.working
                     from: 1024
@@ -288,7 +329,17 @@ ColumnLayout {
                     value: settingsRoot.portDraft
                     colors: Theme.floating
                     Accessible.name: qsTr("监听端口")
-                    onValueModified: settingsRoot.portDraft = Math.round(value)
+                    onValueModified: {
+                        settingsRoot.portDraft = Math.round(value);
+                        portSaveTimer.restart();
+                    }
+                    // 离开输入框（点了别处、回车、Tab 走）就保存；commit() 先把还没收进来的草稿算上
+                    onActiveFocusChanged: {
+                        if (!activeFocus && settingsRoot.portDraft !== settingsRoot.port) {
+                            commit();
+                            settingsRoot.save();
+                        }
+                    }
                 }
             }
 
@@ -321,13 +372,13 @@ ColumnLayout {
                 EchoSwitch {
                     objectName: "echoRemoteAutoStartSwitch"
                     enabled: !settingsRoot.working
-                    // 开关是即时保存的；显示值始终跟随已保存的设置。
-                    checked: settingsRoot.autoStart
+                    checked: settingsRoot.autoStartDraft
                     Accessible.name: qsTr("自动启动")
-                    onToggled: settingsRoot.run("remote.save", {
-                        port: settingsRoot.portDraft,
-                        autoStart: checked
-                    })
+                    onToggled: {
+                        settingsRoot.autoStartDraft = checked;
+                        portInput.commit();
+                        settingsRoot.save();
+                    }
                 }
             }
         }
@@ -338,30 +389,24 @@ ColumnLayout {
         Layout.fillWidth: true
         spacing: 8
 
-        EchoButton {
-            objectName: "echoRemoteToggleButton"
-            text: settingsRoot.busy ? qsTr("处理中…")
-                : settingsRoot.running ? qsTr("停止服务")
-                : settingsRoot.port !== settingsRoot.portDraft ? qsTr("启动服务（端口尚未保存）")
-                : qsTr("启动服务")
-            colors: Theme.floating
-            accent: !settingsRoot.running
-            enabled: !settingsRoot.working
-            Accessible.name: settingsRoot.running ? qsTr("停止服务") : qsTr("启动服务")
-            onClicked: settingsRoot.run("remote.toggle", {})
-        }
-        EchoButton {
-            objectName: "echoRemoteSaveButton"
-            text: qsTr("保存设置")
-            colors: Theme.floating
-            accent: false
-            enabled: !settingsRoot.working && settingsRoot.portDraft !== settingsRoot.port
-            Accessible.name: qsTr("保存设置")
-            onClicked: settingsRoot.run("remote.save", {
-                port: settingsRoot.portDraft,
-                autoStart: settingsRoot.autoStart
-            })
-        }
+            EchoButton {
+                objectName: "echoRemoteToggleButton"
+                text: settingsRoot.busy ? qsTr("处理中…")
+                    : settingsRoot.running ? qsTr("停止服务")
+                    : qsTr("启动服务")
+                colors: Theme.floating
+                accent: !settingsRoot.running
+                enabled: !settingsRoot.working
+                Accessible.name: text
+                onClicked: {
+                    // 先把输入框里的草稿收进来，随这次启停一起落盘
+                    portInput.commit();
+                    settingsRoot.run("remote.toggle", {
+                        port: settingsRoot.portDraft,
+                        autoStart: settingsRoot.autoStartDraft
+                    });
+                }
+            }
         Item {
             Layout.fillWidth: true
         }
@@ -372,13 +417,13 @@ ColumnLayout {
             visible: settingsRoot.working || settingsRoot.lastResult !== ""
             text: settingsRoot.working ? qsTr("执行中…") : settingsRoot.lastResult
             font: Theme.font(12, Theme.regularWeight)
-            color: settingsRoot.working ? Theme.floatingSecondaryText : Theme.colors.danger
+            color: settingsRoot.working ? Theme.floatingSecondaryText : settings.colors.danger
         }
     }
 
     Label {
         Layout.fillWidth: true
-        text: qsTr("首次启动会先后弹出两次「插件授权」：「启动本机 HTTP / WebSocket 服务」与「运行插件附带的程序」，都选「允许」；Windows 防火墙提示请允许专用网络访问。局域网内任何能访问该端口的设备都可以控制播放器，请只在信任的网络使用，不用时点「停止服务」。")
+        text: qsTr("首次启动会先后弹出两次「插件授权」：「启动本机 HTTP / WebSocket 服务」与「运行插件附带的程序」，都选「允许」；Windows 防火墙提示请勾选当前网络类型后允许访问。局域网内任何能访问该端口的设备都可以控制播放器，请只在信任的网络使用，不用时点「停止服务」。")
         font: Theme.font(12, Theme.regularWeight)
         color: Theme.floatingSecondaryText
         wrapMode: Text.Wrap

@@ -1,6 +1,6 @@
 /**
  * 插件入口：生命周期编排。宿主的 webServer 只能监听回环地址，所以局域网访问靠两级结构：
- *   手机 → bin/echo-remote-bridge-x64.exe(Go 反向代理，监听 0.0.0.0) → 插件 webServer(127.0.0.1 随机端口)
+ *   手机 → bin/echo-remote-bridge-x64.exe(C++ 反向代理，监听 0.0.0.0) → 插件 webServer(127.0.0.1 随机端口)
  * 这里负责起停这条链路、处理授权与进程退出，并把宿主 SDK 适配成 RemoteHost 交给 service.ts。
  */
 import {
@@ -28,6 +28,8 @@ const PLUGIN_NAME = '局域网遥控 (WIN)';
 const WS_PATH = '/ws';
 /** 推送节拍：state 500ms，队列/歌词元数据 2s。 */
 const TICK_MS = 500;
+/** 一次操作里接连保存（改完端口直接切开关）在这个间隔内只提示一次。 */
+const SAVE_NOTICE_GAP_MS = 500;
 /** 桥接程序：插件只支持 Windows，其它系统的宿主按 manifest 的 requires.platforms 直接判为不兼容。 */
 const BRIDGE_EXECUTABLE = 'bin/echo-remote-bridge-x64.exe';
 
@@ -53,7 +55,7 @@ function isCancelled(error: unknown): boolean {
   return /cancel/i.test(codeOf(error) + ' ' + messageOf(error));
 }
 
-/** 桥接进程的退出码约定（见 bridge-src/main.go）。 */
+/** 桥接进程的退出码约定（见 bridge-src/bridge.hpp 的 kExit*）。 */
 function bridgeExitMessage(info: PluginProcessInfo, port: number): string {
   if (info.exitCode === 3)
     return `端口 ${port} 无法监听（可能被占用或没有权限），换一个端口后再启动`;
@@ -309,18 +311,55 @@ export function activate(ctx: EchoPluginContext) {
       console.warn(`[${PLUGIN_NAME}] 无法创建启动任务`);
   }
 
-  function saveSettings(next: RemoteSettings): Promise<void> {
+  /** 落盘请求排队执行：面板的失焦、开关、按钮会接连触发保存，后提交的必须后落盘。 */
+  let saveChain: Promise<unknown> = Promise.resolve();
+  let lastSaveNoticeAt = 0;
+
+  /** 面板每次都带完整字段；缺的字段沿用当前值。 */
+  function settingsFrom(args: unknown): RemoteSettings {
+    const patch = (args ?? {}) as Record<string, unknown>;
+    return normalizeSettings({
+      port: patch.port !== undefined ? patch.port : settings.port,
+      autoStart: typeof patch.autoStart === 'boolean' ? patch.autoStart : settings.autoStart,
+    });
+  }
+
+  /** 面板有没有带设置字段过来。 */
+  function carriesSettings(args: unknown): boolean {
+    const patch = args as { port?: unknown; autoStart?: unknown } | null | undefined;
+    return !!patch && (patch.port !== undefined || patch.autoStart !== undefined);
+  }
+
+  /** 落盘成功才生效：失败时运行中的链路与设置都保持原样。返回端口是否变了。 */
+  function persistSettings(next: RemoteSettings): Promise<boolean> {
     const previous = settings;
-    // 落盘成功才生效：失败时运行中的链路与设置都保持原样
+    // 与当前生效的设置相同就不重写、不重复提示：在途的重复提交，或没改设置就点了按钮
+    if (previous.port === next.port && previous.autoStart === next.autoStart)
+      return Promise.resolve(false);
     return awaitOperation(ctx.io.writeValue('settings', next as unknown as JsonValue)).then(() => {
       settings = next;
       remote.setPort(next.port);
       remote.setAutoStart(next.autoStart);
-      toast(ctx, 'success', '设置已保存');
-      // 端口只在启动时生效：链路在跑（或正在起）时改了端口就重启一次
-      if (next.port !== previous.port && (phase !== 'stopped' || teardownJob))
-        return stop().then(() => start());
-      return undefined;
+      const now = Date.now();
+      if (now - lastSaveNoticeAt >= SAVE_NOTICE_GAP_MS) {
+        lastSaveNoticeAt = now;
+        toast(ctx, 'success', '设置已保存');
+      }
+      return next.port !== previous.port;
+    });
+  }
+
+  /**
+   * stopIfRunning：端口变了且链路在跑（或正在起停）时把服务停下，新端口要手动点「启动服务」才生效。
+   * 面板点按钮时传 false：随后的启停自己决定运行状态，点「启动服务」不会刚起来就被停掉。
+   */
+  function saveSettings(next: RemoteSettings, stopIfRunning = true): Promise<void> {
+    const job = saveChain.then(() => persistSettings(next));
+    // 队列只排落盘：失败不挡住后面的保存
+    saveChain = job.catch(() => undefined);
+    return job.then((portChanged) => {
+      if (!stopIfRunning || !portChanged || (phase === 'stopped' && !teardownJob)) return undefined;
+      return stop();
     });
   }
 
@@ -340,17 +379,14 @@ export function activate(ctx: EchoPluginContext) {
 
       ctx.registerCommand('remote.start', () => start());
       ctx.registerCommand('remote.stop', () => stop());
-      ctx.registerCommand('remote.toggle', () => (phase === 'stopped' ? start() : stop()));
-      ctx.registerCommand('remote.save', (args) =>
-        saveSettings(
-          normalizeSettings({
-            // 面板每次都带完整字段；缺的字段沿用当前值
-            port: args && args.port !== undefined ? args.port : settings.port,
-            autoStart:
-              args && typeof args.autoStart === 'boolean' ? args.autoStart : settings.autoStart,
-          }),
-        ),
-      );
+      ctx.registerCommand('remote.toggle', (args) => {
+        // 面板点按钮时带上面板上的设置：先落盘再启停，改完端口直接点「启动服务」就用新端口
+        const saved = carriesSettings(args)
+          ? saveSettings(settingsFrom(args), false)
+          : Promise.resolve();
+        return saved.then(() => (phase === 'stopped' ? start() : stop()));
+      });
+      ctx.registerCommand('remote.save', (args) => saveSettings(settingsFrom(args)));
       ctx.registerCommand('remote.copy', (args) => {
         const urls = remote.status().urls;
         const wanted = args && typeof args.url === 'string' ? args.url : '';

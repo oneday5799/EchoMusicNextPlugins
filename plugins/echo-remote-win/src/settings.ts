@@ -11,7 +11,8 @@ export type RemoteSettings = {
   autoStart: boolean;
 };
 
-export const DEFAULT_SETTINGS: RemoteSettings = { port: DEFAULT_PORT, autoStart: true };
+// 自动启动默认关闭：装上插件不会自己开一个局域网都能连的服务，由用户在面板点「启动服务」。
+export const DEFAULT_SETTINGS: RemoteSettings = { port: DEFAULT_PORT, autoStart: false };
 
 /** 端口取整并夹进 1024..65535；不是有限数字时回退默认端口。 */
 export function clampPort(value: unknown): number {
@@ -28,6 +29,6 @@ export function normalizeSettings(value: unknown): RemoteSettings {
       : {};
   return {
     port: clampPort(stored.port),
-    autoStart: typeof stored.autoStart === 'boolean' ? stored.autoStart : true,
+    autoStart: typeof stored.autoStart === 'boolean' ? stored.autoStart : false,
   };
 }
