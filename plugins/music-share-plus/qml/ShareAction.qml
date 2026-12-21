@@ -8,7 +8,8 @@ Item {
     id: root
     required property EchoPluginContext plugin
     required property EchoUiPartRef part
-    readonly property bool toolbar: part.key === "playerbar-action-share"
+    readonly property bool toolbar: part.key === "playerbar-action-share" || part.key === "songShareCollapsed"
+    readonly property bool side: part.owner === "apple-music-style" && part.surface === "playback"
     readonly property string label: part.visuals.text || qsTr("分享")
     property size sourceSize: Qt.size(0, 0)
     Component.onCompleted: updateSourceSize()
@@ -17,13 +18,9 @@ Item {
         // Keep dimensions stable while the host retires this presentation.
         if (!part.valid)
             return;
-        const box = part.geometry;
-        const start = part.mapPoint({x: box.x, y: box.y}, "local");
-        const end = part.mapPoint({x: box.x + box.width, y: box.y + box.height}, "local");
-        if (!start.valid || !end.valid)
-            return;
-        const width = Math.max(0, end.x - start.x);
-        const height = Math.max(0, end.y - start.y);
+        const box = part.localSize;
+        const width = Math.max(0, box.width);
+        const height = Math.max(0, box.height);
         if (isFinite(width) && isFinite(height))
             sourceSize = Qt.size(width, height);
     }
@@ -35,7 +32,7 @@ Item {
     Loader {
         id: action
         anchors.fill: parent
-        sourceComponent: root.toolbar ? iconAction : detailAction
+        sourceComponent: root.toolbar ? iconAction : root.side ? sideAction : detailAction
         onLoaded: root.transferFocus()
     }
 
@@ -56,8 +53,10 @@ Item {
 
     Connections {
         target: root.part
-        function onChanged(): void {
+        function onLocalSizeChanged(): void {
             root.updateSourceSize();
+        }
+        function onStateChanged(): void {
             root.transferFocus();
         }
     }
@@ -81,6 +80,20 @@ Item {
             scaleFeedback: true
             padding: width <= 28 ? 4 : 8
             foreground: hovered || visualFocus ? colors.accentText : colors.iconMain
+            onClicked: root.share()
+        }
+    }
+    Component {
+        id: sideAction
+        EchoSoftButton {
+            objectName: "music-share-plus-action"
+            text: root.label
+            glyph: root.part.visuals.glyph || "share"
+            glyphSize: 14
+            colors: sourceColors
+            display: AbstractButton.IconOnly
+            leftPadding: 8
+            rightPadding: 8
             onClicked: root.share()
         }
     }

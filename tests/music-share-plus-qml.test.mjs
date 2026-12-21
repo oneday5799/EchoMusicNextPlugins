@@ -13,7 +13,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -220,6 +228,189 @@ test('qmllint: 告警必须落在白名单棘轮内（缺工具或宿主构建�
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('ShareAction uses local-size and state signals, preserves retired geometry and accepts keyboard activation', (t) => {
+  const lint = resolveQmllint();
+  const runner = lint && path.join(path.dirname(lint), 'qmltestrunner.exe');
+  if (!runner || !existsSync(runner)) return t.skip('未找到 qmltestrunner');
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'echo-share-action-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const put = (relative, source) => {
+    const file = path.join(directory, relative);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, source);
+  };
+  put(
+    'EchoMusic/PluginSdk/qmldir',
+    `module EchoMusic.PluginSdk
+EchoPluginContext 1.0 EchoPluginContext.qml
+EchoUiPartRef 1.0 EchoUiPartRef.qml
+EchoUiPartPalette 1.0 EchoUiPartPalette.qml
+`,
+  );
+  put(
+    'EchoMusic/PluginSdk/EchoPluginContext.qml',
+    `import QtQuick
+QtObject {
+    property int calls: 0
+    property string lastCommand
+    property var lastArguments
+    function executeCommand(command, arguments) {
+        calls += 1
+        lastCommand = command
+        lastArguments = arguments
+    }
+}
+`,
+  );
+  put(
+    'EchoMusic/PluginSdk/EchoUiPartRef.qml',
+    `import QtQuick
+QtObject {
+    property string id: "original-share"
+    property string key: ""
+    property string owner: "apple-music-style"
+    property string surface: "playback"
+    property bool valid: true
+    property size localSize: Qt.size(36, 36)
+    property rect geometry: Qt.rect(100, 100, 72, 72)
+    property var state: ({enabled: true, activeFocus: false})
+    property var visuals: ({glyph: "share", text: ""})
+    signal invalidated()
+    onValidChanged: { if (!valid) invalidated() }
+    function mapPoint(point, space) { return {valid: true, x: point.x, y: point.y} }
+}
+`,
+  );
+  put(
+    'EchoMusic/PluginSdk/EchoUiPartPalette.qml',
+    `import QtQuick
+QtObject {
+    required property EchoUiPartRef part
+    property color iconMain: "white"
+    property color accentText: "cyan"
+}
+`,
+  );
+  put(
+    'EchoMusic/Controls/qmldir',
+    `module EchoMusic.Controls
+EchoSoftButton 1.0 EchoSoftButton.qml
+EchoIconButton 1.0 EchoIconButton.qml
+`,
+  );
+  const control = `import QtQuick
+import QtQuick.Controls.Basic
+Button {
+    property string glyph
+    property real glyphSize: 16
+    property var colors
+    property color foreground: "white"
+    property bool hoverBackground: false
+    property bool scaleFeedback: false
+}
+`;
+  put('EchoMusic/Controls/EchoSoftButton.qml', control);
+  put('EchoMusic/Controls/EchoIconButton.qml', control);
+  put('ShareAction.qml', readFileSync(path.join(qmlRoot, 'ShareAction.qml'), 'utf8'));
+  put(
+    'tst_shareaction.qml',
+    `import QtQuick
+import QtQuick.Controls.Basic
+import QtTest
+import EchoMusic.PluginSdk
+Item {
+    id: scene
+    width: 300
+    height: 300
+    EchoPluginContext { id: context }
+    property EchoUiPartRef original: EchoUiPartRef {}
+    Component {
+        id: actionComponent
+        ShareAction { plugin: context; part: original; width: 36; height: 36 }
+    }
+    TestCase {
+        name: "ShareActionSpecificSignals"
+        when: windowShown
+        function init() {
+            original.valid = true
+            original.localSize = Qt.size(36, 36)
+            original.geometry = Qt.rect(100, 100, 72, 72)
+            original.state = {enabled: true, activeFocus: false}
+            original.visuals = {glyph: "share", text: ""}
+            context.calls = 0
+        }
+        function createAction() {
+            const action = createTemporaryObject(actionComponent, scene)
+            verify(action !== null)
+            tryVerify(() => findChild(action, "music-share-plus-action") !== null)
+            return action
+        }
+        function test_local_size_not_transformed_geometry() {
+            const action = createAction()
+            compare(action.implicitWidth, 36)
+            compare(action.implicitHeight, 36)
+            original.localSize = Qt.size(44, 40)
+            tryCompare(action, "implicitWidth", 44)
+            compare(action.implicitHeight, 40)
+            original.geometry = Qt.rect(500, 500, 88, 80)
+            compare(action.implicitWidth, 44)
+        }
+        function test_retired_reference_preserves_last_size() {
+            const action = createAction()
+            original.valid = false
+            original.localSize = Qt.size(NaN, NaN)
+            original.geometry = Qt.rect(NaN, NaN, NaN, NaN)
+            compare(action.implicitWidth, 36)
+            compare(action.implicitHeight, 36)
+            compare(action.enabled, false)
+        }
+        function test_pointer_keyboard_and_disabled_state() {
+            const action = createAction()
+            const button = findChild(action, "music-share-plus-action")
+            mouseClick(button, 18, 18)
+            compare(context.calls, 1)
+            button.forceActiveFocus()
+            keyClick(Qt.Key_Space)
+            compare(context.calls, 2)
+            compare(context.lastCommand, "share-entry")
+            compare(context.lastArguments.partId, "original-share")
+            original.state = {enabled: false, activeFocus: false}
+            tryCompare(button, "enabled", false)
+            mouseClick(button, 18, 18)
+            keyClick(Qt.Key_Space)
+            compare(context.calls, 2)
+        }
+        function test_state_signal_transfers_focus() {
+            const action = createAction()
+            const button = findChild(action, "music-share-plus-action")
+            original.state = {enabled: true, activeFocus: true}
+            tryCompare(button, "activeFocus", true)
+        }
+    }
+}
+`,
+  );
+  const report = path.join(directory, 'result.txt');
+  let failure;
+  try {
+    execFileSync(runner, ['-import', directory, '-input', directory, '-o', `${report},txt`], {
+      encoding: 'utf8',
+      timeout: 30000,
+      env: { ...process.env, QT_QPA_PLATFORM: 'offscreen', QT_QUICK_BACKEND: 'software' },
+    });
+  } catch (error) {
+    failure = error;
+  }
+  const output = existsSync(report) ? readFileSync(report, 'utf8') : String(failure);
+  assert.match(
+    output,
+    /ShareActionSpecificSignals::test_pointer_keyboard_and_disabled_state/,
+    output,
+  );
+  assert.match(output, /Totals:\s*6 passed, 0 failed/, output);
+  assert.equal(failure, undefined, output);
 });
 
 // ------------------------------------------------------------ 纯文本结构闸

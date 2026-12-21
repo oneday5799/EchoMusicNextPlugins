@@ -2091,6 +2091,9 @@ function hostSignal() {
     connect: (callback) => listeners.add(callback),
     disconnect: (callback) => listeners.delete(callback),
     emit: () => [...listeners].forEach((callback) => callback()),
+    get listenerCount() {
+      return listeners.size;
+    },
   };
 }
 
@@ -2142,7 +2145,6 @@ function activateHost(
   const permissionRequests = [];
   const settingsComponents = [];
   const observers = [];
-  const playerObservers = [];
   const routeObservers = [];
   const parts = [...existingParts];
   const ioStore = new Map(Object.entries(ioValues));
@@ -2152,6 +2154,7 @@ function activateHost(
     (!selector.id || selector.id === part.id) &&
     (!selector.key || selector.key === part.key) &&
     (!selector.role || selector.role === part.role) &&
+    (!selector.surface || selector.surface === part.surface) &&
     (!selector.ancestor || selector.ancestor.key === part.ancestorKey);
   let uiState = {};
   const registration = () => ({
@@ -2164,7 +2167,12 @@ function activateHost(
     },
   });
   const ctx = {
-    player: { snapshot: { track } },
+    player: {
+      snapshot: { track },
+      currentTrack: track,
+      currentTrackChanged: hostSignal(),
+      volumeChanged: hostSignal(),
+    },
     playlist: {
       snapshot: snapshots,
       tracks(key, offset, count) {
@@ -2183,11 +2191,6 @@ function activateHost(
         requests.push(options);
         return request(options);
       },
-    },
-    onPlayerChanged(id, callback) {
-      const handle = registration();
-      playerObservers.push({ callback, handle });
-      return handle;
     },
     permissions: {
       granted() {
@@ -2257,11 +2260,9 @@ function activateHost(
           models.push({ id, selector, definition, provider, handle });
           return handle;
         },
-        observe(id, selector, callback, immediate) {
+        observeChanges(id, selector, changes, callback, immediate) {
           const handle = registration();
-          observers.push({ id, selector, callback, handle });
-          // Mirrors EchoPluginUiParts::observe: pre-existing matches are only
-          // announced when the observer asks for immediate delivery.
+          observers.push({ id, selector, changes, callback, handle });
           if (immediate)
             for (const part of parts)
               if (matches(selector, part)) callback({ type: 'added', part });
@@ -2358,17 +2359,20 @@ function activateHost(
     permissionRequests,
     settingsComponents,
     observers,
-    emitPart(part, type = 'added') {
+    emitPart(part, type = 'added', group = 'visuals') {
       if (type === 'added') parts.push(part);
       else if (type === 'removed') parts.splice(parts.indexOf(part), 1);
-      for (const { selector, callback, handle } of observers) {
+      for (const { selector, changes, callback, handle } of observers) {
         if (!handle.active || !matches(selector, part)) continue;
+        if (type === 'changed' && !changes.includes(group)) continue;
+        if (type === 'event' && !changes.includes('event')) continue;
         callback({ type, part });
       }
     },
     changeTrack(track) {
       ctx.player.snapshot.track = track;
-      for (const { callback, handle } of playerObservers) if (handle.active) callback();
+      ctx.player.currentTrack = track;
+      ctx.player.currentTrackChanged.emit();
     },
     revokeNavigation() {
       for (const { handle } of routeObservers) handle.dispose();
@@ -2549,6 +2553,165 @@ test('replacement uses playback at click time; invalid targets are rejected', as
   f.commands.get('share-entry')({ partId: part.id });
   await flushShareCommands();
   assert.equal(f.dialogs.length, before, 'unloaded replacement retains host share');
+});
+
+for (const name of ['song-detail', 'song-comments']) {
+  for (const type of [undefined, '', 'music']) {
+    test(`${name} shares its route song when music type is ${String(type)}`, async (t) => {
+      const f = activateHost(t, {
+        route: {
+          name,
+          resourceId: '42',
+          query: { ...(type === undefined ? {} : { type }), hash: OTHER_HASH, title: '页面歌曲' },
+        },
+      });
+      await flushShareCommands();
+      const part = sharePart('detail-share');
+      f.emitPart(part);
+      assert.equal(f.batches.length, 1);
+      f.commands.get('share-entry')({ partId: part.id });
+      await flushShareCommands();
+      assert.equal(f.dialogs.length, 1);
+      assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
+      assert.equal(f.states.at(-1).share.title, '页面歌曲');
+    });
+  }
+}
+
+test('comments share restores the host for unrelated routes, non-music and missing hashes', async (t) => {
+  const f = activateHost(t, {
+    route: { name: 'song-comments', resourceId: '42', query: { hash: OTHER_HASH } },
+  });
+  await flushShareCommands();
+  const part = sharePart('detail-share');
+  f.emitPart(part);
+  assert.equal(f.batches.length, 1);
+  for (const route of [
+    { name: 'song-comments', resourceId: '42', query: { type: 'mv', hash: OTHER_HASH } },
+    { name: 'song-comments', resourceId: '42', query: {} },
+    { name: 'album-detail', resourceId: '42', query: { hash: OTHER_HASH } },
+  ]) {
+    f.changeRoute(route);
+    assert.equal(f.batches.at(-1).handle.active, false);
+    f.commands.get('share-entry')({ partId: part.id });
+    await flushShareCommands();
+    assert.equal(f.dialogs.length, 0);
+    f.changeRoute({ name: 'song-comments', resourceId: '42', query: { hash: OTHER_HASH } });
+    assert.equal(f.batches.at(-1).handle.active, true);
+  }
+  f.revokeNavigation();
+  assert.equal(f.batches.at(-1).handle.active, false);
+});
+
+function sideSharePart(id = 'side-share') {
+  return {
+    ...sharePart('', id),
+    owner: 'apple-music-style',
+    surface: 'playback',
+    ancestorKey: 'playbackLyricTools',
+    visuals: { glyph: 'share', text: '' },
+  };
+}
+
+test('side share uses the current song independently of the active comments route', async (t) => {
+  const part = sideSharePart();
+  const f = activateHost(t, {
+    existingParts: [part],
+    route: { name: 'song-comments', resourceId: '42', query: { hash: OTHER_HASH } },
+  });
+  await flushShareCommands();
+  assert.equal(f.batches.length, 1, 'takes over a pre-existing side action');
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.states.at(-1).share.hash, HASH);
+  f.changeTrack(OTHER_SONG);
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1, 'reuses the active dialog');
+  assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
+});
+
+test('side share only takes over the skin share button on playback lyric tools', async (t) => {
+  const f = activateHost(t);
+  await flushShareCommands();
+  for (const [id, overrides] of [
+    ['host-action', { owner: '@host' }],
+    ['other-plugin', { owner: 'other-plugin' }],
+    ['wrong-surface', { surface: 'mini' }],
+    ['wrong-parent', { ancestorKey: 'other-tools' }],
+    ['comments-action', { visuals: { glyph: 'message-circle', text: '' } }],
+  ]) {
+    const part = { ...sideSharePart(id), ...overrides };
+    f.emitPart(part);
+    f.commands.get('share-entry')({ partId: part.id });
+  }
+  await flushShareCommands();
+  assert.equal(f.batches.length, 0);
+  assert.equal(f.dialogs.length, 0);
+});
+
+test('side share restores on invalid songs and takes over on same-source metadata completion', async (t) => {
+  const f = activateHost(t);
+  const part = sideSharePart();
+  f.emitPart(part);
+  assert.equal(f.batches.length, 1);
+  f.changeTrack({ ...CURRENT_SONG, hash: '' });
+  assert.equal(f.batches[0].handle.active, false);
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 0);
+  f.changeTrack(CURRENT_SONG);
+  assert.equal(f.batches.length, 2);
+  assert.equal(f.batches.at(-1).handle.active, true);
+  f.commands.get('share-entry')({ partId: part.id });
+  await flushShareCommands();
+  assert.equal(f.states.at(-1).share.hash, HASH);
+});
+
+test('side share refuses disabled, invalid and uncommitted targets and restores on glyph change', async (t) => {
+  const f = activateHost(t);
+  const part = sideSharePart();
+  f.emitPart(part);
+  const batch = f.batches[0].handle;
+  for (const state of ['disabled', 'invalid', 'loading']) {
+    part.state.enabled = state !== 'disabled';
+    part.valid = state !== 'invalid';
+    batch.state = state === 'loading' ? 'loading' : 'active';
+    f.commands.get('share-entry')({ partId: part.id });
+    await flushShareCommands();
+    assert.equal(f.dialogs.length, 0);
+  }
+  part.valid = true;
+  part.visuals.glyph = 'message-circle';
+  f.emitPart(part, 'changed', 'visuals');
+  assert.equal(batch.active, false);
+  part.visuals.glyph = 'share';
+  f.emitPart(part, 'changed', 'visuals');
+  assert.equal(f.batches.length, 2);
+  part.valid = false;
+  f.emitPart(part, 'removed');
+  assert.equal(f.batches.at(-1).handle.active, false);
+  const next = sideSharePart('side-share-recreated');
+  f.emitPart(next);
+  assert.equal(f.batches.length, 3);
+  f.dispose();
+  assert.ok(f.batches.every(({ handle }) => !handle.active));
+  assert.equal(f.ctx.player.currentTrackChanged.listenerCount, 0);
+});
+
+test('current-track and filtered part notifications do not respond to unrelated volume or geometry', (t) => {
+  const f = activateHost(t);
+  const part = sideSharePart();
+  f.emitPart(part);
+  const batch = f.batches[0].handle;
+  f.ctx.player.volumeChanged.emit();
+  f.emitPart(part, 'changed', 'geometry');
+  assert.equal(f.batches.length, 1);
+  assert.equal(batch.active, true);
+  assert.equal(f.ctx.player.currentTrackChanged.listenerCount, 1);
+  f.dispose();
+  assert.equal(f.ctx.player.currentTrackChanged.listenerCount, 0);
 });
 
 test('detail filtering + replacement uses route song rather than current playback', async (t) => {

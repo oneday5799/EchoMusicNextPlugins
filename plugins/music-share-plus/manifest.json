@@ -3,7 +3,7 @@
   "schemaVersion": 1,
   "id": "music-share-plus",
   "name": "音乐分享+",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "音乐分享功能增强：提供多种分享样式；识别、分享 EchoMusicNext/EchoMusic/酷狗标准版/酷狗概念版 音乐/歌单/歌手/专辑链接。",
   "author": "Oneday5799",
   "license": "SEE LICENSE IN LICENSE",
@@ -11,13 +11,14 @@
   "kind": "qml-js",
   "entry": "entry.mjs",
   "requires": {
-    "hostVersion": ">=0.1.14",
+    "hostVersion": ">=0.1.16",
     "sdkVersion": ">=1.0.0 <2.0.0",
     "features": [
       "lifecycle",
       "operations",
       "commands",
       "playback.queue",
+      "playback.currentTrack",
       "kugou.api",
       "kugou.playlistSpecialId",
       "net.request",
@@ -25,6 +26,7 @@
       "sharing.handlers",
       "ui.songMenu",
       "ui.parts",
+      "ui.parts.changes",
       "ui.composition",
       "ui.transactions",
       "ui.navigation",
@@ -41,9 +43,5 @@
   },
   "capabilities": ["kugouApi", "unrestrictedNetwork", "navigation", "sharing"],
   "contexts": ["main"],
-  "tags": ["分享", "卡片", "share"],
-  "distribution": {
-    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/music-share-plus-v1.0.6/music-share-plus-1.0.6.echomod",
-    "sha256": "5df7bd045914a967b3a2f9cc9905bbcd9b90cd5d7de3547082f30e0e38eb6a46"
-  }
+  "tags": ["分享", "卡片", "share"]
 }
