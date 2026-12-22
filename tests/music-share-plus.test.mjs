@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import test from 'node:test';
 import { activate } from '../plugins/music-share-plus/src/entry.ts';
 import { loadContract } from '../packages/tools/contract.mjs';
@@ -5466,7 +5466,7 @@ test('声明的 feature 与 capability 都存在于宿主契约', async () => {
   }
 });
 
-test('1.0.8 尚未发布：清单不带 distribution，宿主门槛保持 0.1.16', () => {
+test('1.0.8 已发布：distribution 指向本版本 Release 附件，哈希与实际包一致', () => {
   const manifest = readManifest();
   assert.equal(manifest.version, '1.0.8');
   assert.equal(
@@ -5474,5 +5474,17 @@ test('1.0.8 尚未发布：清单不带 distribution，宿主门槛保持 0.1.16
     '>=0.1.16',
     'playback.currentTrack 自 0.1.16 才有，门槛不能降',
   );
-  assert.equal(manifest.distribution, undefined, '未发布版本不得填 Release URL（AGENTS.md）');
+  const expected = `https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/${manifest.id}-v${manifest.version}/${manifest.id}-${manifest.version}.echomod`;
+  assert.equal(
+    manifest.distribution.artifact,
+    expected,
+    'Release URL 必须沿用 <id>-v<version> 命名',
+  );
+  assert.match(manifest.distribution.sha256, /^[0-9a-f]{64}$/, 'sha256 必须是 64 位小写十六进制');
+  // 包文件不进版本库（AGENTS.md），只在本地构建存在时逐字节核对
+  const pack = new URL(`../dist/${manifest.id}-${manifest.version}.echomod`, import.meta.url);
+  if (existsSync(pack)) {
+    const digest = createHash('sha256').update(readFileSync(pack)).digest('hex');
+    assert.equal(digest, manifest.distribution.sha256, '清单哈希必须与实际包一致');
+  }
 });
