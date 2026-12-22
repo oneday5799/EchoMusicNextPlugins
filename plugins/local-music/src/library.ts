@@ -201,6 +201,45 @@ export function songFromEntry(input: {
   };
 }
 
+/** `hash36` is a linear rolling sum, so distinct paths tie: `g1|/x/1n.mp3` and
+ * `g1|/x/30.mp3` both hash to `1rt1wvn`. Left alone the second song replaces the
+ * first in the id index and their cover and lyric entries cross-link. Only songs
+ * that actually collide move, so every non-colliding id — every id in a real
+ * library today — stays byte-identical. Within a colliding group the
+ * lexicographically first `folderId|path` keeps the bare id and the rest take
+ * `-2`, `-3`, … so the winner never depends on scan order, and suffix slots skip
+ * ids another song already owns. */
+export function dedupeSongIds(songs: SongInit[]): void {
+  const bare = new Set<string>();
+  for (const song of songs) bare.add(makeSongId(song.folderId, song.path));
+  const taken = new Set<string>(bare);
+  // Sorting the index list by the identity key rather than walking the array
+  // keeps the outcome stable when two scans return the same files in a
+  // different order.
+  const order = songs.map((song, index) => index);
+  order.sort((a, b) => {
+    const ka = `${songs[a].folderId}\u0000${songs[a].path}`;
+    const kb = `${songs[b].folderId}\u0000${songs[b].path}`;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  const assigned = new Set<string>();
+  for (const index of order) {
+    const song = songs[index];
+    const base = makeSongId(song.folderId, song.path);
+    if (!assigned.has(base)) {
+      assigned.add(base);
+      continue;
+    }
+    let slot = 2;
+    while (taken.has(`${base}-${slot}`)) slot += 1;
+    const id = `${base}-${slot}`;
+    taken.add(id);
+    assigned.add(id);
+    song.id = id;
+    song.sourceId = makeSourceId(song.folderId, id);
+  }
+}
+
 /** Rescan fast path: a song whose file is unchanged inherits the previous
  * library's enriched text metadata so the enrich pass can skip its round
  * trip. The song id (the hash of folder|path) pins identity and the file

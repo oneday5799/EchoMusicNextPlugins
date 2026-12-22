@@ -1105,21 +1105,31 @@ Item {
                     }
                 }
                 // Only supply the slot while drilled in: the host loader stays
-                // visible whenever a component is set, so a hidden button would
-                // still reserve its width as blank space before the actions.
-                leadingActions: root.selectedAlbum.length > 0 ? backActions : null
+                // active whenever a component is set, so a hidden button would
+                // still reserve its width. The slot re-parents into the
+                // collapsed sliver, hence the plain/icon-only degradation.
+                listTools: root.selectedAlbum.length > 0 ? backActions : null
                 Component {
                     id: backActions
 
-                    EchoSoftButton {
-                        text: "返回"
-                        glyph: "arrow-left"
-                        onClicked: root.selectedAlbum = ""
+                    RowLayout {
+                        spacing: detailHeader.actionSpacing
+
+                        EchoSoftButton {
+                            plain: detailHeader.pinnedActions
+                            hoverBackground: true
+                            text: "返回"
+                            glyph: "arrow-left"
+                            display: plain || detailHeader.compactExpandedActions ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
+                            glyphSize: plain ? 18 : 16
+                            leftPadding: detailHeader.tightActions ? 5 : plain ? 9 : EchoControlSize.buttonPaddingFor(size)
+                            onClicked: root.selectedAlbum = ""
+                        }
                     }
                 }
                 additionalActions: Component {
                     RowLayout {
-                        spacing: 8
+                        spacing: detailHeader.actionSpacing
 
                         EchoSoftButton {
                             text: "扫描"
@@ -1135,15 +1145,17 @@ Item {
                 }
                 collapsedActions: Component {
                     RowLayout {
-                        spacing: 8
+                        spacing: detailHeader.actionSpacing
 
                         EchoIconButton {
                             glyph: "refresh-source"
+                            text: "扫描"
                             tooltipText: "扫描"
                             onClicked: root.startScan()
                         }
                         EchoIconButton {
                             glyph: "settings"
+                            text: "插件设置"
                             tooltipText: "插件设置"
                             onClicked: root.openSettings()
                         }
@@ -1283,6 +1295,9 @@ Item {
     // delegate map cleanly onto it.
     EchoMenu {
         id: songMenu
+        // Same as the host's own SongContextMenu.qml:83: a row near the bottom
+        // or right edge would otherwise open the menu partly off the window.
+        clampToWindow: true
 
         property string songId: ""
         property int rowIndex: 0

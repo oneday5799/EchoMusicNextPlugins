@@ -13,6 +13,7 @@ import {
   baseName,
   buildQueueTrack,
   compactSong,
+  dedupeSongIds,
   dirNameOf,
   expandCompactSong,
   filterSongs,
@@ -80,6 +81,15 @@ test('utf8Decode 与 utf16Decode 覆盖多字节与双端序', () => {
     little[i * 2 + 1] = text.charCodeAt(i) >> 8;
   }
   assert.equal(utf16Decode(little, 0, little.length, false), text);
+  const big = new Uint8Array(text.length * 2);
+  for (let i = 0; i < text.length; i++) {
+    big[i * 2] = text.charCodeAt(i) >> 8;
+    big[i * 2 + 1] = text.charCodeAt(i) & 0xff;
+  }
+  assert.equal(utf16Decode(big, 0, big.length, true), text);
+  // The flag is the only thing separating the two端序: reading little-endian
+  // bytes as big-endian must not produce the original text.
+  assert.notEqual(utf16Decode(little, 0, little.length, true), text);
 });
 
 test('pad2 与 compareText', () => {
@@ -207,7 +217,47 @@ test('歌曲 id 与 sourceId 稳定', () => {
   const sourceId = makeSourceId('g1', id);
   assert.deepEqual(parseSourceId(sourceId), { folderId: 'g1', songId: id });
   assert.equal(parseSourceId('other:g1:id'), null);
-  assert.equal(hash36('abc'), hash36('abc'));
+  // Pinned vectors: ids persist across versions, so a changed hash silently
+  // orphans every cached cover and lyric. `hash36(x) === hash36(x)` would
+  // never catch that.
+  assert.equal(hash36('abc'), '22ci');
+  assert.equal(hash36(''), '0');
+  assert.equal(hash36('中文'), 'dure');
+  assert.equal(makeSongId('g1', '/a.mp3'), 'local-z6e1eu');
+});
+
+test('dedupeSongIds 只在真撞号时改名且胜者稳定', () => {
+  // hash36 是线性滚动和，这两条真实形状的路径恰好同码。
+  const a = songFromEntry({ folderId: 'g1', path: '/x/1n.mp3', name: '1n.mp3', size: 1 });
+  const b = songFromEntry({ folderId: 'g1', path: '/x/30.mp3', name: '30.mp3', size: 1 });
+  assert.equal(a.id, b.id, '前提：两条路径必须撞号');
+  dedupeSongIds([a, b]);
+  assert.equal(a.id, makeSongId('g1', '/x/1n.mp3'), '字典序首个路径保留原号');
+  assert.equal(b.id, `${a.id}-2`);
+  assert.equal(b.sourceId, makeSourceId('g1', b.id));
+  assert.deepEqual(parseSourceId(b.sourceId), { folderId: 'g1', songId: b.id });
+
+  // 反序输入得到同样的编号：胜者不依赖扫描顺序。
+  const flipped = [
+    songFromEntry({ folderId: 'g1', path: '/x/30.mp3', name: '30.mp3', size: 1 }),
+    songFromEntry({ folderId: 'g1', path: '/x/1n.mp3', name: '1n.mp3', size: 1 }),
+  ];
+  dedupeSongIds(flipped);
+  assert.equal(flipped[1].id, makeSongId('g1', '/x/1n.mp3'));
+  assert.equal(flipped[0].id, `${makeSongId('g1', '/x/1n.mp3')}-2`);
+
+  // 不撞号时逐字节不动，既有安装的曲库身份不变。
+  const calm = [
+    songFromEntry({ folderId: 'g1', path: '/a/01 - 标题.mp3', name: 'x.mp3', size: 1 }),
+    songFromEntry({ folderId: 'g1', path: '/b/02 - 标题.mp3', name: 'x.mp3', size: 1 }),
+    songFromEntry({ folderId: 'g2', path: '/a/01 - 标题.mp3', name: 'x.mp3', size: 1 }),
+  ];
+  const before = calm.map((song) => [song.id, song.sourceId]);
+  dedupeSongIds(calm);
+  assert.deepEqual(
+    calm.map((song) => [song.id, song.sourceId]),
+    before,
+  );
 });
 
 test('songFromEntry 与 buildQueueTrack 组装', () => {

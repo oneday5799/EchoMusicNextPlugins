@@ -210,6 +210,19 @@ function makeStoreIo(store) {
     },
     writeValue(key, value) {
       const op = new FakeOperation();
+      // Mirrors EchoPluginIo.cpp:116-130: a 1..512 character key and the value
+      // wrapped as {"value":…} must stay under 1 MiB, otherwise the host
+      // rejects the operation without ever touching SQLite. Without this the
+      // fake store accepts anything and the oversized-single-value class of bug
+      // is invisible to the suite.
+      if (key.length < 1 || key.length > 512) {
+        op.reject('Storage key must contain 1..512 characters');
+        return op;
+      }
+      if (JSON.stringify({ value }).length > 1024 * 1024) {
+        op.reject('Stored value exceeds 1 MiB');
+        return op;
+      }
       store.set(key, value);
       op.resolve(undefined);
       return op;
@@ -1282,6 +1295,66 @@ test('歌词持久化与清除命令', async () => {
     assert.equal(store.has(`lyric:${row.id}`), false);
     const settings = store.get('settings');
     assert.equal(settings.folders.length, 1, '清除不应影响曲库设置');
+  } finally {
+    await harness.deactivate();
+  }
+});
+
+test('封面 map 撑破单值上限时分块落盘、读回与清扫', async () => {
+  const store = new Map();
+  const harness = await activateWith({ 'a.mp3': { size: 100 } }, {}, store);
+  const { ctx } = harness;
+  const enrich = await import('../plugins/local-music/src/enrich.ts');
+  const { awaitOperation } = await import('echo:plugin-sdk');
+  const hash = '0123456789abcdef';
+  const image = 'data:image/jpeg;base64,AAAA';
+  const total = 30000;
+  try {
+    const map = {};
+    for (let i = 0; i < total; i += 1) map[`local-i${i}`] = enrich.coverEntryFor(hash, 1234);
+    // Premise of the chunking: this one value is what the host refuses.
+    assert.ok(
+      JSON.stringify(map).length > 1024 * 1024,
+      'premise: an unchunked map must exceed the host 1 MiB ceiling',
+    );
+    await assert.rejects(
+      (async () => {
+        await awaitOperation(ctx.io.writeValue('coverMap', map));
+      })(),
+      'premise: a single oversized map must be rejected',
+    );
+
+    const filled = { map, hashes: [hash], chunks: 0 };
+    await enrich.writeCoverStore(ctx, filled);
+    assert.equal(filled.chunks, 8, '30000 条目按 4000 分块应为 8 块');
+    assert.equal(Object.keys(store.get('coverMap')).length, 4000);
+    assert.equal(Object.keys(store.get('coverMap:7')).length, 2000);
+    store.set(enrich.coverImageKey(hash), image);
+
+    const back = await enrich.readCoverStore(ctx);
+    assert.equal(Object.keys(back.map).length, total, '分块读回必须拿回整张 map');
+    assert.equal(back.chunks, 8);
+    assert.deepEqual(back.hashes, [hash]);
+    assert.equal(await enrich.readSongCover(ctx, 'local-i29999'), image, '末块的歌也要查得到封面');
+
+    // 缩表后尾部块要跟着清掉，否则下次读回会带着已删条目。
+    const shrunk = {
+      map: { 'local-i0': enrich.coverEntryFor(hash, 1234) },
+      hashes: [hash],
+      chunks: back.chunks,
+    };
+    await enrich.writeCoverStore(ctx, shrunk);
+    assert.equal(store.has('coverMap:1'), false);
+    assert.equal(store.has('coverMap:7'), false);
+
+    const cleared = await enrich.clearCoverStore(ctx);
+    assert.equal(cleared.entries, 1);
+    for (let chunk = 0; chunk < 8; chunk += 1) {
+      const key = chunk === 0 ? 'coverMap' : `coverMap:${chunk}`;
+      assert.equal(store.has(key), false, `${key} 未清除`);
+    }
+    assert.equal(store.has('coverHashes'), false);
+    assert.equal(await enrich.readSongCover(ctx, 'local-i0'), '');
   } finally {
     await harness.deactivate();
   }

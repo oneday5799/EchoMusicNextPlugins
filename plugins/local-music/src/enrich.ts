@@ -33,6 +33,10 @@ const KUGOU_TIMEOUT_MS = 2500;
 export const COVER_STORE_LIMIT = 640 * 1024;
 const ENRICH_POOL = 6;
 const TAG_CACHE_LIMIT = 300;
+/** Byte ceiling for the same cache: 300 entries of near-limit embedded art
+ * would otherwise hold ~190 MiB for the whole session. Generous enough that
+ * the count cap still decides eviction for normal libraries. */
+const TAG_CACHE_BYTES = 64 * 1024 * 1024;
 
 // ── Cover store ────────────────────────────────────────────────────────────
 //
@@ -49,6 +53,32 @@ const TAG_CACHE_LIMIT = 300;
 
 export const COVER_MAP_KEY = 'coverMap';
 export const COVER_HASHES_KEY = 'coverHashes';
+/** The host refuses any KV value over 1 MiB (`EchoPluginIo.cpp:128`), and a
+ * `coverMap` entry measures 41.5 bytes of JSON (12-char song id + `hash|size`),
+ * so one unchunked map dies somewhere past 25k songs and every cover flush
+ * rejects from then on. The chunk is deliberately large: each host KV access
+ * opens its own SQLite connection (`EchoPluginIo.cpp:59-63`), so a lookup that
+ * walks chunks pays one connection per chunk. 4000 entries measure ~162 KiB, so
+ * a normal library stays one value and only spills when it must.
+ * Chunk 0 keeps the original key, so an existing install reads and migrates in
+ * place and still costs one write. */
+const COVER_MAP_CHUNK = 4000;
+/** Read-side guard only: 64 chunks covers a 256k-song library. */
+const COVER_MAP_CHUNK_LIMIT = 64;
+
+function coverChunkName(chunk: number): string {
+  return chunk === 0 ? COVER_MAP_KEY : `${COVER_MAP_KEY}:${chunk}`;
+}
+
+/** Copies the accepted entries of one stored map value into `store`. */
+function mergeCoverRecord(store: CoverStoreData, value: JsonValue): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as { [key: string]: JsonValue };
+  for (const songId of Object.keys(record)) {
+    if (parseCoverEntry(record[songId])) store.map[songId] = String(record[songId]);
+  }
+  return true;
+}
 const LEGACY_COVER_INDEX_KEY = 'coverIndex';
 const LEGACY_COVER_PREFIX = 'cover:';
 /** The removed browse diagnostics (fdc4257) persisted every request/reply
@@ -99,6 +129,9 @@ async function removeLegacyCoverKeys(
 export interface CoverStoreData {
   map: { [songId: string]: string };
   hashes: string[];
+  /** How many map chunks the store was read from; lets a flush sweep the tail
+   * it no longer needs without a KV key listing. */
+  chunks: number;
 }
 
 export function coverImageKey(hash: string): string {
@@ -214,14 +247,18 @@ export function coverEntryFor(hash: string, size: number): string {
 }
 
 export async function readCoverStore(context: EchoPluginContext): Promise<CoverStoreData> {
-  const store: CoverStoreData = { map: {}, hashes: [] };
+  const store: CoverStoreData = { map: {}, hashes: [], chunks: 0 };
   try {
-    const mapValue = (await awaitOperation(context.io.readValue(COVER_MAP_KEY))) as JsonValue;
-    if (mapValue && typeof mapValue === 'object' && !Array.isArray(mapValue)) {
-      const record = mapValue as { [key: string]: JsonValue };
-      for (const songId of Object.keys(record)) {
-        if (parseCoverEntry(record[songId])) store.map[songId] = String(record[songId]);
+    while (store.chunks < COVER_MAP_CHUNK_LIMIT) {
+      const key = coverChunkName(store.chunks);
+      let value: JsonValue = null;
+      try {
+        value = (await awaitOperation(context.io.readValue(key))) as JsonValue;
+      } catch (readError) {
+        break; // A missing chunk ends the sequence.
       }
+      if (!mergeCoverRecord(store, value)) break;
+      store.chunks += 1;
     }
     for (const item of coerceJsonArray(
       (await awaitOperation(context.io.readValue(COVER_HASHES_KEY))) as JsonValue,
@@ -240,23 +277,67 @@ export async function writeCoverStore(
   context: EchoPluginContext,
   store: CoverStoreData,
 ): Promise<void> {
-  await awaitOperation(context.io.writeValue(COVER_MAP_KEY, store.map));
+  const ids = Object.keys(store.map);
+  let written = 0;
+  for (let start = 0; start < ids.length; start += COVER_MAP_CHUNK) {
+    const record: { [songId: string]: JsonValue } = {};
+    for (const songId of ids.slice(start, start + COVER_MAP_CHUNK)) {
+      record[songId] = store.map[songId];
+    }
+    await awaitOperation(context.io.writeValue(coverChunkName(written), record));
+    written += 1;
+  }
+  if (written === 0) {
+    await awaitOperation(context.io.writeValue(coverChunkName(0), {}));
+    written = 1;
+  }
+  for (let stale = written; stale < store.chunks; stale += 1) {
+    try {
+      await awaitOperation(context.io.removeValue(coverChunkName(stale)));
+    } catch (removeError) {
+      // Already gone.
+    }
+  }
+  store.chunks = written;
   await awaitOperation(context.io.writeValue(COVER_HASHES_KEY, store.hashes));
+}
+
+/** The stored map entry for one song. `null` means no readable chunk sequence,
+ * which keeps the caller off the per-song legacy keys exactly as a missing
+ * single map did before; `''` means the chunks exist but hold nothing. */
+async function readStoredCoverEntry(
+  context: EchoPluginContext,
+  songId: string,
+): Promise<string | null> {
+  let sawChunk = false;
+  let entry = '';
+  for (let chunk = 0; chunk < COVER_MAP_CHUNK_LIMIT; chunk += 1) {
+    let value: JsonValue = null;
+    try {
+      value = (await awaitOperation(context.io.readValue(coverChunkName(chunk)))) as JsonValue;
+    } catch (readError) {
+      break;
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) break;
+    sawChunk = true;
+    if (Object.prototype.hasOwnProperty.call(value, songId)) {
+      entry = String((value as { [key: string]: JsonValue })[songId] ?? '');
+      if (entry) break;
+    }
+  }
+  return sawChunk ? entry : null;
 }
 
 /** Reads one song's cover through the store. Falls back to the legacy
  * per-song entries until the next scan or clear removes them. */
 export async function readSongCover(context: EchoPluginContext, songId: string): Promise<string> {
   try {
-    const mapValue = (await awaitOperation(context.io.readValue(COVER_MAP_KEY))) as JsonValue;
-    if (mapValue && typeof mapValue === 'object' && !Array.isArray(mapValue)) {
-      const hash = coverEntryHash(String((mapValue as { [key: string]: JsonValue })[songId] ?? ''));
-      if (hash) {
-        const image = (await awaitOperation(
-          context.io.readValue(coverImageKey(hash)),
-        )) as JsonValue;
-        if (typeof image === 'string' && image) return image;
-      }
+    const entry = await readStoredCoverEntry(context, songId);
+    if (entry === null) return '';
+    const hash = coverEntryHash(entry);
+    if (hash) {
+      const image = (await awaitOperation(context.io.readValue(coverImageKey(hash)))) as JsonValue;
+      if (typeof image === 'string' && image) return image;
     }
     const legacy = (await awaitOperation(
       context.io.readValue(legacyCoverKey(songId)),
@@ -398,7 +479,19 @@ export async function clearCoverStore(
     entries += await removeLegacyCoverKeys(context, extraSongIds);
   }
   try {
-    await awaitOperation(context.io.removeValue(COVER_MAP_KEY));
+    // removeValue succeeds for absent keys, so the chunk sequence is ended by a
+    // read miss rather than by a delete that reports nothing.
+    for (let chunk = 0; chunk < COVER_MAP_CHUNK_LIMIT; chunk += 1) {
+      const key = coverChunkName(chunk);
+      let value: JsonValue = null;
+      try {
+        value = (await awaitOperation(context.io.readValue(key))) as JsonValue;
+      } catch (readError) {
+        break;
+      }
+      if (!value || typeof value !== 'object' || Array.isArray(value)) break;
+      await awaitOperation(context.io.removeValue(key));
+    }
     await awaitOperation(context.io.removeValue(COVER_HASHES_KEY));
   } catch (error) {
     // Best-effort.
@@ -458,22 +551,41 @@ export function createTagReader(
   refFor: (folderId: string) => FileReference | null,
   pacer?: WorkPacer,
 ): TagReader {
-  const cache = new Map<string, AudioTags | null>();
+  const cache = new Map<string, { tags: AudioTags | null; bytes: number }>();
   const inflight = new Map<string, Promise<AudioTags | null>>();
+  let cacheBytes = 0;
+
+  /** Retained size of one parsed tag object. `coverData` dominates; the text
+   * fields are counted too so a cache full of embedded lyrics stays bounded. */
+  function tagCacheBytes(tags: AudioTags | null): number {
+    if (!tags) return 0;
+    const text = tags.title.length + tags.artist.length + tags.album.length + tags.lyric.length;
+    return (tags.coverData ? tags.coverData.byteLength : 0) + text * 2;
+  }
 
   function bound(key: string, value: AudioTags | null): void {
-    if (cache.has(key)) cache.delete(key);
-    cache.set(key, value);
-    while (cache.size > TAG_CACHE_LIMIT) {
+    const previous = cache.get(key);
+    if (previous) cacheBytes -= previous.bytes;
+    cache.delete(key);
+    const bytes = tagCacheBytes(value);
+    cache.set(key, { tags: value, bytes });
+    cacheBytes += bytes;
+    // A count cap alone let 300 front covers sitting near the 640 KiB store
+    // ceiling stay resident for the whole session. Evicting by bytes keeps the
+    // same entries and the same parse results; a victim is simply re-read.
+    while (cache.size > TAG_CACHE_LIMIT || (cacheBytes > TAG_CACHE_BYTES && cache.size > 1)) {
       const oldest = cache.keys().next();
       if (oldest.done) break;
+      const entry = cache.get(oldest.value);
+      if (entry) cacheBytes -= entry.bytes;
       cache.delete(oldest.value);
     }
   }
 
   async function readTags(folderId: string, path: string): Promise<AudioTags | null> {
     const key = `${folderId}|${path}`;
-    if (cache.has(key)) return cache.get(key) ?? null;
+    const cached = cache.get(key);
+    if (cached) return cached.tags ?? null;
     const existing = inflight.get(key);
     if (existing) return existing;
     const promise = (async () => {
@@ -506,6 +618,7 @@ export function createTagReader(
     readTags,
     dispose() {
       cache.clear();
+      cacheBytes = 0;
       inflight.clear();
     },
   };

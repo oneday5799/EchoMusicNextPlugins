@@ -285,7 +285,6 @@ ColumnLayout {
                         text: "重命名"
                         size: EchoControlSize.Small
                         colors: Theme.floating
-                        foreground: Theme.floating.text
                         onClicked: {
                             settingsRoot.editingId = folderGroup.modelData;
                             settingsRoot.editingName = folderGroup.folder.name || "";
@@ -356,7 +355,6 @@ ColumnLayout {
                 glyph: "plus"
                 glyphSize: 12
                 colors: Theme.floating
-                foreground: Theme.floating.text
                 onClicked: settingsRoot.addFolder()
             }
         }

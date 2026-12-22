@@ -56,6 +56,7 @@ import {
   baseName,
   buildQueueTrack,
   carryOverMetadata,
+  dedupeSongIds,
   dirNameOf,
   extensionOf,
   filterSongs,
@@ -495,6 +496,7 @@ function applyCollected(collected: ScanCollected): void {
   // Pair again for the abort path: a thrown walk skips collectLibrary's
   // ending, and pairing is idempotent for the success path.
   pairLyricPaths({ ...collected, songs });
+  dedupeSongIds(songs);
   carryOverMetadata(librarySongs, songs);
   indexLibrary(songs);
   dirCovers = collected.dirCovers;
@@ -900,6 +902,10 @@ async function runScanJob(ctx: EchoPluginContext, job: ScanJob, epoch: number): 
           );
         },
       });
+      // `enrichMetadata` rewrites the very SongInit objects the index was built
+      // from, so until here the album count and the filter-keyed view caches
+      // still describe the filename-parsed tags.
+      indexLibrary(librarySongs);
       const coverStats = await queueCoverStoreTask(() =>
         resolveScanCovers(ctx, {
           shouldAbort: abortedNow,
@@ -915,8 +921,12 @@ async function runScanJob(ctx: EchoPluginContext, job: ScanJob, epoch: number): 
       );
       // Inside the store chain: a play-time completion flushed mid-reconcile
       // would clobber this map rewrite.
-      await queueCoverStoreTask(() => reconcileCoverStore(ctx, libraryById));
-      await reconcileLyricStore(ctx, libraryById);
+      // Neither reconcile pass watches for abort, so a rejection here is the
+      // host refusing a store write (it takes the KV "Busy" while a backup
+      // snapshot runs) rather than a stop: drop it the way
+      // persistLibraryCache does instead of failing the finished scan.
+      await queueCoverStoreTask(() => reconcileCoverStore(ctx, libraryById)).catch(() => undefined);
+      await reconcileLyricStore(ctx, libraryById).catch(() => undefined);
     }
     await persistLibraryCache(ctx, cacheTruncated);
     finishTask('completed', `扫描完成，共 ${librarySongs.length} 首`);
@@ -1590,6 +1600,7 @@ async function warmStart(ctx: EchoPluginContext): Promise<void> {
   try {
     const cached = await readLibraryCache(ctx, folderIdsOf(settings));
     if (cached) {
+      dedupeSongIds(cached.songs);
       indexLibrary(cached.songs);
       cacheTruncated = cached.truncated;
       libraryReady = true;

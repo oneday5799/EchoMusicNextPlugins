@@ -128,6 +128,7 @@
 | `packages/tools/packages.mjs`                  | `ECHO_MINIFY=1` 压缩入口模块                                                                                                                      |
 | `packages/tools/README.md`                     | `ECHO_MINIFY` 说明段                                                                                                                              |
 | `packages/sdk/index.d.ts`                      | Kugou 会员 DTO 的额外字段（`membership_grade`、`membership_score`、`annual_type_code`、`paid`、`paid_code`、`daily_quota`、`listening_speed` 等） |
+| `packages/sdk/host-contract.json`              | `hostVersion` 记到 `0.1.17`（取 `--export-plugin-sdk` 的真宿主导出，其余内容与上游一致；`platform` 仍留 `macos`）                                 |
 | `tests/tooling.test.mjs`                       | `ECHO_MINIFY` 用例；类字段与对象展开两条 `Unexpected token` 断言                                                                                  |
 | `echo-plugins.json`、`README.md`               | 自研插件的登记与链接                                                                                                                              |
 | `.gitignore`                                   | 不再忽略 `AGENTS.md`；新增忽略 `contrib/team-pool-worker/.wrangler/`、`contrib/team-pool-node/data/`、`.zcode/`                                   |
