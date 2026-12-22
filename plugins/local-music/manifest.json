@@ -45,6 +45,6 @@
   "tags": ["本地", "音源", "标签", "歌词"],
   "distribution": {
     "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/local-music-v1.0.1/local-music-1.0.1.echomod",
-    "sha256": "b65663aacf553e5525cc38d4edcf0fadea0e334be232c9bc8f72de4096144fd1"
+    "sha256": "a2fda326eccdc7f65d309c6d71221ff98e9802297f17b618025415cb0434f1bb"
   }
 }
