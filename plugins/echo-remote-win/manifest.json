@@ -41,5 +41,9 @@
   },
   "capabilities": ["webServer", "process", "kugouApi", "unrestrictedNetwork"],
   "contexts": ["main"],
-  "tags": ["遥控", "局域网", "WebUI", "手机", "Windows"]
+  "tags": ["遥控", "局域网", "WebUI", "手机", "Windows"],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/echo-remote-win-v1.0.0/echo-remote-win-1.0.0.echomod",
+    "sha256": "588fbd5c30637324e8282907d39f3beb6d70e07bb937557cb6f3682aa0ab19eb"
+  }
 }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createTcpServer, connect } from 'node:net';
@@ -355,7 +356,16 @@ test('plugin sources declare the Windows-only package and the bridge the entry l
   assert.ok(manifest.requires.features.includes('manifest.platforms'));
   assert.deepEqual(manifest.requires.platforms, ['windows']);
   assert.equal(config.entry, 'src/entry.ts');
-  assert.equal(manifest.distribution, undefined);
+  // 已发布：distribution 指向本版本的 Release 附件，命名沿用 <id>-v<version>
+  const expectedArtifact = `https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/${manifest.id}-v${manifest.version}/${manifest.id}-${manifest.version}.echomod`;
+  assert.equal(manifest.distribution.artifact, expectedArtifact);
+  assert.match(manifest.distribution.sha256, /^[0-9a-f]{64}$/, 'sha256 必须是 64 位小写十六进制');
+  // 包文件不进版本库（AGENTS.md），只在本地构建存在时逐字节核对
+  const pack = new URL(`../dist/${manifest.id}-${manifest.version}.echomod`, import.meta.url);
+  if (existsSync(pack)) {
+    const digest = createHash('sha256').update(readFileSync(pack)).digest('hex');
+    assert.equal(digest, manifest.distribution.sha256, '清单哈希必须与实际包一致');
+  }
   assert.ok(config.assets.includes('bin') && config.assets.includes('qml'));
   // 桥接程序自报的版本号与插件协议版本保持一致
   assert.match(
