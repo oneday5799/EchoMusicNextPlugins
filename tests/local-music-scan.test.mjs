@@ -1359,3 +1359,123 @@ test('封面 map 撑破单值上限时分块落盘、读回与清扫', async () 
     await harness.deactivate();
   }
 });
+
+// 宿主要求歌词文档对象的每个自有键都在白名单内且值为 QString
+// （services/lyrics/LyricParser.cpp:650-661，services/playback/
+// LyricExtensions.cpp:412-421 同款），音源候选则要求 durationMs 是数字、
+// 其余字符串字段是字符串（services/playback/PlaybackSourceExtensions.cpp:
+// 74-84，不合格整份候选被丢弃）。JS 里写成 `key: undefined` 的可选字段不会
+// 在跨界时消失：Qt 的 objectToVariantAssociation 对所有可枚举自有属性无条件
+// insert，值落成无效 QVariant，宿主据此报「无效的歌词文档字段」。
+const HOST_LYRIC_KEYS = ['format', 'content', 'encoding', 'source', 'translation', 'romanization'];
+const HOST_SOURCE_KEYS = [
+  'url',
+  'urls',
+  'sources',
+  'quality',
+  'effect',
+  'durationMs',
+  'sourceKind',
+  'noticeCode',
+  'loudness',
+];
+const HOST_SOURCE_STRINGS = ['url', 'quality', 'effect', 'sourceKind', 'noticeCode'];
+
+function assertHostLyricDocument(document, label) {
+  assert.ok(document && typeof document === 'object', `${label}: 没有返回歌词文档`);
+  for (const key of Object.keys(document)) {
+    assert.ok(HOST_LYRIC_KEYS.includes(key), `${label}: 宿主不认识的键 ${key}`);
+    assert.equal(typeof document[key], 'string', `${label}: 键 ${key} 的值不是字符串`);
+  }
+  assert.ok(document.content, `${label}: 缺少 content`);
+  assert.ok(['lrc', 'krc', 'yrc', 'ttml'].includes(document.format), `${label}: format 非法`);
+}
+
+function assertHostAudioCandidate(value, label) {
+  assert.ok(value && typeof value === 'object', `${label}: 没有返回音源候选`);
+  for (const key of Object.keys(value)) {
+    assert.ok(HOST_SOURCE_KEYS.includes(key), `${label}: 宿主不认识的键 ${key}`);
+    if (HOST_SOURCE_STRINGS.includes(key))
+      assert.equal(typeof value[key], 'string', `${label}: 键 ${key} 的值不是字符串`);
+    if (key === 'durationMs')
+      assert.equal(typeof value[key], 'number', `${label}: durationMs 不是数字`);
+  }
+}
+
+test('歌词与音源回调的返回对象要过宿主的字段类型门', async () => {
+  const harness = await activateWith({ 'a.mp3': { size: 100 } });
+  const { makeSongId } = await import('../plugins/local-music/src/library.ts');
+  const songId = makeSongId('g1', 'a.mp3');
+  const track = {
+    id: songId,
+    sourceId: `local:g1:${songId}`,
+    title: 'A',
+    artist: '',
+    durationMs: 0,
+    data: { p: 'a.mp3', f: 'g1', s: 100 },
+  };
+  let lyricRequests = 0;
+  harness.ctx.kugou = {
+    request(kind) {
+      const op = new FakeOperation();
+      if (kind === 'search') {
+        op.resolve({ kind: 'songs', page: { items: [{ id: 'k1', duration_ms: 1000 }] } });
+      } else if (kind === 'lyricCandidatesByKeywords') {
+        op.resolve([{ source_id: 'c1', access_key: 'a1' }]);
+      } else if (kind === 'lyric') {
+        lyricRequests += 1;
+        // 无译文、无音译，且第二行是间奏空行：buildLrcFromKugou 在这种载荷下
+        // 不会置 translation/romanization。
+        op.resolve({
+          lines: [
+            { start_ms: 0, text: '第一行' },
+            { start_ms: 2000, text: '' },
+          ],
+        });
+      } else {
+        op.reject(`unexpected kugou kind: ${kind}`);
+      }
+      return op;
+    },
+  };
+  try {
+    const lyricResolver = harness.resolvers.lyrics[0];
+    assert.ok(lyricResolver, '未注册歌词解析器');
+    const document = await lyricResolver.resolve({
+      track,
+      hash: '',
+      durationMs: 0,
+      force: false,
+      preserveCurrent: false,
+      request: { track() {} },
+    });
+    assertHostLyricDocument(document, '在线歌词（无译文无音译）');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(document, 'translation'),
+      false,
+      '无译文的歌词不该带 translation 键',
+    );
+
+    // 持久化后的第二次播放走存储读回路径，同样必须是纯字符串文档，且不再联网。
+    const again = await lyricResolver.resolve({
+      track,
+      hash: '',
+      durationMs: 0,
+      force: false,
+      preserveCurrent: false,
+      request: { track() {} },
+    });
+    assertHostLyricDocument(again, '持久化后的第二次播放');
+    assert.equal(again.content, document.content);
+    assert.equal(lyricRequests, 1, '持久化歌词不该重复请求在线歌词');
+
+    const audioResolver = harness.resolvers.audio[0];
+    assert.ok(audioResolver, '未注册音源解析器');
+    // 时长未知（扫描没读到标签时长）的曲目：宿主只接受数字 durationMs。
+    const candidate = await audioResolver.resolve({ track, request: { track() {} } });
+    assertHostAudioCandidate(candidate, '时长未知的本地音源候选');
+    assert.ok(candidate.url, '音源候选缺少 url');
+  } finally {
+    await harness.deactivate();
+  }
+});

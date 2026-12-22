@@ -287,16 +287,30 @@ function deadlineStep<T>(
   return raceTimeout(context, run(), Math.max(250, Math.min(remaining, STEP_BUDGET_MS)));
 }
 
+/** `LyricDocument`'s companion fields are optional, so build the object
+ * field by field: the host type-checks every own key of the returned map
+ * (`LyricParser.cpp:650-661`), and a key holding `undefined` still crosses
+ * the bridge as an invalid QVariant — Qt inserts all enumerable own
+ * properties without skipping undefined. Omit the field instead. */
+interface KugouLyricDocument {
+  format: 'lrc';
+  content: string;
+  source: string;
+  translation?: string;
+  romanization?: string;
+}
+
 function documentFromKugou(lyrics: KugouDto_lyric_Lyrics): LyricDocument | null {
   const built = buildLrcFromKugou(lyrics);
   if (!built) return null;
-  return {
+  const document: KugouLyricDocument = {
     format: 'lrc',
     content: built.content,
-    translation: built.translation,
-    romanization: built.romanization,
     source: '酷狗歌词',
   };
+  if (built.translation) document.translation = built.translation;
+  if (built.romanization) document.romanization = built.romanization;
+  return document;
 }
 
 async function kugouLyric(

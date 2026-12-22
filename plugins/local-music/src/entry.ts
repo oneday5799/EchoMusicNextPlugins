@@ -1551,13 +1551,16 @@ async function resolveAudioSource(
       (lease) => {
         if (lease && lease.url) {
           const duration = resolverContext.track.durationMs;
-          return {
-            url: lease.url.toString(),
-            quality: qualityForExtension(extensionOf(path)),
-            sourceKind: 'plugin',
-            durationMs:
-              typeof duration === 'number' && duration > 0 ? Math.round(duration) : undefined,
-          };
+          const rounded = typeof duration === 'number' && duration > 0 ? Math.round(duration) : 0;
+          const url = lease.url.toString();
+          const quality = qualityForExtension(extensionOf(path));
+          // The host drops the whole candidate when a present `durationMs` is
+          // not a number (PlaybackSourceExtensions.cpp:74-84), and an
+          // `undefined` field still arrives as an invalid QVariant, so build
+          // the two shapes separately and never carry the key without a value.
+          return rounded > 0
+            ? { url, quality, sourceKind: 'plugin', durationMs: rounded }
+            : { url, quality, sourceKind: 'plugin' };
         }
         disposeLease(lease);
         return null;
