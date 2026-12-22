@@ -44,5 +44,9 @@
     "hostSettings"
   ],
   "contexts": ["main"],
-  "tags": ["WebDAV", "音源", "网盘", "歌词"]
+  "tags": ["WebDAV", "音源", "网盘", "歌词"],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/webdav-music-v1.0.1/webdav-music-1.0.1.echomod",
+    "sha256": "6f6c8831d8c8a7eee9de06201b261c2fe02a38d5907a153ef1133f1b0ca20dcd"
+  }
 }
