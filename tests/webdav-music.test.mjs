@@ -109,6 +109,29 @@ test('utf16Decode 支持双端序', () => {
     big[i * 2 + 1] = text.charCodeAt(i) & 0xff;
   }
   assert.equal(utf16Decode(big, 0, big.length, true), text);
+  // Byte-order sensitivity control: the same bytes read the other way must not
+  // come back as the same string, otherwise the two positive cases above are
+  // satisfiable by an implementation that ignores the flag entirely.
+  assert.notEqual(utf16Decode(little, 0, little.length, true), text);
+  assert.notEqual(utf16Decode(big, 0, big.length, false), text);
+  // Surrogate pairs: an astral character is two UTF-16 units, and a decoder
+  // that walks units one at a time yields replacement characters instead.
+  const astral = '𠀀x';
+  const units = [astral.charCodeAt(0), astral.charCodeAt(1), astral.charCodeAt(2)];
+  for (const swap of [false, true]) {
+    const bytes = new Uint8Array(units.length * 2);
+    units.forEach((code, i) => {
+      const low = code & 0xff;
+      const high = code >> 8;
+      bytes[i * 2] = swap ? high : low;
+      bytes[i * 2 + 1] = swap ? low : high;
+    });
+    assert.equal(utf16Decode(bytes, 0, bytes.length, swap), astral);
+  }
+  // A trailing odd byte is dropped, not turned into a bogus half code unit.
+  const ragged = new Uint8Array(little.length + 1);
+  ragged.set(little);
+  assert.equal(utf16Decode(ragged, 0, ragged.length, false), text);
 });
 
 test('xmlDecode 与 decodeHref 还原转义', () => {
@@ -342,13 +365,22 @@ test('isAudioFile 与歌曲 id 稳定性', () => {
   assert.equal(isAudioFile('b.txt'), false);
   assert.equal(isAudioFile('noext'), false);
   const id = makeSongId('lib', '/a.mp3');
-  assert.equal(id, makeSongId('lib', '/a.mp3'));
+  // Pinned, not self-referential: an identity assertion passes for a function
+  // that returns a constant, and id stability is what keeps cached scans,
+  // enrichment rows and queue keys addressable across releases.
+  assert.equal(id, 'webdav-12bf77f6ab04a862899204c1532be6a0');
+  assert.equal(id, `webdav-${md5Hex('lib|/a.mp3')}`);
   assert.notEqual(id, makeSongId('lib', '/b.mp3'));
   assert.ok(id.startsWith('webdav-'));
+  // The `|` delimiter is load-bearing: without it two different
+  // (libraryId, path) pairs that concatenate to the same string would collide.
+  assert.notEqual(makeSongId('a', 'b/c.mp3'), makeSongId('a/b', 'c.mp3'));
+  assert.notEqual(makeSongId('libA', '/a.mp3'), makeSongId('libB', '/a.mp3'));
   const sourceId = makeSourceId('lib', id);
   assert.deepEqual(parseSourceId(sourceId), { libraryId: 'lib', songId: id });
   assert.equal(parseSourceId('other:lib:id'), null);
-  assert.equal(hashMd5('abc'), hashMd5('abc'));
+  assert.equal(hashMd5('abc'), '900150983cd24fb0d6963f7d28e17f72');
+  assert.equal(hashMd5(''), 'd41d8cd98f00b204e9800998ecf8427e');
 });
 
 test('songFromEntry 与 buildQueueTrack 组装', () => {
@@ -591,5 +623,7 @@ test('MD5 digest is full-width and RFC 1321 compatible; song ids use it', () => 
   assert.equal(md5Hex('你好'), '7eca689f0d3389d9dea66ae112e5cfd7');
   const id = makeSongId('lib1', '/music/a.mp3');
   assert.match(id, /^webdav-[0-9a-f]{32}$/);
+  // Format alone would still pass for any 32 hex chars, so pin the digest too.
+  assert.equal(id, 'webdav-0b29ffefc174a59ab30d4fef74fc8afb');
   assert.equal(hashMd5('abc'), md5Hex('abc'));
 });

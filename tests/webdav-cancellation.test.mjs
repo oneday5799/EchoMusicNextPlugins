@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { register } from 'node:module';
+import { makeHostKvIo } from './helpers/host-kv-walls.mjs';
 
 register('./helpers/echo-sdk-hooks.mjs', import.meta.url);
 
@@ -59,11 +60,6 @@ function createContext({ hangingSidecar = false, hangingKugou = false } = {}) {
   const netOperations = [];
   const kugouOperations = [];
   const kv = new Map();
-  const ioValue = (value) => {
-    const op = new FakeOperation();
-    op.resolve(value);
-    return op;
-  };
   const context = {
     net: {
       request() {
@@ -81,19 +77,7 @@ function createContext({ hangingSidecar = false, hangingKugou = false } = {}) {
         return op;
       },
     },
-    io: {
-      readValue(key) {
-        return ioValue(kv.get(key));
-      },
-      writeValue(key, value) {
-        kv.set(key, value);
-        return ioValue(undefined);
-      },
-      removeValue(key) {
-        kv.delete(key);
-        return ioValue(undefined);
-      },
-    },
+    io: makeHostKvIo(kv, FakeOperation),
     setTimer(id, _intervalMs, _repeat, callback) {
       const handle = {
         id,
@@ -273,13 +257,36 @@ test('stuck lyric-store io times out and cannot block later chained tasks', asyn
   const { context, timers } = createContext();
   const savedReadValue = context.io.readValue;
   let hanging = true;
-  context.io.readValue = (key) => (hanging ? new FakeOperation() : savedReadValue(key));
+  const hungOperations = [];
+  const liveReads = [];
+  context.io.readValue = (key) => {
+    if (hanging) {
+      const operation = new FakeOperation();
+      hungOperations.push(operation);
+      return operation;
+    }
+    const operation = savedReadValue(key);
+    liveReads.push(operation);
+    return operation;
+  };
   const first = clearLyricStore(context);
   await tick();
+  assert.ok(hungOperations.length >= 1, '索引读取卡在未完成的操作上');
+  assert.equal(
+    hungOperations.every((operation) => operation.state < 2),
+    true,
+    '卡住的操作在超时前不应落定',
+  );
   triggerLatestRaceTimer(timers);
-  await first;
+  const settled = await first;
+  assert.equal(typeof settled, 'number', '超时后按计数收尾，不把异常抛给调用方');
+  assert.ok(
+    hungOperations.some((operation) => operation.cancelRequested),
+    '放弃等待必须 cancel 宿主操作，否则任务与监听器一直挂着',
+  );
   hanging = false;
-  context.io.readValue = savedReadValue;
-  await clearLyricStore(context);
+  const again = await clearLyricStore(context);
+  assert.equal(typeof again, 'number', '链上后续任务照常执行');
+  assert.ok(liveReads.length >= 1, '后续任务真的走到了存储');
   for (const handle of timers) handle.dispose();
 });

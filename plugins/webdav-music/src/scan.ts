@@ -1,6 +1,8 @@
 // Flat-library scan (recursive PROPFIND walk) and the chunked KV cache that
-// keeps results across sessions. Single KV values are capped at 1 MiB, so
-// songs serialize into ~400-item chunks behind a meta record.
+// keeps results across sessions. The host refuses any single stored value over
+// 1 MiB and any key outside 1..512 characters, so songs serialize into
+// ~400-item chunks behind a meta record and the per-song version hints get a
+// chunk namespace of their own instead of riding inside that meta record.
 
 import { awaitOperation } from 'echo:plugin-sdk';
 import type { EchoPluginContext, JsonValue } from 'echo:plugin-sdk';
@@ -36,6 +38,24 @@ const SCAN_TIMEOUT_MS = 15000;
 const CHUNK_SIZE = 400;
 export const FLAT_CACHE_VERSION = 3;
 
+// The version hints are chunked because the meta record used to carry the whole
+// map: a `size=12345678|mtime=Wed, 11 Nov 2026 10:00:00 GMT|etag=…` hint under a
+// ~60 character path serializes to ~140 bytes, and the host caps a value at
+// 1 MiB (EchoPluginIo.cpp:126-130 measures the UTF-8 bytes of `{"value":…}`), so
+// ~7k songs already made *every* cache write fail and the flat cache silently
+// stopped persisting. The entry ceiling below keeps a normal library at
+// ~280 KiB per chunk; the byte ceiling is the one that actually decides for CJK
+// paths, where UTF-8 costs three bytes per character while JS string length
+// counts one. Chunking stays coarse on purpose: each host KV access opens its
+// own SQLite connection (EchoPluginIo.cpp:59-63).
+const RV_CHUNK_ENTRIES = 2000;
+const RV_CHUNK_BYTES = 384 * 1024;
+/** `"p":"v",` — the JSON punctuation one map entry costs on top of its strings. */
+const RV_ENTRY_OVERHEAD = 6;
+/** Read-side guard only: 64 chunks covers a 128k-song library, well past
+ *  FLAT_SONG_CAP, so a damaged meta cannot turn a read into a long walk. */
+const RV_CHUNK_READ_LIMIT = 64;
+
 export interface FlatCacheMeta extends Record<string, JsonValue> {
   version: number;
   count: number;
@@ -45,8 +65,12 @@ export interface FlatCacheMeta extends Record<string, JsonValue> {
   truncated: boolean;
   /** Immutable chunk namespace; '' means legacy in-place keys. */
   chunkPrefix: string;
-  /** Per-song server version hints keyed by remote path. */
+  /** Legacy home of the version hints; always {} in the chunked layout. */
   remoteVersions: { [path: string]: JsonValue };
+  /** Base key of the chunked version hints; '' when they are inline (legacy). */
+  rvPrefix: string;
+  /** How many version-hint chunks the meta references; 0 = none. */
+  rvChunks: number;
 }
 
 export function flatMetaKey(libraryId: string): string {
@@ -55,6 +79,20 @@ export function flatMetaKey(libraryId: string): string {
 
 export function flatChunkKey(libraryId: string, index: number): string {
   return `flat:${libraryId}:${index}`;
+}
+
+/** Base key of the version-hint chunks; chunk 0 uses it unchanged so an
+ *  existing install keeps migrating in place. */
+export function flatRvBase(libraryId: string): string {
+  return `flat:${libraryId}:rv`;
+}
+
+export function flatRvKey(libraryId: string, chunk: number): string {
+  return rvKeyFromBase(flatRvBase(libraryId), chunk);
+}
+
+function rvKeyFromBase(base: string, chunk: number): string {
+  return chunk === 0 ? base : `${base}:${chunk}`;
 }
 
 function legacyChunkPrefix(libraryId: string): string {
@@ -77,6 +115,8 @@ export function buildFlatMeta(
     truncated,
     chunkPrefix,
     remoteVersions: {},
+    rvPrefix: '',
+    rvChunks: 0,
   };
 }
 
@@ -88,6 +128,12 @@ function parseFlatMeta(value: JsonValue | undefined): FlatCacheMeta | null {
   const chunks = record.chunks;
   if (typeof version !== 'number' || typeof count !== 'number' || typeof chunks !== 'number')
     return null;
+  const inline: { [path: string]: JsonValue } =
+    record.remoteVersions &&
+    typeof record.remoteVersions === 'object' &&
+    !Array.isArray(record.remoteVersions)
+      ? (record.remoteVersions as { [path: string]: JsonValue })
+      : {};
   return {
     version,
     count: Math.max(0, Math.floor(count)),
@@ -96,12 +142,11 @@ function parseFlatMeta(value: JsonValue | undefined): FlatCacheMeta | null {
     rootPath: typeof record.rootPath === 'string' ? record.rootPath : '/',
     truncated: record.truncated === true,
     chunkPrefix: typeof record.chunkPrefix === 'string' ? record.chunkPrefix : '',
-    remoteVersions:
-      record.remoteVersions &&
-      typeof record.remoteVersions === 'object' &&
-      !Array.isArray(record.remoteVersions)
-        ? record.remoteVersions
-        : {},
+    remoteVersions: inline,
+    rvPrefix: typeof record.rvPrefix === 'string' ? record.rvPrefix : '',
+    // A meta predating the chunked layout has neither field and keeps its hints
+    // inline, which rvChunks === 0 makes the reader fall back to.
+    rvChunks: typeof record.rvChunks === 'number' ? Math.max(0, Math.floor(record.rvChunks)) : 0,
   };
 }
 
@@ -127,7 +172,83 @@ export function chunkSongs(songs: SongInit[]): JsonValue[][] {
   return chunks;
 }
 
+/** UTF-8 bytes one string costs inside the stored JSON, counting the escapes
+ *  JSON applies to quotes, backslashes and control characters. The host sizes
+ *  the stored blob in bytes, JS counts UTF-16 units: a Chinese path costs
+ *  triple its length, so a length-based chunk budget breaks the wall it guards. */
+function jsonByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0x22 || code === 0x5c) {
+      bytes += 2;
+    } else if (code < 0x20) {
+      bytes += 6;
+    } else if (code < 0x80) {
+      bytes += 1;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      bytes += 6;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/** Splits the per-song version hints into values that each stay inside the
+ *  host's single-value ceiling. Chunk 0 keeps the base key so an existing
+ *  install migrates in place with one write, exactly like local-music's
+ *  coverMap chunks (plugins/local-music/src/enrich.ts:56-70). */
+function remoteVersionChunks(songs: SongInit[]): { [path: string]: JsonValue }[] {
+  const chunks: { [path: string]: JsonValue }[] = [];
+  let current: { [path: string]: JsonValue } = {};
+  let currentBytes = 0;
+  let currentEntries = 0;
+  const flush = () => {
+    if (currentEntries > 0) chunks.push(current);
+    current = {};
+    currentBytes = 0;
+    currentEntries = 0;
+  };
+  for (const song of songs) {
+    const version = song.remoteVersion;
+    if (!version || !song.path) continue;
+    const entryBytes = jsonByteLength(song.path) + jsonByteLength(version) + RV_ENTRY_OVERHEAD;
+    if (
+      currentEntries > 0 &&
+      (currentEntries >= RV_CHUNK_ENTRIES || currentBytes + entryBytes > RV_CHUNK_BYTES)
+    ) {
+      flush();
+    }
+    current[song.path] = version;
+    currentBytes += entryBytes;
+    currentEntries += 1;
+  }
+  flush();
+  return chunks;
+}
+
+/** Per-process nonce plus the wall clock: a generation namespace has to survive
+ *  a restart, because the old counter restarted at 1 and re-used the previous
+ *  run's keys — the abort path then deleted the very chunks the live meta still
+ *  referenced, and the whole cache read back as absent. */
+const writeNonce = Math.floor(Math.random() * 0x1000000).toString(36);
 let cacheWriteSequence = 0;
+
+function generationToken(): string {
+  cacheWriteSequence += 1;
+  return `${Date.now().toString(36)}${writeNonce}${cacheWriteSequence.toString(36)}`;
+}
 
 export async function writeFlatCache(
   context: EchoPluginContext,
@@ -148,9 +269,20 @@ export async function writeFlatCache(
   }
   if (shouldAbort?.()) return;
 
-  cacheWriteSequence += 1;
-  const chunkPrefix = `flat:${library.id}:${cacheWriteSequence}:`;
+  const chunkPrefix = `flat:${library.id}:${generationToken()}:`;
+  const rvBase = flatRvBase(library.id);
   const createdKeys: string[] = [];
+  // Keys the committed meta still points at. Version-hint chunks live in one
+  // namespace shared by every generation, so a rolled-back write must leave the
+  // ones the previous generation references alone: removing them would turn a
+  // cache that merely lost a few hints into an unreadable one.
+  const referencedKeys = new Set<string>();
+  if (previousMeta) {
+    const oldPrefix = previousMeta.chunkPrefix || legacyChunkPrefix(library.id);
+    for (let i = 0; i < previousMeta.chunks; i += 1) referencedKeys.add(`${oldPrefix}${i}`);
+    for (let i = 0; i < previousMeta.rvChunks; i += 1)
+      referencedKeys.add(rvKeyFromBase(previousMeta.rvPrefix || rvBase, i));
+  }
   let committed = false;
   try {
     for (let i = 0; i < chunks.length; i += 1) {
@@ -160,19 +292,30 @@ export async function writeFlatCache(
       createdKeys.push(key);
     }
     if (shouldAbort?.()) return;
+    const rvChunks = remoteVersionChunks(songs);
+    for (let i = 0; i < rvChunks.length; i += 1) {
+      if (shouldAbort?.()) return;
+      const key = rvKeyFromBase(rvBase, i);
+      await awaitOperation(context.io.writeValue(key, rvChunks[i]));
+      createdKeys.push(key);
+    }
+    if (shouldAbort?.()) return;
     const meta = buildFlatMeta(library, songs.length, chunks.length, truncated);
     meta.chunkPrefix = chunkPrefix;
-    for (const song of songs) {
-      if (song.remoteVersion) meta.remoteVersions[song.path] = song.remoteVersion;
-    }
-    // No existing chunk is overwritten before every new chunk has landed.
-    // The single meta value is the commit point; readers keep seeing either
-    // the complete previous generation or the complete new generation.
+    meta.rvPrefix = rvChunks.length > 0 ? rvBase : '';
+    meta.rvChunks = rvChunks.length;
+    // No song chunk of an existing generation is touched before every new chunk
+    // has landed: the single meta value is the commit point, so readers keep
+    // seeing either the complete previous list or the complete new one. The
+    // hint chunks share one namespace and are rewritten in place — a failed
+    // commit can leave the live meta reading new hints, which costs one rescan
+    // instead of the cached list.
     await awaitOperation(context.io.writeValue(flatMetaKey(library.id), meta));
     committed = true;
   } finally {
     if (!committed) {
       for (const key of createdKeys) {
+        if (referencedKeys.has(key)) continue;
         try {
           await awaitOperation(context.io.removeValue(key));
         } catch (error) {
@@ -183,17 +326,54 @@ export async function writeFlatCache(
   }
 
   if (previousMeta) {
+    const writtenKeys = new Set(createdKeys);
     const oldPrefix = previousMeta.chunkPrefix || legacyChunkPrefix(library.id);
     for (let i = 0; i < previousMeta.chunks; i += 1) {
       const key = `${oldPrefix}${i}`;
-      if (key === `${chunkPrefix}${i}`) continue;
+      // Only a key this generation actually rewrote may survive the sweep; a
+      // same-named-but-unwritten one is stale by construction and would else
+      // linger forever as an unreachable row.
+      if (writtenKeys.has(key)) continue;
       try {
         await awaitOperation(context.io.removeValue(key));
       } catch (error) {
         // A missing stale chunk is fine; current meta is already committed.
       }
     }
+    // Same rule for the shared version-hint namespace: a shorter generation
+    // leaves its old tail behind unless the indices it did not write are swept.
+    for (let i = 0; i < previousMeta.rvChunks; i += 1) {
+      const key = rvKeyFromBase(previousMeta.rvPrefix || rvBase, i);
+      if (writtenKeys.has(key)) continue;
+      try {
+        await awaitOperation(context.io.removeValue(key));
+      } catch (error) {
+        // Best-effort hygiene.
+      }
+    }
   }
+}
+
+/** Version hints for a committed generation, read chunk by chunk up to the
+ *  first missing one. A truncated tail only costs hints — entry.ts then treats
+ *  the listing as changed and rescans — where returning null would discard a
+ *  perfectly readable song list, so the reader stops instead of failing. */
+async function readRemoteVersions(
+  context: EchoPluginContext,
+  library: WebdavLibraryConfig,
+  meta: FlatCacheMeta,
+): Promise<{ [path: string]: JsonValue }> {
+  if (meta.rvChunks <= 0) return meta.remoteVersions;
+  const base = meta.rvPrefix || flatRvBase(library.id);
+  const merged: { [path: string]: JsonValue } = {};
+  const limit = Math.min(meta.rvChunks, RV_CHUNK_READ_LIMIT);
+  for (let i = 0; i < limit; i += 1) {
+    const value = await awaitOperation(context.io.readValue(rvKeyFromBase(base, i)));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) break;
+    const record = value as { [path: string]: JsonValue };
+    for (const path of Object.keys(record)) merged[path] = record[path];
+  }
+  return merged;
 }
 
 export async function readFlatCache(
@@ -202,6 +382,7 @@ export async function readFlatCache(
 ): Promise<{ songs: SongInit[]; truncated: boolean } | null> {
   const meta = parseFlatMeta(await awaitOperation(context.io.readValue(flatMetaKey(library.id))));
   if (!meta || !metaMatches(meta, library)) return null;
+  const remoteVersions = await readRemoteVersions(context, library, meta);
   const songs: SongInit[] = [];
   const chunkPrefix = meta.chunkPrefix || legacyChunkPrefix(library.id);
   for (let i = 0; i < meta.chunks; i += 1) {
@@ -210,7 +391,7 @@ export async function readFlatCache(
     for (const item of chunk) {
       const song = expandCompactSong(item);
       if (song) {
-        const remoteVersion = meta.remoteVersions[song.path];
+        const remoteVersion = remoteVersions[song.path];
         song.remoteVersion = typeof remoteVersion === 'string' ? remoteVersion : '';
         songs.push(song);
       }
@@ -232,6 +413,27 @@ export async function clearFlatCache(context: EchoPluginContext, libraryId: stri
     for (let i = 0; i < meta.chunks; i += 1) {
       try {
         await awaitOperation(context.io.removeValue(`${chunkPrefix}${i}`));
+      } catch (error) {
+        // Best-effort cleanup.
+      }
+    }
+    // Version-hint chunks share one namespace across generations, so a meta
+    // under-reporting its count leaves an unreachable tail behind: keep sweeping
+    // past the known chunks until a key is simply absent.
+    const rvBase = meta.rvPrefix || flatRvBase(libraryId);
+    for (let i = 0; i < RV_CHUNK_READ_LIMIT; i += 1) {
+      const key = rvKeyFromBase(rvBase, i);
+      if (i >= meta.rvChunks) {
+        let extra: JsonValue | undefined;
+        try {
+          extra = await awaitOperation(context.io.readValue(key));
+        } catch (error) {
+          break;
+        }
+        if (extra === undefined) break;
+      }
+      try {
+        await awaitOperation(context.io.removeValue(key));
       } catch (error) {
         // Best-effort cleanup.
       }

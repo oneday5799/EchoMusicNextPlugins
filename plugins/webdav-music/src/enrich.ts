@@ -22,6 +22,14 @@ const KUGOU_TIMEOUT_MS = 2500;
 const TAG_CACHE_LIMIT = 200;
 const COVER_CACHE_LIMIT = 48;
 const KUGOU_CACHE_LIMIT = 200;
+// Count caps alone do not bound memory: one AudioTags entry carries up to a
+// full 256 KiB range read as coverData, so the old 200-entry tag cache could
+// hold ~51 MB and the cover cache a few dozen base64 data URLs on top. The
+// byte caps below are the real ceiling (values are estimated per entry;
+// eviction is oldest-insert first, exactly as the count cap behaved).
+const TAG_CACHE_BYTES_LIMIT = 16 * 1024 * 1024;
+const COVER_CACHE_BYTES_LIMIT = 12 * 1024 * 1024;
+const KUGOU_CACHE_BYTES_LIMIT = 8 * 1024 * 1024;
 
 export interface TrackEnrichment {
   title: string;
@@ -60,14 +68,102 @@ export interface Enricher {
   ): Promise<TrackEnrichment>;
   /** Cancel in-flight reads and drop session metadata/caches. */
   clearSessionCaches(): void;
+  /** Cache occupancy for tests/diagnostics; not used by plugin logic. */
+  debugCacheStats(): {
+    tagsEntries: number;
+    tagsBytes: number;
+    coverEntries: number;
+    coverBytes: number;
+    kugouEntries: number;
+    kugouBytes: number;
+  };
   dispose(): void;
 }
 
+interface CacheStats {
+  entries: number;
+  bytes: number;
+}
+
+interface BoundedCache<T> {
+  has(key: string): boolean;
+  get(key: string): T | undefined;
+  set(key: string, value: T, entryBytes: number): void;
+  clear(): void;
+  stats(): CacheStats;
+}
+
+/**
+ * Insertion-ordered cache with both an entry-count and a byte cap. A fresh
+ * insert evicts the oldest entries until both limits hold again; the
+ * single-entry exemption mirrors the classic "never evict what you just
+ * added" rule, so one oversized value cannot empty the cache.
+ */
+function createBoundedCache<T>(limit: number, byteLimit: number): BoundedCache<T> {
+  const entries = new Map<string, { value: T; bytes: number }>();
+  let bytes = 0;
+  return {
+    has: (key) => entries.has(key),
+    get: (key) => {
+      const entry = entries.get(key);
+      return entry ? entry.value : undefined;
+    },
+    set: (key, value, entryBytes) => {
+      const previous = entries.get(key);
+      if (previous !== undefined) {
+        entries.delete(key);
+        bytes -= previous.bytes;
+      }
+      entries.set(key, { value, bytes: entryBytes });
+      bytes += entryBytes;
+      while (entries.size > limit || (bytes > byteLimit && entries.size > 1)) {
+        const oldest = entries.keys().next();
+        if (oldest.done) break;
+        const evicted = entries.get(oldest.value);
+        entries.delete(oldest.value);
+        if (evicted !== undefined) bytes -= evicted.bytes;
+      }
+    },
+    clear: () => {
+      entries.clear();
+      bytes = 0;
+    },
+    stats: () => ({ entries: entries.size, bytes }),
+  };
+}
+
+function tagsEntryBytes(tags: AudioTags): number {
+  const text =
+    tags.title.length +
+    tags.artist.length +
+    tags.album.length +
+    tags.coverMime.length +
+    tags.lyric.length;
+  return (tags.coverData ? tags.coverData.byteLength : 0) + text * 2 + 16;
+}
+
+function coverEntryBytes(cover: string): number {
+  return cover.length * 2 + 16;
+}
+
+function kugouEntryBytes(enrichment: TrackEnrichment | null): number {
+  if (!enrichment) return 16;
+  const text =
+    enrichment.title.length +
+    enrichment.artist.length +
+    enrichment.album.length +
+    enrichment.cover.length;
+  return text * 2 + 16;
+}
+
 export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeSource): Enricher {
-  const tagsCache = new Map<string, AudioTags | null>();
+  const tagsCache = createBoundedCache<AudioTags | null>(TAG_CACHE_LIMIT, TAG_CACHE_BYTES_LIMIT);
   const tagsInFlight = new Map<string, Promise<AudioTags | null>>();
-  const coverCache = new Map<string, string>();
-  const kugouCache = new Map<string, TrackEnrichment | null>();
+  const coverCache = createBoundedCache<string>(COVER_CACHE_LIMIT, COVER_CACHE_BYTES_LIMIT);
+  const kugouCache = createBoundedCache<TrackEnrichment | null>(
+    KUGOU_CACHE_LIMIT,
+    KUGOU_CACHE_BYTES_LIMIT,
+  );
   const activeReadOperations = new Set<CancelableOperation>();
   const activeKugouOperations = new Set<CancelableOperation>();
   // Session algebra: dispose() bumps the epoch, and every continuation that
@@ -75,16 +171,6 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
   // write back into the cleared caches and "resurrect" state the host
   // already considers gone (the legacy plugin's stateEpoch fix).
   let epoch = 0;
-
-  function bound<T>(cache: Map<string, T>, limit: number, key: string, value: T): void {
-    if (cache.has(key)) cache.delete(key);
-    cache.set(key, value);
-    while (cache.size > limit) {
-      const oldest = cache.keys().next();
-      if (oldest.done) break;
-      cache.delete(oldest.value);
-    }
-  }
 
   async function readTags(
     libraryId: string,
@@ -124,7 +210,7 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
         // Only a genuine parse result is cached: a failed or empty read can
         // be transient (server hiccup, auth race), and caching null would
         // pin it for the whole session (local-music's rule).
-        bound(tagsCache, TAG_CACHE_LIMIT, key, tags);
+        tagsCache.set(key, tags, tags ? tagsEntryBytes(tags) : 16);
         return tags;
       } catch (error) {
         // A whole-file body means the server ignored the Range header; the
@@ -254,7 +340,7 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
                 : 0,
           }
         : null;
-      bound(kugouCache, KUGOU_CACHE_LIMIT, key, enrichment);
+      kugouCache.set(key, enrichment, kugouEntryBytes(enrichment));
       return enrichment;
     } catch (error) {
       return null;
@@ -301,7 +387,7 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
           cover = coverCache.get(key) ?? '';
         } else {
           cover = coverDataUrl(tags);
-          bound(coverCache, COVER_CACHE_LIMIT, key, cover);
+          coverCache.set(key, cover, coverEntryBytes(cover));
         }
       }
     }
@@ -360,6 +446,19 @@ export function createEnricher(context: EchoPluginContext, mode: EnrichmentModeS
     readTags,
     enrichTrack,
     clearSessionCaches,
+    debugCacheStats() {
+      const tags = tagsCache.stats();
+      const cover = coverCache.stats();
+      const kugou = kugouCache.stats();
+      return {
+        tagsEntries: tags.entries,
+        tagsBytes: tags.bytes,
+        coverEntries: cover.entries,
+        coverBytes: cover.bytes,
+        kugouEntries: kugou.entries,
+        kugouBytes: kugou.bytes,
+      };
+    },
     dispose() {
       clearSessionCaches();
     },

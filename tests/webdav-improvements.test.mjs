@@ -32,6 +32,66 @@ import {
   markRangeUnsupported,
   resetRangeSupportMemo,
 } from '../plugins/webdav-music/src/webdav.ts';
+import { makeHostKvIo } from './helpers/host-kv-walls.mjs';
+
+/**
+ * Mirror of the host document gate — EchoMusicNext
+ * services/lyrics/LyricParser.cpp:650-660 for Source::Document: every own key
+ * must sit on that whitelist, every value must be a real QString, `source` is
+ * capped at 1024 UTF-8 bytes and the rest at 1 MiB, and `content` must be
+ * present. One offender fails the whole document, which is why the plugin's
+ * `|| ''` defenses in lyric.ts need a gate that can notice their removal: a
+ * lone typeof loop still waves through an extra key.
+ */
+const HOST_LYRIC_KEYS = ['format', 'content', 'encoding', 'source', 'translation', 'romanization'];
+
+function assertHostLyricDocument(doc, label) {
+  assert.ok(doc && typeof doc === 'object', `${label}: 不是文档对象`);
+  assert.ok(Object.hasOwn(doc, 'content'), `${label}: 缺少 content`);
+  for (const key of Object.keys(doc)) {
+    assert.ok(HOST_LYRIC_KEYS.includes(key), `${label}: 宿主不认的文档字段 ${key}`);
+    // Qt reads an undefined-valued own key as an invalid QVariant rather than
+    // as an absent key: objectToVariantAssociation copies every enumerable own
+    // property, so `translation: undefined` fails the QString test like a
+    // number would.
+    assert.notEqual(doc[key], undefined, `${label}: 字段 ${key} 的值为 undefined`);
+    assert.equal(typeof doc[key], 'string', `${label}: 字段 ${key} 非字符串`);
+    const bytes = Buffer.byteLength(doc[key], 'utf8');
+    assert.ok(
+      bytes <= (key === 'source' ? 1024 : 1024 * 1024),
+      `${label}: 字段 ${key} 超出 ${key === 'source' ? 1024 : 1024 * 1024} 字节上限`,
+    );
+  }
+}
+
+test('镜像的宿主歌词文档门能拒掉越界文档', () => {
+  // Reverse control: a mirror that cannot fail proves nothing.
+  assert.throws(
+    () => assertHostLyricDocument({ format: 'lrc', content: 'x', lyricsId: 'k1' }, '多余键'),
+    /宿主不认的文档字段 lyricsId/,
+  );
+  assert.throws(
+    () =>
+      assertHostLyricDocument({ format: 'lrc', content: 'x', translation: undefined }, 'FFI 空值'),
+    /字段 translation 的值为 undefined/,
+  );
+  assert.throws(
+    () => assertHostLyricDocument({ format: 'lrc', content: 42 }, '非字符串'),
+    /字段 content 非字符串/,
+  );
+  assert.throws(
+    () => assertHostLyricDocument({ format: 'lrc', source: 's'.repeat(1025) }, '缺内容'),
+    /缺少 content|超出/,
+  );
+  assert.throws(
+    () =>
+      assertHostLyricDocument(
+        { format: 'lrc', content: '', source: '来源'.repeat(600) },
+        'source 超字节',
+      ),
+    /source 超出 1024 字节上限/,
+  );
+});
 
 class FakeOperation {
   constructor() {
@@ -276,25 +336,7 @@ async function setup(options = {}) {
   let stuckOperation = null;
 
   const ctx = {
-    io: {
-      readValue(key) {
-        const op = new FakeOperation();
-        op.resolve(store.has(key) ? store.get(key) : undefined);
-        return op;
-      },
-      writeValue(key, value) {
-        const op = new FakeOperation();
-        store.set(key, value);
-        op.resolve(undefined);
-        return op;
-      },
-      removeValue(key) {
-        const op = new FakeOperation();
-        store.delete(key);
-        op.resolve(undefined);
-        return op;
-      },
-    },
+    io: makeHostKvIo(store, FakeOperation),
     net: {
       request(request) {
         const op = new FakeOperation();
@@ -831,8 +873,7 @@ test('伴生 .lrc 文件优先，酷狗歌词持久化后第二次解析不再�
     // with empty strings, never undefined keys (FFI null-valued keys).
     assert.equal(first.translation, '', '无翻译补空串');
     assert.equal(first.romanization, '', '无音译补空串');
-    for (const value of Object.values(first))
-      assert.equal(typeof value, 'string', '文档字段全部为字符串');
+    assertHostLyricDocument(first, '酷狗歌词首次');
     await tick();
     const lyricKey = [...env.store.keys()].find((key) => key.startsWith('lyr:'));
     assert.ok(lyricKey, '在线歌词已持久化');
@@ -841,6 +882,7 @@ test('伴生 .lrc 文件优先，酷狗歌词持久化后第二次解析不再�
     const second = await resolver.resolve({ track, durationMs: 3000 });
     assert.equal(second.source, '酷狗歌词');
     assert.equal(second.content.includes('第一句'), true);
+    assertHostLyricDocument(second, '酷狗歌词重读');
     assert.equal(resolved, kugouAfterFirst, '第二次解析直接命中持久记录');
 
     // The sidecar file wins for the song that has one.
@@ -855,6 +897,7 @@ test('伴生 .lrc 文件优先，酷狗歌词持久化后第二次解析不再�
     const sidecar = await resolver.resolve({ track: sidecarTrack, durationMs: 0 });
     assert.equal(sidecar.source, '伴生歌词');
     assert.equal(sidecar.content.includes('伴生歌词行'), true);
+    assertHostLyricDocument(sidecar, '伴生歌词');
   } finally {
     await env.deactivate();
   }
@@ -1048,25 +1091,7 @@ test('deactivate 取消在途请求', async () => {
   const published = [];
   let stuck = null;
   const ctx = {
-    io: {
-      readValue(key) {
-        const op = new FakeOperation();
-        op.resolve(store.has(key) ? store.get(key) : undefined);
-        return op;
-      },
-      writeValue(key, value) {
-        const op = new FakeOperation();
-        store.set(key, value);
-        op.resolve(undefined);
-        return op;
-      },
-      removeValue(key) {
-        const op = new FakeOperation();
-        store.delete(key);
-        op.resolve(undefined);
-        return op;
-      },
-    },
+    io: makeHostKvIo(store, FakeOperation),
     net: {
       request(request) {
         const op = new FakeOperation();

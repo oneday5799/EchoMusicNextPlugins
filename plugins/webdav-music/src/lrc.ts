@@ -5,8 +5,17 @@
 import type { KugouDto_lyric_Lyrics, KugouDto_search_lyric_Candidate } from 'echo:plugin-sdk';
 import { pad2 } from './codec.ts';
 
+/** Timestamps survive JSON round-trips as numbers, numeric strings, or — when a
+ * provider omits them — as undefined/NaN. Coerce first so a numeric string keeps
+ * working, then reject everything that cannot be written as `[mm:ss.cc]`. */
+function isLrcTimestamp(value: number): boolean {
+  return Number.isFinite(Number(value));
+}
+
 export function formatLrcTime(ms: number): string {
-  const total = Math.max(0, Math.round(ms / 10));
+  const value = Number(ms);
+  if (!Number.isFinite(value)) return '';
+  const total = Math.max(0, Math.round(value / 10));
   const minutes = Math.floor(total / 6000);
   const seconds = Math.floor((total % 6000) / 100);
   const centiseconds = total % 100;
@@ -29,18 +38,26 @@ export function buildLrcFromKugou(lyrics: KugouDto_lyric_Lyrics | null): BuiltLr
   let hasRomanization = false;
   for (const line of lines) {
     if (!line || typeof line.text !== 'string') continue;
-    const stamp = formatLrcTime(line.start_ms);
+    const lineTimed = isLrcTimestamp(line.start_ms);
+    const stamp = lineTimed ? formatLrcTime(line.start_ms) : '';
     const words = Array.isArray(line.words) ? line.words : [];
     let body = '';
-    if (words.length > 0) {
-      for (const word of words) {
-        if (!word || !word.text) continue;
-        body += `<${formatLrcTime(word.start_ms)}>${word.text}`;
+    let wordTimed = true;
+    for (const word of words) {
+      if (!word || !word.text) continue;
+      if (!isLrcTimestamp(word.start_ms)) {
+        // One unusable word stamp voids the whole word track for this line:
+        // keep the plain text instead of writing `<[NaN:NaN.NaN]>`.
+        body = '';
+        wordTimed = false;
+        break;
       }
+      body += `<${formatLrcTime(word.start_ms)}>${word.text}`;
     }
-    if (!body) body = line.text;
-    main.push(`${stamp}${body}`);
-    // Empty interlude lines keep a bare stamp in the auxiliary tracks.
+    if (!body || !wordTimed) body = line.text;
+    main.push(lineTimed ? `${stamp}${body}` : body);
+    // Empty interlude lines keep a bare stamp in the auxiliary tracks; an
+    // untimed line keeps a bare (empty) entry so the tracks stay aligned.
     const timed = line.text.trim().length > 0;
     if (line.translation) {
       hasTranslation = true;

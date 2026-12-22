@@ -11,6 +11,8 @@ import { register } from 'node:module';
 // import, so the hook must be in place before entry.ts is imported.
 register('./helpers/echo-sdk-hooks.mjs', import.meta.url);
 
+import { makeHostKvIo } from './helpers/host-kv-walls.mjs';
+
 class FakeOperation {
   constructor() {
     this.state = 0;
@@ -99,25 +101,7 @@ test('扫描中止：取消在途请求、保留部分结果、flat.page 可读'
   let stuckOperation = null;
 
   const ctx = {
-    io: {
-      readValue(key) {
-        const op = new FakeOperation();
-        op.resolve(store.has(key) ? store.get(key) : undefined);
-        return op;
-      },
-      writeValue(key, value) {
-        const op = new FakeOperation();
-        store.set(key, value);
-        op.resolve(undefined);
-        return op;
-      },
-      removeValue(key) {
-        const op = new FakeOperation();
-        store.delete(key);
-        op.resolve(undefined);
-        return op;
-      },
-    },
+    io: makeHostKvIo(store, FakeOperation),
     net: {
       request(request) {
         const op = new FakeOperation();
@@ -209,11 +193,17 @@ test('扫描中止：取消在途请求、保留部分结果、flat.page 可读'
     });
     const finalState = published[published.length - 1].flatScan;
     assert.equal(finalState.running, false);
-    assert.equal(finalState.count >= 1, true, '中止状态应携带已扫到的数量');
+    // Pinned to the fixture, not floored: ROOT_XML carries exactly one file
+    // (/a.mp3) plus the /sub collection that hangs, so an off-by-one in what the
+    // abort keeps would slip straight past `count >= 1`.
+    assert.equal(finalState.count, 1, '中止状态应保留已扫到的那一首');
+    assert.equal(finalState.aborted, true);
 
     const page = await commands.get('flat.page')({ libraryId: 'lib1', offset: 0, limit: 100 });
     assert.equal(page.ready, true, '中止后 flat.page 应能读到部分结果');
-    assert.equal(page.total >= 1, true);
+    assert.equal(page.total, 1);
+    assert.equal(page.songs.length, 1);
+    assert.equal(page.songs[0].path, '/a.mp3');
   } finally {
     await deactivate();
   }
@@ -226,25 +216,7 @@ test('flat.clear invalidation prevents an in-flight scan from restoring cleared 
   const published = [];
   let stuckOperation = null;
   const ctx = {
-    io: {
-      readValue(key) {
-        const op = new FakeOperation();
-        op.resolve(store.has(key) ? store.get(key) : undefined);
-        return op;
-      },
-      writeValue(key, value) {
-        const op = new FakeOperation();
-        store.set(key, value);
-        op.resolve(undefined);
-        return op;
-      },
-      removeValue(key) {
-        const op = new FakeOperation();
-        store.delete(key);
-        op.resolve(undefined);
-        return op;
-      },
-    },
+    io: makeHostKvIo(store, FakeOperation),
     net: {
       request(request) {
         const op = new FakeOperation();

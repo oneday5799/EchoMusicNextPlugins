@@ -33,8 +33,26 @@
 - 不支持 Range 请求的服务器会在会话内被记忆：歌曲内嵌标签与伴生歌词读取自动跳过，资料改由文件名解析 + 酷狗在线匹配补全（避免每个文件白下载整首歌）。
 - 酷狗歌词匹配依赖宿主的 kugou.api 能力，离线环境请使用内嵌标签模式。
 - 密码以明文保存在本机插件存储中（与旧版行为一致），请勿在共享设备上保存敏感凭据。
+- 页面直接复用宿主内部组件（`SongDetailHeader`、`SongRow`、`EchoDetailTabs` 等），宿主改名或删属性会让整页装载失败（表现为白屏而非局部降级），因此要求宿主 ≥ 0.1.17。
 
 ## 更新日志
+
+### v1.0.1
+
+适配宿主 0.1.17 的 `SongDetailHeader` 槽位契约，修复曲库页整页空白。
+
+- 修复页面整页空白：宿主 0.1.17 重排 `SongDetailHeader` 后删除了 `leadingActions` 槽位，页面仍往该属性注册「返回」按钮，根 Item 建不起来，路由的 Loader 拿到 null item。改用新契约的 `listTools`，并按宿主歌曲页补齐槽位常驻占位后的退化样式（`actionSpacing` 间距、`pinnedActions` 常态置灰、`compactExpandedActions` 转纯图标、`tightActions` 收窄左内边距）。
+- 页头展开态与收起态两组按钮的硬编码 `spacing: 8` 改为跟随宿主 `detailHeader.actionSpacing`，窄窗口下不再挤成宿主不会用的 8px。
+- 收起态图标按钮补 `text`（扫描按钮取「停止扫描 / 重新扫描」动态值、设置按钮取「插件设置」），喂给宿主 `EchoIconButton` 的 `Accessible.name`；此前折叠态按钮无任何可读名称。可见外观不变（该组件 `implicitWidth` 固定 34，内容项只渲染图标）。
+- 歌曲与文件夹右键菜单补 `clampToWindow: true`（对齐宿主自身 `SongContextMenu.qml:83`；宿主 `EchoMenu` 默认 `false`，靠近窗口下缘或右缘的行会把菜单甩出窗口被裁）。
+- 设置页删掉两处冗余的 `foreground: Theme.floating.text`——按钮已是 `colors: Theme.floating` 且非 accent/plain/danger，宿主默认前景算出的正是该值，写死反而偏离宿主约定。显示效果不变。
+
+**发布前置**
+
+- manifest 版本 1.0.0 → 1.0.1，`requires.hostVersion` 收紧到 `>=0.1.17`（宿主对不满足的安装在安装期即拒绝，不再让页面白屏）。
+- 补齐实际用到的声明：`requires.features` 增 `timers`（`ctx.setTimer` 用于扫描进度合并与设置重检），`capabilities` 增 `hostSettings`（读取宿主「播放队列模式」设置；该调用被宿主按 `hostSettings` 硬门控，缺了读取被拒、恒落 `catch` 按默认「上下文」模式处理）。
+- 未发布版本不携带 `distribution`，发布时由 `publish-manifest` 重新生成。
+- 新增 `tests/webdav-music-qml.test.mjs`：带宿主类型声明目录的 qmllint 棘轮 + 常跑的 `SongDetailHeader` 槽位文本守卫——仓库既有的 `tests/helpers/qml-lint.mjs` 不传 `-I`，对这类槽位缺陷全盲（页面白屏时 check 仍是绿的）。
 
 ### v1.0.0
 

@@ -48,6 +48,147 @@ const LYRIC_IO_TIMEOUT_MS = 600;
 const LYRIC_INDEX_KEY = 'lyrIndex';
 const LYRIC_STORE_PREFIX = 'lyr:';
 
+// ── Chunked id index ───────────────────────────────────────────────────────
+//
+// The host storage rejects any single value whose serialization exceeds
+// 1 MiB (EchoPluginIo.cpp), and both persisted stores (lyric + enrichment)
+// enumerate their records through one index value holding the full song-id
+// array. A song id is 'webdav-' + md5 hex = 39 chars (library.ts), so in
+// JSON each entry costs 42 bytes (quoted 41 + comma): the array serializes
+// to 42n + 11 chars and caps out at floor((1048576 − 11) / 42) = 24,965 ids.
+// One library already allows FLAT_SONG_CAP = 20,000 songs, so two libraries
+// overflow the legacy single value and every index write is then rejected.
+// The index is therefore chunked at 10,000 ids: one value is at most
+// 420,011 bytes ≈ 0.40 MiB (a ~2.5× safety margin, headroom for future id
+// growth), a capped library needs only 2 blocks, and the block count stays
+// small because the host opens a fresh SQLite connection per KV operation.
+// Block 0 keeps the original key, so pre-chunking installs migrate in place:
+// their whole legacy array sits in block 0, reads (which stop at the first
+// missing block) return it unchanged, and the first write re-splits it.
+
+export const ID_INDEX_CHUNK_SIZE = 10000;
+/** Hard stop for tail-purge probes; realistic indexes stay in the low
+ * double digits of blocks, this only bounds a pathological store. */
+const ID_INDEX_MAX_BLOCKS = 512;
+
+export function idIndexKey(baseKey: string, block: number): string {
+  return block === 0 ? baseKey : `${baseKey}:${block}`;
+}
+
+/** IO adapter shape so each store keeps its own timeout discipline
+ * (lyric ops run under lyricIo budgets, enrichment ops plain). */
+export interface IdIndexIo {
+  read(key: string): Promise<JsonValue>;
+  write(key: string, value: JsonValue): Promise<void>;
+  remove(key: string): Promise<void>;
+}
+
+/** Plain awaitOperation adapter used by the enrichment store. */
+export function createIdIndexIo(context: EchoPluginContext): IdIndexIo {
+  return {
+    async read(key: string): Promise<JsonValue> {
+      return (await awaitOperation(context.io.readValue(key))) as JsonValue;
+    },
+    async write(key: string, value: JsonValue): Promise<void> {
+      await awaitOperation(context.io.writeValue(key, value));
+    },
+    async remove(key: string): Promise<void> {
+      await awaitOperation(context.io.removeValue(key));
+    },
+  };
+}
+
+/** Reads index blocks in order until the first missing/empty one. A read
+ * error propagates (the caller must not rebuild on a partial index), while a
+ * missing block ends the scan — block 0 doubles as the legacy single-value
+ * key, so old installs read back whole. */
+export async function readIdIndex(io: IdIndexIo, baseKey: string): Promise<string[]> {
+  const ids: string[] = [];
+  for (let block = 0; block < ID_INDEX_MAX_BLOCKS; block += 1) {
+    const value = await io.read(idIndexKey(baseKey, block));
+    if (value === undefined || value === null) break;
+    let found = false;
+    for (const item of coerceJsonArray(value)) {
+      if (typeof item === 'string' && item) {
+        ids.push(item);
+        found = true;
+      }
+    }
+    if (!found) break;
+  }
+  return ids;
+}
+
+/** Drops every index block, including stale tails beyond `keptBlocks`. The
+ * host removeValue reports success for absent keys, so the purge probes with
+ * reads and stops at the first missing block. */
+async function purgeIdIndexTail(io: IdIndexIo, baseKey: string, fromBlock: number): Promise<void> {
+  for (let block = fromBlock; block < ID_INDEX_MAX_BLOCKS; block += 1) {
+    const key = idIndexKey(baseKey, block);
+    const value = await io.read(key);
+    if (value === undefined || value === null) break;
+    await io.remove(key);
+  }
+}
+
+/** Writes the ids as fixed-size chunks (block 0 = base key) and purges any
+ * longer previous generation behind the new tail. */
+export async function writeIdIndex(io: IdIndexIo, baseKey: string, ids: string[]): Promise<void> {
+  const blocks = Math.max(1, Math.ceil(ids.length / ID_INDEX_CHUNK_SIZE));
+  for (let block = 0; block < blocks; block += 1) {
+    const start = block * ID_INDEX_CHUNK_SIZE;
+    await io.write(idIndexKey(baseKey, block), ids.slice(start, start + ID_INDEX_CHUNK_SIZE));
+  }
+  await purgeIdIndexTail(io, baseKey, blocks);
+}
+
+/** Removes the whole index (every present block until the first missing). */
+export async function removeIdIndex(io: IdIndexIo, baseKey: string): Promise<void> {
+  await purgeIdIndexTail(io, baseKey, 0);
+}
+
+function timedIdIndexIo(context: EchoPluginContext): IdIndexIo {
+  // Every hop keeps its operation handle and cancels it when the deadline wins,
+  // the way the sidecar and Kugou steps already do: an abandoned storage
+  // operation stays alive on the host (job plus completed listener) until the
+  // host settles it, which is precisely what giving up was supposed to avoid.
+  const guarded = <R, Out>(
+    start: () => EchoPluginOperation<R>,
+    finish: (operation: EchoPluginOperation<R>) => Promise<Out>,
+  ): Promise<Out> => {
+    let operation: CancelableOperation | null = null;
+    const run = async (): Promise<Out> => {
+      const opened = start();
+      operation = opened;
+      return finish(opened);
+    };
+    return lyricIo(context, run, LYRIC_IO_TIMEOUT_MS, () => {
+      if (operation) operation.cancel();
+    });
+  };
+  return {
+    read: (key) =>
+      guarded(
+        () => context.io.readValue(key),
+        async (operation) => (await awaitOperation(operation)) as JsonValue,
+      ),
+    write: (key, value) =>
+      guarded(
+        () => context.io.writeValue(key, value),
+        async (operation) => {
+          await awaitOperation(operation);
+        },
+      ),
+    remove: (key) =>
+      guarded(
+        () => context.io.removeValue(key),
+        async (operation) => {
+          await awaitOperation(operation);
+        },
+      ),
+  };
+}
+
 // The lyric index is a read-modify-write cycle on one KV value: two songs
 // persisting concurrently (playback resolution is not serialized) would
 // both read the index and the second write would clobber the first, leaving
@@ -71,6 +212,7 @@ async function lyricIo<T>(
   context: EchoPluginContext,
   create: () => Promise<T>,
   timeoutMs = LYRIC_IO_TIMEOUT_MS,
+  onTimeout?: () => void,
 ): Promise<T> {
   let promise: Promise<T>;
   try {
@@ -82,7 +224,7 @@ async function lyricIo<T>(
     (value): LyricIoResult<T> => ({ ok: true, value }),
     (error): LyricIoResult<T> => ({ ok: false, error }),
   );
-  const result = await raceTimeout(context, observed, timeoutMs);
+  const result = await raceTimeout(context, observed, timeoutMs, onTimeout);
   if (result === null) throw new Error('歌词缓存读写超时');
   if (!result.ok) throw result.error;
   return result.value;
@@ -168,27 +310,20 @@ async function persistLyric(
   };
   return queueLyricStoreTask(async () => {
     if (!isCurrent()) return;
-    await lyricIo(context, async () => {
-      await awaitOperation(context.io.writeValue(lyricStoreKey(songId), record));
-    });
-    if (!isCurrent()) return;
-    const indexValue = (await lyricIo(context, async () => {
-      return (await awaitOperation(context.io.readValue(LYRIC_INDEX_KEY))) as JsonValue;
-    })) as JsonValue;
+    const io = timedIdIndexIo(context);
+    await io.write(lyricStoreKey(songId), record);
     if (!isCurrent()) return;
     const index: string[] = [];
     const seen: { [songId: string]: boolean } = {};
-    for (const item of coerceJsonArray(indexValue)) {
-      if (typeof item === 'string' && item && !seen[item]) {
+    for (const item of await readIdIndex(io, LYRIC_INDEX_KEY)) {
+      if (item && !seen[item]) {
         seen[item] = true;
         index.push(item);
       }
     }
     if (!seen[songId]) index.push(songId);
     if (!isCurrent()) return;
-    await lyricIo(context, async () => {
-      await awaitOperation(context.io.writeValue(LYRIC_INDEX_KEY, index));
-    });
+    await writeIdIndex(io, LYRIC_INDEX_KEY, index);
   });
 }
 
@@ -200,36 +335,25 @@ export async function clearLyricStore(
   return queueLyricStoreTask(async () => {
     let count = 0;
     try {
-      const indexValue = (await lyricIo(context, async () => {
-        return (await awaitOperation(context.io.readValue(LYRIC_INDEX_KEY))) as JsonValue;
-      })) as JsonValue;
-      const ids: string[] = [];
-      for (const item of coerceJsonArray(indexValue)) {
-        if (typeof item === 'string' && item) ids.push(item);
-      }
+      const io = timedIdIndexIo(context);
+      const ids = await readIdIndex(io, LYRIC_INDEX_KEY);
       if (!libraryId) {
         for (const id of ids) {
           try {
-            await lyricIo(context, async () => {
-              await awaitOperation(context.io.removeValue(lyricStoreKey(id)));
-            });
+            await io.remove(lyricStoreKey(id));
             count += 1;
           } catch (error) {
             // Best-effort.
           }
         }
-        await lyricIo(context, async () => {
-          await awaitOperation(context.io.removeValue(LYRIC_INDEX_KEY));
-        });
+        await removeIdIndex(io, LYRIC_INDEX_KEY);
         return count;
       }
       const retained: string[] = [];
       for (const id of ids) {
         let matches = false;
         try {
-          const value = (await lyricIo(context, async () => {
-            return (await awaitOperation(context.io.readValue(lyricStoreKey(id)))) as JsonValue;
-          })) as JsonValue;
+          const value = await io.read(lyricStoreKey(id));
           if (value && typeof value === 'object' && !Array.isArray(value)) {
             const record = value as { [key: string]: JsonValue };
             matches = record.libraryId === libraryId;
@@ -242,25 +366,18 @@ export async function clearLyricStore(
           continue;
         }
         try {
-          await lyricIo(context, async () => {
-            await awaitOperation(context.io.removeValue(lyricStoreKey(id)));
-          });
+          await io.remove(lyricStoreKey(id));
           count += 1;
         } catch (error) {
           // Best-effort.
         }
       }
-      if (retained.length > 0) {
-        await lyricIo(context, async () => {
-          await awaitOperation(context.io.writeValue(LYRIC_INDEX_KEY, retained));
-        });
-      } else {
-        await lyricIo(context, async () => {
-          await awaitOperation(context.io.removeValue(LYRIC_INDEX_KEY));
-        });
-      }
+      if (retained.length > 0) await writeIdIndex(io, LYRIC_INDEX_KEY, retained);
+      else await removeIdIndex(io, LYRIC_INDEX_KEY);
     } catch (error) {
-      // No index: nothing persisted.
+      // The store is unaddressable right now (e.g. the host is Busy during a
+      // backup snapshot); report it instead of failing silently.
+      console.warn('webdav-music: 歌词缓存清理未完成', error);
     }
     return count;
   });
@@ -306,7 +423,34 @@ function stripBom(text: string): string {
   return text.replace(/^\uFEFF/, '').trim();
 }
 
-function decodeSidecar(bytes: Uint8Array): string {
+// The host's own text channel rejects non-UTF-8 payloads outright
+// (readText's encoding whitelist → InvalidEncoding, the file is skipped and
+// nothing garbled reaches the screen). Our codec cannot error, so utf8Decode
+// yields U+FFFD per invalid byte; legacy GBK/ANSI sidecars used to arrive as
+// screen-filling mojibake. Treat a decoded text whose replacement characters
+// mark it untrusted as unreadable: probeSidecar then moves on and the
+// resolver falls back to embedded / Kugou lyrics naturally. The absolute
+// floor catches dense garbage in short files; a couple of stray corrupt
+// bytes in an otherwise-clean UTF-8 file stay accepted (previous shape).
+const SIDECAR_MIN_REPLACEMENTS = 3;
+const SIDECAR_MAX_REPLACEMENTS = 16;
+const SIDECAR_MAX_REPLACEMENT_PERCENT = 1;
+
+function untrustedDecoding(text: string): boolean {
+  if (!text) return false;
+  let bad = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 0xfffd) bad += 1;
+  }
+  if (bad < SIDECAR_MIN_REPLACEMENTS) return false;
+  return (
+    bad >= SIDECAR_MAX_REPLACEMENTS || bad * 100 > text.length * SIDECAR_MAX_REPLACEMENT_PERCENT
+  );
+}
+
+/** Exported for tests: sidecar bytes → text ('' when the decoding is not
+ * trustworthy UTF-8/UTF-16, see untrustedDecoding). */
+export function decodeSidecar(bytes: Uint8Array): string {
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
     return utf16Decode(bytes, 2, bytes.length, false);
   }
@@ -315,7 +459,12 @@ function decodeSidecar(bytes: Uint8Array): string {
   }
   let start = 0;
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) start = 3;
-  return utf8Decode(bytes, start, bytes.length);
+  const text = utf8Decode(bytes, start, bytes.length);
+  // GBK/ANSI payloads decode into dense replacement characters; drop the
+  // file instead of showing mojibake (a few stray corrupt chars — below the
+  // minimum count or ratio — are kept, matching the previous lenient shape).
+  if (untrustedDecoding(text)) return '';
+  return text;
 }
 
 const SIDECAR_CACHE_LIMIT = 200;
@@ -661,7 +810,11 @@ export function createLyricEngine(
           Math.min(LYRIC_PERSIST_BUDGET_MS, remaining),
         );
       } catch (error) {
-        // The lyric still plays; the next run simply fetches again.
+        // The lyric still plays; the next run simply fetches again. A
+        // rejected persist (oversized value, host Busy during a backup) must
+        // not stay invisible: without an index entry the record can never be
+        // cleared later, so surface it at warn level.
+        console.warn('webdav-music: 歌词持久化写入未完成', error);
       }
       return document;
     };

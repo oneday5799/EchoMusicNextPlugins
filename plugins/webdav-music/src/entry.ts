@@ -13,7 +13,7 @@ import type {
   QueueTrack,
 } from 'echo:plugin-sdk';
 import { cancelOperationAfter, raceTimeout } from './async.ts';
-import { asArrayBuffer, bytesToBase64, coerceJsonArray } from './codec.ts';
+import { asArrayBuffer, bytesToBase64 } from './codec.ts';
 import {
   activeLibrary,
   findLibrary,
@@ -52,7 +52,16 @@ import {
   resetRangeSupportMemo,
   type WebdavEndpoint,
 } from './webdav.ts';
-import { clearLyricCache, createLyricEngine, clearLyricStore, type LyricEngine } from './lyric.ts';
+import {
+  clearLyricCache,
+  createIdIndexIo,
+  createLyricEngine,
+  clearLyricStore,
+  readIdIndex,
+  removeIdIndex,
+  writeIdIndex,
+  type LyricEngine,
+} from './lyric.ts';
 import { coverDataUrl, type AudioTags } from './tags.ts';
 import {
   clearFlatCache,
@@ -121,6 +130,60 @@ let flatSongs = new Map<string, SongInit[]>();
  * usable but incomplete, and pages surface the fact. */
 let truncatedIds = new Set<string>();
 let dirCovers = new Map<string, string>();
+/** Folder-cover cache bounds (G-3): values are full base64 data URLs, and an
+ * unbounded map kept every browsed folder's art alive for the session.
+ * Insertion order doubles as LRU order; the char counter tracks volume. */
+const DIR_COVER_MAX_ENTRIES = 64;
+const DIR_COVER_MAX_CHARS = 32 * 1024 * 1024;
+let dirCoverChars = 0;
+
+function setDirCover(key: string, cover: string): void {
+  const previous = dirCovers.get(key);
+  if (previous !== undefined) {
+    dirCovers.delete(key);
+    dirCoverChars -= previous.length;
+  }
+  dirCovers.set(key, cover);
+  dirCoverChars += cover.length;
+  while (
+    dirCovers.size > DIR_COVER_MAX_ENTRIES ||
+    (dirCoverChars > DIR_COVER_MAX_CHARS && dirCovers.size > 1)
+  ) {
+    const oldest = dirCovers.keys().next();
+    if (oldest.done) break;
+    const evicted = dirCovers.get(oldest.value);
+    dirCovers.delete(oldest.value);
+    if (evicted !== undefined) dirCoverChars -= evicted.length;
+  }
+}
+
+function takeDirCover(key: string): string {
+  const cover = dirCovers.get(key) ?? '';
+  if (cover) {
+    // LRU touch: re-insert so recently used folder art survives eviction.
+    dirCovers.delete(key);
+    dirCovers.set(key, cover);
+  }
+  return cover;
+}
+
+function dropDirCovers(prefix?: string): void {
+  if (!prefix) {
+    dirCovers.clear();
+    dirCoverChars = 0;
+    return;
+  }
+  for (const key of [...dirCovers.keys()]) {
+    if (key.slice(0, prefix.length) !== prefix) continue;
+    const value = dirCovers.get(key);
+    if (value !== undefined) dirCoverChars -= value.length;
+    dirCovers.delete(key);
+  }
+}
+
+/** Embedded fields a scan keeps resident for the post-walk merge; coverData
+ * is consumed inline during the walk (G-3), never stored here. */
+type ScanTagFields = Pick<AudioTags, 'title' | 'artist' | 'album' | 'durationMs'>;
 let scanJob: ScanJob | null = null;
 let scanEpoch = 0;
 let settingsRevision = 0;
@@ -264,7 +327,7 @@ async function readPersistedEnrichment(
 }
 
 /** Fire-and-forget persistence for play-time enrichments. */
-function queuePersistEnrichment(
+export function queuePersistEnrichment(
   ctx: EchoPluginContext,
   songId: string,
   enrichment: TrackEnrichment,
@@ -286,26 +349,33 @@ function queuePersistEnrichment(
       ),
     );
     if (!current()) return;
-    const indexValue = (await awaitOperation(ctx.io.readValue(ENRICH_INDEX_KEY))) as JsonValue;
-    if (!current()) return;
+    // The id index is chunked (lyric.ts): a single-value array of the full
+    // id list would exceed the host's 1 MiB KV ceiling around 24,965 ids.
+    const io = createIdIndexIo(ctx);
     const index: string[] = [];
     const seen: { [songId: string]: boolean } = {};
-    for (const item of coerceJsonArray(indexValue)) {
-      if (typeof item === 'string' && item && !seen[item]) {
+    for (const item of await readIdIndex(io, ENRICH_INDEX_KEY)) {
+      if (item && !seen[item]) {
         seen[item] = true;
         index.push(item);
       }
     }
     if (!seen[songId]) index.push(songId);
     if (!current()) return;
-    await awaitOperation(ctx.io.writeValue(ENRICH_INDEX_KEY, index));
+    await writeIdIndex(io, ENRICH_INDEX_KEY, index);
   })
     .then(() => {
       // The page holds rows whose earlier lookup missed this entry; publish
       // the landed id so it re-requests instead of waiting for a rescan.
       if (current()) notifyEnrichmentPersisted(songId);
     })
-    .catch(() => undefined);
+    .catch((error) => {
+      // A rejected write (host 1 MiB wall, Busy during a backup snapshot)
+      // used to be swallowed here, silently freezing the enrichment store:
+      // covers/lyrics would never reach the persisted records again. Keep
+      // the play alive, but log the failure at warn level.
+      console.warn('webdav-music: 富化记录持久化失败，封面/歌词缓存可能不再更新', error);
+    });
 }
 
 /** Removes stored enrichment; an optional library id limits removal. */
@@ -314,11 +384,8 @@ async function clearEnrichStore(ctx: EchoPluginContext, libraryId?: string): Pro
   return queueEnrichStoreTask(async () => {
     let count = 0;
     try {
-      const indexValue = (await awaitOperation(ctx.io.readValue(ENRICH_INDEX_KEY))) as JsonValue;
-      const ids: string[] = [];
-      for (const item of coerceJsonArray(indexValue)) {
-        if (typeof item === 'string' && item) ids.push(item);
-      }
+      const io = createIdIndexIo(ctx);
+      const ids = await readIdIndex(io, ENRICH_INDEX_KEY);
       if (!libraryId) {
         for (const id of ids) {
           try {
@@ -328,7 +395,7 @@ async function clearEnrichStore(ctx: EchoPluginContext, libraryId?: string): Pro
             // Best-effort.
           }
         }
-        await awaitOperation(ctx.io.removeValue(ENRICH_INDEX_KEY));
+        await removeIdIndex(io, ENRICH_INDEX_KEY);
         return count;
       }
       const retained: string[] = [];
@@ -354,10 +421,12 @@ async function clearEnrichStore(ctx: EchoPluginContext, libraryId?: string): Pro
           // Best-effort; don't leave a known removed id in the index.
         }
       }
-      if (retained.length > 0) await awaitOperation(ctx.io.writeValue(ENRICH_INDEX_KEY, retained));
-      else await awaitOperation(ctx.io.removeValue(ENRICH_INDEX_KEY));
+      if (retained.length > 0) await writeIdIndex(io, ENRICH_INDEX_KEY, retained);
+      else await removeIdIndex(io, ENRICH_INDEX_KEY);
     } catch (error) {
-      // No index: nothing persisted.
+      // No readable index: nothing persisted that we could enumerate. Warn
+      // instead of silently reporting a clean store.
+      console.warn('webdav-music: 富化缓存清理未完成', error);
     }
     return count;
   });
@@ -618,10 +687,10 @@ async function browseLoad(args: Record<string, JsonValue>): Promise<JsonValue> {
   dirs.sort(compareByTitle);
   files.sort(compareByTitle);
   const coverKey = dirCoverKey(library.id, directory);
-  let cover = dirCovers.get(coverKey) ?? '';
+  let cover = takeDirCover(coverKey);
   if (!cover && coverCandidates.length > 0) {
     cover = await fetchCoverDataUrl(ctx, endpoint, coverCandidates);
-    if (cover) dirCovers.set(coverKey, cover);
+    if (cover) setDirCover(coverKey, cover);
   }
   return { libraryId: library.id, path: directory, root: endpoint.rootPath, dirs, files, cover };
 }
@@ -751,7 +820,11 @@ async function runScanJob(
   };
   let truncated = false;
   let skippedDirs = 0;
-  const scanTagsByPath = new Map<string, AudioTags>();
+  // Only the merge-relevant fields stay resident for the walk. The full
+  // AudioTags (coverData up to hundreds of KiB each) used to be kept for
+  // every scanned song until the collect finished — a 20k library pinned
+  // gigabytes that way. Covers are consumed inline below instead.
+  const scanTagsByPath = new Map<string, ScanTagFields>();
   try {
     const songs = await collectSongsUnder(
       ctx,
@@ -775,8 +848,47 @@ async function runScanJob(
               job.inflight = operation;
             },
           );
-          if (tags) scanTagsByPath.set(path, tags);
-          return tags && tags.durationMs > 0 ? tags.durationMs : 0;
+          if (!tags) return 0;
+          scanTagsByPath.set(path, {
+            title: tags.title,
+            artist: tags.artist,
+            album: tags.album,
+            durationMs: tags.durationMs,
+          });
+          // Persist scan-time embedded metadata inline when no play-time
+          // Kugou/embedded record already exists; never overwrite richer
+          // persisted enrichment. The fallback song is reconstructed from the
+          // path alone — songFromEntry derives title/artist/album from
+          // (library, path, basename), so it matches the post-collect object
+          // the old deferred loop used.
+          const cover = tags.coverData ? coverDataUrl(tags) : '';
+          const hasMetadata =
+            !!tags.title || !!tags.artist || !!tags.album || !!tags.durationMs || !!cover;
+          if (hasMetadata && scanCurrent() && !job.aborted) {
+            const song = songFromEntry({
+              libraryId: library.id,
+              path,
+              name: baseName(path),
+              size: 0,
+            });
+            if (!(await hasPersistedEnrichment(ctx, song.id)) && scanCurrent() && !job.aborted) {
+              queuePersistEnrichment(
+                ctx,
+                song.id,
+                {
+                  title: tags.title || song.title,
+                  artist: tags.artist || song.artist,
+                  album: tags.album || song.album,
+                  cover,
+                  durationMs: tags.durationMs > 0 ? Math.round(tags.durationMs) : song.durationMs,
+                },
+                'embedded',
+                library.id,
+                path,
+              );
+            }
+          }
+          return tags.durationMs > 0 ? tags.durationMs : 0;
         },
         onTruncated: () => {
           truncated = true;
@@ -796,9 +908,9 @@ async function runScanJob(
       },
     );
     if (!scanCurrent()) throw new FlatScanAborted(songs);
-    // Real embedded metadata wins over filename-derived values; cover and
-    // complete playback enrichment are persisted only when no existing Kugou
-    // or embedded record should take precedence.
+    // Real embedded metadata wins over filename-derived values. (Persistence
+    // of covers/enrichment now happens inline in readDuration; the map holds
+    // only the small merge fields.)
     for (const song of songs) {
       const tags = scanTagsByPath.get(song.path);
       if (!tags) continue;
@@ -811,32 +923,6 @@ async function runScanJob(
     // problem, not an empty library — report it as a failure.
     if (songs.length === 0 && skippedDirs > 0) {
       throw new Error(`无法读取服务器目录（${skippedDirs} 个目录失败），请检查地址、账号或权限`);
-    }
-    // Persist scan-time embedded metadata when no play-time Kugou/embedded
-    // record already exists; never overwrite richer persisted enrichment.
-    for (const song of songs) {
-      const tags = scanTagsByPath.get(song.path);
-      if (!tags) continue;
-      const cover = tags.coverData ? coverDataUrl(tags) : '';
-      const hasMetadata =
-        !!tags.title || !!tags.artist || !!tags.album || !!tags.durationMs || !!cover;
-      if (!hasMetadata) continue;
-      if (await hasPersistedEnrichment(ctx, song.id)) continue;
-      if (!scanCurrent()) return;
-      queuePersistEnrichment(
-        ctx,
-        song.id,
-        {
-          title: tags.title || song.title,
-          artist: tags.artist || song.artist,
-          album: tags.album || song.album,
-          cover,
-          durationMs: tags.durationMs > 0 ? Math.round(tags.durationMs) : song.durationMs,
-        },
-        'embedded',
-        library.id,
-        song.path,
-      );
     }
     if (!scanCurrent()) return;
     // A failed cache write must not fail the scan itself: the in-memory list
@@ -1102,14 +1188,11 @@ async function flatClear(args: Record<string, JsonValue>): Promise<JsonValue> {
   if (requested) {
     flatSongs.delete(requested);
     truncatedIds.delete(requested);
-    const prefix = `${requested}\n`;
-    for (const key of [...dirCovers.keys()]) {
-      if (key.slice(0, prefix.length) === prefix) dirCovers.delete(key);
-    }
+    dropDirCovers(`${requested}\n`);
   } else {
     flatSongs.clear();
     truncatedIds.clear();
-    dirCovers.clear();
+    dropDirCovers();
   }
   lastFlatScan = null;
   let flats = 0;
@@ -1275,8 +1358,111 @@ async function hostQueueMode(ctx: EchoPluginContext): Promise<'context' | 'singl
   }
 }
 
+// Host wall (EchoPluginPlaylist.cpp): a single replace/append call carrying
+// more than 10000 tracks, or whose JSON payload exceeds 4 MiB, is rejected
+// whole — the queue keeps nothing. Large views must be split: the first call
+// is the replace (it owns the play position), the remainder is appended.
+const PLAYLIST_MAX_TRACKS_PER_CALL = 10000;
+/** Working budget for one call's serialized track payload. */
+const PLAYLIST_JSON_BUDGET_BYTES = 3_500_000;
+/** Absolute ceiling we never let a chunk cross, even to keep the play index
+ * inside the first chunk (the host wall is 4 MiB = 4194304 bytes). */
+const PLAYLIST_JSON_HARD_BYTES = 4_000_000;
+
+/** UTF-8 byte length of a string, without allocating an encoder per call. */
+function utf8LengthOf(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function trackPayloadBytes(track: QueueTrack): number {
+  // The host serializes the batch as a JSON array; +1 approximates the comma
+  // separating this track from the next. CJK titles/paths cost 3 bytes per
+  // char, which is why the JS string length alone is not a safe estimate.
+  return utf8LengthOf(JSON.stringify(track)) + 1;
+}
+
+/**
+ * Split a track list into per-call batches. keepFirstThrough is the index
+ * that must stay in the first batch when possible (the track to start
+ * playing); a byte-budget split is deferred until past it, but never beyond
+ * the hard wall — a chunk that the host would reject whole is worse than a
+ * clamped play index.
+ */
+function chunkQueueTracks(tracks: QueueTrack[], keepFirstThrough: number): QueueTrack[][] {
+  const chunks: QueueTrack[][] = [];
+  let current: QueueTrack[] = [];
+  let currentBytes = 0;
+  for (let i = 0; i < tracks.length; i += 1) {
+    const bytes = trackPayloadBytes(tracks[i]);
+    const overCount = current.length >= PLAYLIST_MAX_TRACKS_PER_CALL;
+    const overBytes = currentBytes + bytes > PLAYLIST_JSON_BUDGET_BYTES;
+    const overHard = currentBytes + bytes > PLAYLIST_JSON_HARD_BYTES;
+    if (current.length > 0 && (overCount || overHard || (overBytes && i > keepFirstThrough))) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(tracks[i]);
+    currentBytes += bytes;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+function activeQueueKey(ctx: EchoPluginContext, fallback: string): string {
+  for (const queue of ctx.playlist.snapshot) {
+    if (queue.active) return queue.key;
+  }
+  return fallback;
+}
+
+/**
+ * Replace the queue with a possibly oversized track list: the first host
+ * batch keeps the play index (clamped to the batch), later batches append.
+ * For lists that fit one batch this issues exactly the same call as before.
+ * Returns the index the host actually starts playing within the first batch.
+ */
+async function replaceQueueInChunks(
+  ctx: EchoPluginContext,
+  key: string,
+  title: string,
+  tracks: QueueTrack[],
+  startIndex: number,
+): Promise<number> {
+  const chunks = chunkQueueTracks(tracks, startIndex);
+  const first = chunks[0];
+  const index = Math.min(Math.max(startIndex, 0), Math.max(first.length - 1, 0));
+  await awaitOperation(ctx.playlist.replace(key, title, first, index));
+  if (chunks.length > 1) {
+    const appendKey = activeQueueKey(ctx, key);
+    for (let i = 1; i < chunks.length; i += 1) {
+      await awaitOperation(ctx.playlist.append(appendKey, chunks[i], 'last'));
+    }
+  }
+  return index;
+}
+
 async function appendTracks(tracks: QueueTrack[], placement: 'next' | 'last'): Promise<JsonValue> {
   const ctx = requireContext();
+  // No play position to protect here, so every budget breach splits.
+  const chunks = chunkQueueTracks(tracks, -1);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const snapshot = ctx.playlist.snapshot;
     let target: { key: string; title: string } | null = null;
@@ -1287,17 +1473,51 @@ async function appendTracks(tracks: QueueTrack[], placement: 'next' | 'last'): P
       }
     }
     if (!target) {
-      await awaitOperation(ctx.playlist.replace('browse', 'WebDAV 音乐', tracks, 0));
+      await replaceQueueInChunks(ctx, 'browse', 'WebDAV 音乐', tracks, 0);
       return { ok: true, count: tracks.length, started: true };
     }
     try {
-      await awaitOperation(ctx.playlist.append(target.key, tracks, placement));
+      if (placement === 'next') {
+        // Each batch is inserted directly after the current track, so the
+        // batches go in reverse to keep the list order intact.
+        for (let i = chunks.length - 1; i >= 0; i -= 1) {
+          await awaitOperation(ctx.playlist.append(target.key, chunks[i], 'next'));
+        }
+      } else {
+        for (const chunk of chunks) {
+          await awaitOperation(ctx.playlist.append(target.key, chunk, 'last'));
+        }
+      }
       return { ok: true, count: tracks.length, queue: target.title };
     } catch (error) {
       if (attempt === 1) throw error;
     }
   }
   return { ok: false, message: '队列已变化，请重试' };
+}
+
+// A folder play walks the server before queueing and can hang on a wedged
+// PROPFIND. flat.abort used to only reach the background scan, so during a
+// folder play it answered { ok: false } and the collect ran to completion.
+// The slot lets flat.abort / a superseding play / deactivate interrupt it.
+interface FolderPlayJob {
+  aborted: boolean;
+  inflight: { cancel(): void } | null;
+}
+let folderPlayJob: FolderPlayJob | null = null;
+
+function requestFolderPlayAbort(): void {
+  const job = folderPlayJob;
+  if (!job) return;
+  job.aborted = true;
+  const operation = job.inflight;
+  if (operation) {
+    try {
+      operation.cancel();
+    } catch (error) {
+      // cancel() is best-effort; shouldAbort still stops the walk.
+    }
+  }
 }
 
 async function playCommand(args: Record<string, JsonValue>): Promise<JsonValue> {
@@ -1341,15 +1561,37 @@ async function playCommand(args: Record<string, JsonValue>): Promise<JsonValue> 
       if (startIndex >= songs.length) startIndex = 0;
     } else if (directory) {
       const endpoint = endpointOf(library);
-      const collected = await collectSongsUnder(
-        ctx,
-        endpoint,
-        library.id,
-        normalizeDir(directory),
-        {
+      // A second folder play supersedes the first: the page shows one
+      // collection at a time and two replaces would race for the queue.
+      requestFolderPlayAbort();
+      const job: FolderPlayJob = { aborted: false, inflight: null };
+      folderPlayJob = job;
+      let collected: SongInit[] = [];
+      let collectAborted = false;
+      let stillOwner = true;
+      try {
+        collected = await collectSongsUnder(ctx, endpoint, library.id, normalizeDir(directory), {
           cap: DIR_COLLECT_CAP,
-        },
-      );
+          shouldAbort: () => job.aborted || context !== ctx,
+          onOperation: (operation) => {
+            job.inflight = operation;
+          },
+        });
+      } catch (error) {
+        if (error instanceof FlatScanAborted) {
+          collectAborted = true;
+          collected = error.partial;
+        } else {
+          throw error;
+        }
+      } finally {
+        stillOwner = folderPlayJob === job;
+        if (stillOwner) folderPlayJob = null;
+      }
+      if (!stillOwner) return { error: 'aborted', message: '播放收集已取消' };
+      if (collectAborted && collected.length === 0) {
+        return { error: 'aborted', message: '播放收集已取消' };
+      }
       for (const song of collected) songs.push(song);
       startIndex = Math.max(0, Math.floor(argNumber(args, 'index', 0)));
       if (startIndex >= songs.length) startIndex = 0;
@@ -1383,8 +1625,10 @@ async function playCommand(args: Record<string, JsonValue>): Promise<JsonValue> 
     const enrichment = await enrichSong(ctx, library, songs[firstIndex]);
     const extras = extrasFor(enrichment);
     if (extras) tracks[chosenIndex] = buildQueueTrack(songs[firstIndex], extras);
-    await awaitOperation(ctx.playlist.replace('browse', queueTitle, tracks, chosenIndex));
-    return { ok: true, count: tracks.length, index: chosenIndex };
+    // Views beyond one host batch are split (replace + appends) instead of
+    // being rejected whole; the play index is clamped to the first batch.
+    const startedIndex = await replaceQueueInChunks(ctx, 'browse', queueTitle, tracks, chosenIndex);
+    return { ok: true, count: tracks.length, index: startedIndex };
   }
   const tracks = songs.map((song) => buildQueueTrack(song, album ? { album } : null));
   if (tracks.length === 1) {
@@ -1470,10 +1714,20 @@ async function purgeRemovedLibraries(
   }
   if (next.libraries.length === 0 && previous.libraries.length > 0) {
     // Full reset: no library can address the persisted enrichment records or
-    // online lyrics anymore, so drop them instead of leaving orphans.
-    await clearEnrichStore(ctx);
+    // online lyrics anymore, so drop them instead of leaving orphans. The
+    // libraries are already removed from disk, so clear failures here must
+    // not fail the save (same best-effort rule as persistSettings).
+    try {
+      await clearEnrichStore(ctx);
+    } catch (error) {
+      console.warn('webdav-music: 富化缓存清理未完成', error);
+    }
     if (lyricEngine) lyricEngine.invalidate();
-    await clearLyricStore(ctx);
+    try {
+      await clearLyricStore(ctx);
+    } catch (error) {
+      console.warn('webdav-music: 歌词缓存清理未完成', error);
+    }
   }
 }
 
@@ -1511,14 +1765,23 @@ async function persistSettings(next: WebdavSettings, previous: WebdavSettings): 
     lyricEngine?.invalidate();
   }
   if (invalidated) {
-    await clearEnrichStore(ctx);
-  }
-  if (invalidated) {
-    await clearLyricStore(ctx);
+    // Invalidate-on-save is best-effort: the settings write above already
+    // succeeded, so a Busy host (backup snapshot) rejecting a clear must not
+    // make saveSettings report a failure for work that is already durable.
+    try {
+      await clearEnrichStore(ctx);
+    } catch (error) {
+      console.warn('webdav-music: 富化缓存清理未完成', error);
+    }
+    try {
+      await clearLyricStore(ctx);
+    } catch (error) {
+      console.warn('webdav-music: 歌词缓存清理未完成', error);
+    }
   }
   if (scanInvalidated) {
     flatSongs.clear();
-    dirCovers.clear();
+    dropDirCovers();
     truncatedIds.clear();
     const ids = new Set<string>();
     for (const library of previous.libraries) ids.add(library.id);
@@ -1663,9 +1926,17 @@ export async function activate(ctx: EchoPluginContext): Promise<void> {
   ctx.registerCommand('flat.locate', (commandArgs) => flatLocate(commandArgs));
   ctx.registerCommand('flat.covers', (commandArgs) => flatCovers(commandArgs));
   ctx.registerCommand('flat.abort', () => {
-    if (!scanJob) return { ok: false };
-    requestScanAbort(scanJob);
-    return { ok: true };
+    if (scanJob) {
+      requestScanAbort(scanJob);
+      return { ok: true };
+    }
+    if (folderPlayJob) {
+      // Folder plays collect over the network before queueing; without this
+      // the abort button did nothing while a collection was in flight.
+      requestFolderPlayAbort();
+      return { ok: true };
+    }
+    return { ok: false };
   });
   ctx.registerCommand('play', (commandArgs) => playCommand(commandArgs));
 
@@ -1710,6 +1981,12 @@ export async function deactivate(): Promise<void> {
     }
     scanJob = null;
   }
+  if (folderPlayJob) {
+    // A folder play mid-PROPFIND must not keep a host operation alive past
+    // deactivation; the collect sees context === null and stops.
+    requestFolderPlayAbort();
+    folderPlayJob = null;
+  }
   for (const registration of registrations.splice(0, registrations.length)) {
     try {
       registration.dispose();
@@ -1729,6 +2006,7 @@ export async function deactivate(): Promise<void> {
   flatSongs = new Map();
   truncatedIds = new Set();
   dirCovers = new Map();
+  dirCoverChars = 0;
   lastFlatScan = null;
   pendingCoveredIds = [];
   context = null;

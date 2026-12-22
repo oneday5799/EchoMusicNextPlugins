@@ -367,7 +367,6 @@ ColumnLayout {
                         text: "设为当前"
                         size: EchoControlSize.Small
                         colors: Theme.floating
-                        foreground: Theme.floating.text
                         onClicked: settingsRoot.updateDraft({
                             activeLibraryId: libraryGroup.modelData
                         })
@@ -499,7 +498,6 @@ ColumnLayout {
                 glyph: "plus"
                 glyphSize: 12
                 colors: Theme.floating
-                foreground: Theme.floating.text
                 onClicked: settingsRoot.addLibrary()
             }
         }
