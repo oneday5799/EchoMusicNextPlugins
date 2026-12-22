@@ -11,7 +11,7 @@
   "kind": "qml-js",
   "entry": "entry.mjs",
   "requires": {
-    "hostVersion": ">=0.1.16",
+    "hostVersion": ">=0.1.17",
     "sdkVersion": ">=1.0.0 <2.0.0",
     "features": [
       "lifecycle",
@@ -21,6 +21,7 @@
       "net.request",
       "kugou.api",
       "playback.queues",
+      "playback.controls",
       "ui.sidebar",
       "ui.pages",
       "ui.settings",

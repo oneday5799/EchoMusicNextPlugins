@@ -19,6 +19,7 @@ const EXPECTED_FEATURES = [
   'net.request',
   'kugou.api',
   'playback.queues',
+  'playback.controls',
   'ui.sidebar',
   'ui.pages',
   'ui.settings',
@@ -41,7 +42,7 @@ test('manifest pins the plan-bound values exactly', () => {
   assert.equal(MANIFEST.icon, 'icon.svg');
   assert.equal(MANIFEST.kind, 'qml-js');
   assert.equal(MANIFEST.entry, 'entry.mjs');
-  assert.equal(MANIFEST.requires.hostVersion, '>=0.1.16');
+  assert.equal(MANIFEST.requires.hostVersion, '>=0.1.17');
   assert.equal(MANIFEST.requires.sdkVersion, '>=1.0.0 <2.0.0');
   // 未发布版本不得带 distribution（AGENTS.md）
   assert.equal(MANIFEST.distribution, undefined);
@@ -996,6 +997,40 @@ test('toCandidate flattens a kugou song row', () => {
   assert.equal(toCandidate({ hash: 'not-a-hash', title: 'x', artists: [] }, 'x'), null);
 });
 
+test('toCandidate keeps the album pair from the kugou DTO', () => {
+  const ok = toCandidate(
+    {
+      hash: 'A1B2C3D4E5F60718293A4B5C6D7E8F90',
+      title: '海阔天空',
+      artists: [{ name: 'Beyond' }],
+      album_id: '  72771  ',
+      album_title: ' Surprise ',
+      cover_url: 'https://img/1.jpg',
+      duration_ms: 326000,
+    },
+    'Beyond',
+  );
+  assert.equal(ok.album, 'Surprise');
+  assert.equal(ok.albumId, '72771');
+  // 显式 null 与非字符串都必须落到空串，不能变成字符串 'null'
+  const nul = toCandidate(
+    { hash: 'b'.repeat(32), title: 'x', album_title: null, album_id: null },
+    '',
+  );
+  assert.equal(nul.album, '');
+  assert.equal(nul.albumId, '');
+  const junk = toCandidate({ hash: 'b'.repeat(32), title: 'x', album_title: 7, album_id: {} }, '');
+  assert.equal(junk.album, '');
+  assert.equal(junk.albumId, '');
+  // 长度闸：专辑名压到 1024、id 压到 64（宿主白名单同口径）
+  const long = toCandidate(
+    { hash: 'b'.repeat(32), title: 'x', album_title: 'z'.repeat(2000), album_id: 'q'.repeat(200) },
+    '',
+  );
+  assert.equal(long.album.length, 1024);
+  assert.equal(long.albumId.length, 64);
+});
+
 test('collectCandidates resolves artists then pulls hot songs', async () => {
   const { ctx, calls } = hostKugou((method, args) => {
     if (method === 'search' && args.kind === 'artist') {
@@ -1355,7 +1390,392 @@ test(
   },
 );
 
-import { enqueue, queueTitleFor, toQueueTrack } from '../plugins/ai-picks/src/queue.ts';
+import {
+  DEFAULT_VIEW,
+  aggregateArtists,
+  applyView,
+  durationText,
+  matches,
+  mergeView,
+  projectRows,
+  publicRow,
+  summarize,
+  totalDurationText,
+  viewProblem,
+} from '../plugins/ai-picks/src/view.ts';
+
+const cand = (over) =>
+  Object.assign(
+    {
+      hash: 'a'.repeat(32),
+      title: 'T',
+      artist: 'A',
+      cover: '',
+      album: '',
+      albumId: '',
+      durationMs: 0,
+      language: '',
+      artistHint: 'A',
+    },
+    over,
+  );
+
+test('projectRows emits the host SongRow shape and keeps the original index', () => {
+  const rows = projectRows([
+    cand({
+      hash: 'B'.repeat(32),
+      title: '海阔天空',
+      artist: 'Beyond / 刘德华',
+      album: ' Surprise ',
+      albumId: '72771',
+      cover: 'https://c/1.jpg',
+      durationMs: 326000,
+    }),
+    cand({ hash: 'c'.repeat(32), title: 'T2', durationMs: 75000 }),
+  ]);
+  assert.equal(rows.length, 2);
+  const first = rows[0];
+  assert.deepEqual(
+    Object.keys(first).sort(),
+    [
+      'albumId',
+      'albumText',
+      'artistLinks',
+      'coverUrl',
+      'durationMs',
+      'durationText',
+      'extraText',
+      'index',
+      'original',
+      'privilegeTags',
+      'qualityLabel',
+      'resourceId',
+      'title',
+      'artistText',
+    ].sort(),
+    '视图层的行多带一个 durationMs 供排序，发布时由 publicRow 剥掉',
+  );
+  assert.equal(first.index, 0, 'index 必须是候选原序号，不是可见位置');
+  assert.equal(first.resourceId, 'kugou:' + 'b'.repeat(32), 'resourceId 与入队 id 同形且小写');
+  assert.equal(first.title, '海阔天空');
+  assert.equal(first.artistText, 'Beyond / 刘德华');
+  assert.equal(first.albumText, 'Surprise');
+  assert.equal(first.durationText, '5:26');
+  assert.deepEqual(
+    first.artistLinks,
+    [{ name: 'Beyond / 刘德华', id: '' }],
+    '缺 id 会让宿主 EchoArtistLinks 每次重评估抛错',
+  );
+  assert.equal(first.original, false);
+  assert.deepEqual(first.privilegeTags, []);
+  assert.equal(first.qualityLabel, '', '不显示语种标签，也不许编质量标');
+});
+
+test('projectRows truncates every text field to the payload budget', () => {
+  const rows = projectRows([
+    cand({
+      hash: 'f'.repeat(100),
+      title: 'x'.repeat(400),
+      artist: 'a'.repeat(300),
+      album: 'b'.repeat(400),
+      cover: 'https://c/' + 'z'.repeat(4000),
+    }),
+  ]);
+  assert.equal(rows[0].title.length, 160);
+  assert.equal(rows[0].artistText.length, 80);
+  assert.equal(rows[0].albumText.length, 120);
+  assert.equal(
+    rows[0].coverUrl.length,
+    512,
+    '封面留 512：签名串被截会出坏链接，又必须给 setState 的 1 MiB 留余量',
+  );
+  assert.equal(
+    rows[0].resourceId,
+    'kugou:' + 'f'.repeat(64),
+    'hash 钳到 64 再小写，与 queue.ts 的 clip(hash,64).toLowerCase() 同形，Task 6 定位当前播放行才不分叉',
+  );
+});
+
+test('publicRow drops the sort-only durationMs and matches folds case across three columns', () => {
+  const row = projectRows([cand({ album: 'Del Action', durationMs: 326000 })])[0];
+  const box = publicRow(row);
+  assert.equal(Object.keys(box).length, 13);
+  assert.equal('durationMs' in box, false, '载荷里多一个键就多一处能被宿主挑毛病的地方');
+  assert.equal(box.durationText, '5:26');
+  assert.equal(matches(row, ''), true, '空查询不过滤');
+  assert.equal(matches(row, 'del'), true);
+  assert.equal(matches(row, 'DEL'), true);
+  assert.equal(matches(row, '  del  '), true, '两侧空白要吃掉');
+  assert.equal(matches(row, '不存在'), false);
+  assert.deepEqual(box.artistLinks, row.artistLinks, '浅拷贝不改内容');
+  assert.notEqual(box.artistLinks, row.artistLinks, '发布载荷不得与 allRows 共享 artistLinks 引用');
+  assert.notEqual(
+    box.privilegeTags,
+    row.privilegeTags,
+    '发布载荷不得与 allRows 共享 privilegeTags 引用',
+  );
+});
+
+test('applyView returns the same row objects so the page can compare identity cheaply', () => {
+  const rows = projectRows([cand({ hash: 'a'.repeat(32) }), cand({ hash: 'b'.repeat(32) })]);
+  const got = applyView(rows, DEFAULT_VIEW);
+  assert.equal(got[0] === rows[0], true);
+  assert.equal(got.length, 2);
+  assert.notEqual(rows, got, '排序结果是新数组，不许原地改调用方的顺序');
+});
+
+test('durationText and totalDurationText cover the boundary formats', () => {
+  assert.equal(durationText(0), '0:00');
+  assert.equal(durationText(-5), '0:00');
+  assert.equal(durationText(NaN), '0:00');
+  assert.equal(durationText(75000), '1:15');
+  assert.equal(durationText(3600000 + 61000), '61:01', '行内不折算小时，与宿主 m:ss 同口径');
+  assert.equal(totalDurationText(0), '0 秒');
+  assert.equal(totalDurationText(45000), '45 秒');
+  assert.equal(totalDurationText(326000), '5 分 26 秒');
+  assert.equal(totalDurationText(3600000), '1 小时 0 分');
+  assert.equal(
+    totalDurationText(3600000 + 45000),
+    '1 小时 0 分',
+    '小时位丢秒，与本地音乐的头部统计同口径',
+  );
+});
+
+test('applyView filters by title, artist and album case-folded and sorts each column', () => {
+  const rows = projectRows([
+    cand({
+      hash: 'a'.repeat(32),
+      title: '光辉岁月',
+      artist: 'Beyond',
+      album: '命运派对',
+      durationMs: 300000,
+    }),
+    cand({
+      hash: 'b'.repeat(32),
+      title: '海阔天空',
+      artist: 'Beyond',
+      album: 'Del Action',
+      durationMs: 326000,
+    }),
+    cand({
+      hash: 'c'.repeat(32),
+      title: '青花瓷',
+      artist: '周杰伦',
+      album: '我很念旧',
+      durationMs: 220000,
+    }),
+  ]);
+  assert.deepEqual(
+    applyView(rows, Object.assign({}, DEFAULT_VIEW, { query: '' })).map((r) => r.index),
+    [0, 1, 2],
+  );
+  assert.deepEqual(
+    applyView(rows, Object.assign({}, DEFAULT_VIEW, { query: 'BEYOND' })).map((r) => r.index),
+    [0, 1],
+    '歌手命中',
+  );
+  assert.deepEqual(
+    applyView(rows, Object.assign({}, DEFAULT_VIEW, { query: 'del' })).map((r) => r.index),
+    [1],
+    '专辑命中',
+  );
+  assert.deepEqual(
+    applyView(rows, Object.assign({}, DEFAULT_VIEW, { query: '不存在' })),
+    [],
+    '空结果就是空数组，页面自己出空态',
+  );
+  const byDuration = applyView(
+    rows,
+    Object.assign({}, DEFAULT_VIEW, { sortField: 5, sortDirection: 1 }),
+  );
+  assert.deepEqual(
+    byDuration.map((r) => r.index),
+    [2, 0, 1],
+    '时长按数值比，不是字符串比',
+  );
+  const desc = applyView(rows, Object.assign({}, DEFAULT_VIEW, { sortField: 5, sortDirection: 2 }));
+  assert.deepEqual(
+    desc.map((r) => r.index),
+    [1, 0, 2],
+  );
+  const byIndex = applyView(
+    rows,
+    Object.assign({}, DEFAULT_VIEW, { sortField: 1, sortDirection: 2 }),
+  );
+  assert.deepEqual(
+    byIndex.map((r) => r.index),
+    [2, 1, 0],
+  );
+  assert.deepEqual(
+    rows.map((r) => r.index),
+    [0, 1, 2],
+    'applyView 不许改调用方的数组',
+  );
+});
+
+test('applyView sorts duration numerically across the 9/10-minute digit boundary', () => {
+  // 上面那簇夹具 300000/326000/220000 全在个位数分钟档，'5:00'/'5:26'/'3:40' 的字典序与数值序同序,
+  // 杀不死「按 durationText 字符串排序」的变异。这里跨 9/10 分钟位：'9:00' > '10:00' 字典序必翻反。
+  const rows = projectRows([
+    cand({ hash: 'a'.repeat(32), title: 'Nine', durationMs: 540000 }),
+    cand({ hash: 'b'.repeat(32), title: 'Ten', durationMs: 600000 }),
+  ]);
+  assert.equal(rows[0].durationText, '9:00');
+  assert.equal(rows[1].durationText, '10:00');
+  assert.deepEqual(
+    applyView(rows, Object.assign({}, DEFAULT_VIEW, { sortField: 5, sortDirection: 1 })).map(
+      (r) => r.index,
+    ),
+    [0, 1],
+    '540000 必须排在 600000 前：字符串序会把 10:00 排到 9:00 前面',
+  );
+  assert.deepEqual(
+    applyView(rows, Object.assign({}, DEFAULT_VIEW, { sortField: 5, sortDirection: 2 })).map(
+      (r) => r.index,
+    ),
+    [1, 0],
+    '降序同理按数值翻面',
+  );
+});
+
+test('applyView sorts fields 3 and 4 by artist then album text', () => {
+  // 表头把「序号/歌名/歌手/专辑/时长」报成 field 1..5（宿主 modules/EchoMusic/Music/
+  // SongListHeader.qml:60-110 的 field: 1..5），页面 onSortPicked 原样转成 ai.view。
+  // SORT_KEYS 里 3/4 一旦错位（互换、或退到 title），rowsToken 照样换号、页面一声不响，
+  // 只有落序能看出来 —— 表头箭头说按歌手、行序却按专辑，是静默错排，不是崩溃。
+  // 夹具三列两两不同序（artist 升 [2,1,0]、album 升 [1,0,2]、title 升 [0,2,1]），
+  // 所以「3/4 互换」和「3/4 都指向 title」两种错位都会红。
+  const rows = projectRows([
+    cand({ hash: '1'.repeat(32), title: 'aa', artist: 'cc', album: 'bb' }),
+    cand({ hash: '2'.repeat(32), title: 'cc', artist: 'bb', album: 'aa' }),
+    cand({ hash: '3'.repeat(32), title: 'bb', artist: 'aa', album: 'cc' }),
+  ]);
+  const orderOf = (field, direction) =>
+    applyView(
+      rows,
+      Object.assign({}, DEFAULT_VIEW, { sortField: field, sortDirection: direction }),
+    ).map((r) => r.index);
+  assert.deepEqual(orderOf(3, 1), [2, 1, 0], 'field 3 = 歌手升序');
+  assert.deepEqual(orderOf(3, 2), [0, 1, 2], 'field 3 降序翻面');
+  assert.deepEqual(orderOf(4, 1), [1, 0, 2], 'field 4 = 专辑升序');
+  assert.deepEqual(orderOf(4, 2), [2, 0, 1], 'field 4 降序翻面');
+  // 第三列单独钉一次，坐实「比较的是 artistText/albumText，不是 title」——不新增断言种类，
+  // 只让三条期望互不相同。
+  assert.deepEqual(orderOf(2, 1), [0, 2, 1], 'field 2 = 歌名，与歌手、专辑两列都不同序');
+});
+
+test('applyView keeps ties stable by original index so re-sorting never shuffles rows', () => {
+  const rows = projectRows([
+    cand({ hash: '1'.repeat(32), title: 'same', artist: 'A' }),
+    cand({ hash: '2'.repeat(32), title: 'same', artist: 'B' }),
+    cand({ hash: '3'.repeat(32), title: 'same', artist: 'C' }),
+  ]);
+  const asc = applyView(rows, Object.assign({}, DEFAULT_VIEW, { sortField: 2, sortDirection: 1 }));
+  assert.deepEqual(
+    asc.map((r) => r.index),
+    [0, 1, 2],
+  );
+  assert.deepEqual(
+    applyView(asc, Object.assign({}, DEFAULT_VIEW, { sortField: 2 })).map((r) => r.index),
+    [0, 1, 2],
+    '默认方向是升序',
+  );
+});
+
+test('aggregateArtists splits multi-artist rows and keeps first-seen order', () => {
+  const rows = projectRows([
+    cand({ hash: '1'.repeat(32), artist: 'Beyond' }),
+    cand({ hash: '2'.repeat(32), artist: 'Beyond / 黄家驹' }),
+    cand({ hash: '3'.repeat(32), artist: '周杰伦' }),
+    cand({ hash: '4'.repeat(32), artist: '' }),
+  ]);
+  const got = aggregateArtists(rows);
+  assert.deepEqual(
+    got.map((a) => [a.name, a.count]),
+    [
+      ['Beyond', 2],
+      ['黄家驹', 1],
+      ['周杰伦', 1],
+    ],
+  );
+  assert.equal(got[0].sample, 'T');
+});
+
+test('summarize reports shown versus total and an empty-safe duration', () => {
+  const candidates = [
+    cand({ durationMs: 300000 }),
+    cand({ durationMs: 326000 }),
+    cand({ durationMs: NaN }),
+  ];
+  const rows = projectRows(candidates);
+  const all = summarize(rows, applyView(rows, DEFAULT_VIEW), DEFAULT_VIEW);
+  assert.deepEqual(all, {
+    shown: 3,
+    total: 3,
+    artistCount: 1,
+    durationText: '10 分 26 秒',
+    filtering: false,
+  });
+  const filtered = summarize(
+    rows,
+    applyView(rows, Object.assign({}, DEFAULT_VIEW, { query: 'nope' })),
+    Object.assign({}, DEFAULT_VIEW, { query: 'nope' }),
+  );
+  assert.equal(filtered.shown, 0);
+  assert.equal(filtered.total, 3);
+  assert.equal(filtered.durationText, '0 秒');
+  assert.equal(filtered.filtering, true, '筛空了要能和「一首都没生成」区分开');
+});
+
+test('viewProblem rejects the values the command layer must not silently coerce', () => {
+  assert.equal(viewProblem({}), '');
+  assert.equal(
+    viewProblem({ tab: 'artists', sortField: 5, sortDirection: 2, query: '  rock ' }),
+    '',
+  );
+  assert.match(viewProblem({ tab: 'songs2' }), /页签/);
+  assert.match(viewProblem({ tab: 1 }), /页签/);
+  assert.match(viewProblem({ sortField: 0 }), /排序列/);
+  assert.match(viewProblem({ sortField: 6 }), /排序列/);
+  assert.match(viewProblem({ sortField: 1.5 }), /排序列/);
+  assert.match(viewProblem({ sortField: '2' }), /排序列/);
+  assert.match(viewProblem({ sortDirection: 0 }), /排序方向/);
+  assert.match(
+    viewProblem({ sortDirection: -1 }),
+    /排序方向/,
+    '宿主表头不认 -1，喂进来只会在第 2 列画错箭头',
+  );
+  assert.match(viewProblem({ sortDirection: 3 }), /排序方向/);
+  assert.equal(
+    viewProblem({ sortDirection: 2 }),
+    '',
+    '2 = 降序是宿主口径（SongListHeader.qml:39）',
+  );
+  assert.match(viewProblem({ sortDirection: true }), /排序方向/);
+  assert.match(viewProblem({ query: 7 }), /搜索词/);
+  assert.match(viewProblem({ query: null }), /搜索词/);
+});
+
+test('mergeView takes only the supplied keys and trims the query', () => {
+  assert.deepEqual(mergeView(DEFAULT_VIEW, {}), DEFAULT_VIEW);
+  assert.deepEqual(mergeView(DEFAULT_VIEW, { query: '  粤语  ' }).query, '粤语');
+  assert.deepEqual(mergeView(DEFAULT_VIEW, { tab: 'artists' }), {
+    tab: 'artists',
+    sortField: 1,
+    sortDirection: 1,
+    query: '',
+  });
+  assert.equal(
+    mergeView(Object.assign({}, DEFAULT_VIEW, { query: 'x' }), { sortField: 5 }).query,
+    'x',
+    '缺省键必须保留现值',
+  );
+  assert.equal(mergeView(DEFAULT_VIEW, { query: 'q'.repeat(400) }).query.length, 80);
+  assert.equal(DEFAULT_VIEW.query, '', 'mergeView 不许把入参就地改脏');
+  assert.equal(DEFAULT_VIEW.tab, 'songs', 'mergeView 不许把入参就地改脏');
+});
+
+import { enqueue, insertInto, queueTitleFor, toQueueTrack } from '../plugins/ai-picks/src/queue.ts';
 
 const HEX = /^[a-fA-F0-9]{32}$/;
 const FIELDS = [
@@ -1373,73 +1793,123 @@ const FIELDS = [
 ];
 
 /**
- * 逐条照抄宿主 EchoPluginPlaylist.cpp 的 replace / parse 校验：
- * 队列 id 正则、标题 1024、字段白名单、字符串形状、id 正则、四个文本字段的长度上限、
- * durationMs 区间、无 hash 需要 audioSource 能力、hash 必须 32 位十六进制、startIndex 区间。
- * 宿主返回的是 operation，不是 Promise，所以这里必须给 { state, result, errorMessage }。
+ * 逐条复刻宿主 EchoPluginPlaylist.cpp：`validateTracks` 照抄 parse(:50-146)，replace(:149-176)
+ * 与 append(:217-239) 共用，闸序也照宿主 —— replace = id 正则 → title 长度 → parse → startIndex；
+ * append = 队列存在 → parse → placement。R2 F2 之前的桩缺十进制闸 / data 对象闸 / 批次上限，
+ * 且 append 连 id 正则都没抄 —— F1 就是这么溜过去的。三处刻意偏离，如实记录：
+ * - 4 MiB 闸用 `JSON.stringify(tracks).length` 近似宿主 QJsonDocument::Compact 的字节数
+ *   （JS 数 UTF-16 码元、宿主数 UTF-8 字节，ASCII 同序、中文量级相同，不追字节级相等）；
+ * - albumId/songId 十进制闸写死 /^\d{1,19}$/，与 toQueueTrack 同源（都比宿主更严）：宿主走 toULongLong
+ *   （:111-121），空串 / '0x1f' / '12.5' / 负号一律 ok=false；ULLONG_MAX =
+ *   18446744073709551615 本身就是 20 位，更大的 20 位串 Qt 判溢出同样整批拒收，19 位恒在范围内。
+ *   桩与实现同正则，都不往下抠「20 位但 ≤ ULLONG_MAX」的宿主合法值——宁可省略键，不赌整批拒收；
+ *   更严的那一处是 ' 12'：Qt toULongLong 忽略首尾空白且宿主没先 trim，宿主其实收，我们仍省略键。
+ * - append 不建模 `model->rowCount() + tracks.size() > 10000`（:228）：要模拟它得给桩引入
+ *   行存储，收益低于噪声。批次级 10000 行闸（parse:50-51）是有的。
+ * replace 成功置 state.exists = true 并记 state.queueKey = 'plugin/ai-picks/' + id —— 宿主 replace 就是
+ * 「队列从此归本插件、后续 append 有目标」（:168-175），「建队 → 可追加」这条因果链必须是桩的一部分；
+ * append 的存在性闸因此按全键逐字匹配（对齐宿主 modelForKey，:217-223 + PlaybackQueueCatalog.cpp:35-41），
+ * 这是对齐而非偏离，不进上面三处。
+ * 返回值带 id: 'ai-picks'（同 fullHost 的 state.ctx），queue.ts 的 queueKeyFor 才有 ctx.id 可拼全键。
+ * audioSource 能力由 state.audioSource 开关（默认关），让「空 hash 被拒」这条闸可测。
+ * 宿主返回的是 operation，不是 Promise，所以这里必须给 { state, result, errorMessage, errorCode }。
  */
 function hostPlaylist(state) {
   const idPattern = /^[a-zA-Z0-9_.:-]{1,512}$/;
   const hashPattern = HEX;
+  const sourceIdPattern = /^[a-zA-Z0-9_.:/-]{1,256}$/;
+  const decimalId = /^\d{1,19}$/;
   const fail = (message) => ({
     state: 3,
     result: undefined,
     errorMessage: message,
     errorCode: 'InvalidArgument',
   });
+  /** 返回宿主原句错误；空串 = 通过。文案前缀 `tracks[N].field …` 照宿主 invalid()（:61-63）。 */
+  const validateTracks = (tracks) => {
+    if (tracks.length > 10000) return `tracks count ${tracks.length} exceeds limit 10000`;
+    const bytes = JSON.stringify(tracks).length; // 近似，见头注
+    if (bytes > 4 * 1024 * 1024) return `tracks JSON byte length ${bytes} exceeds limit 4194304`;
+    for (let index = 0; index < tracks.length; index += 1) {
+      const track = tracks[index];
+      if (!track || typeof track !== 'object' || Array.isArray(track))
+        return `tracks[${index}] must be an object`;
+      for (const key of Object.keys(track)) {
+        if (!FIELDS.includes(key))
+          return `tracks[${index}] contains an unsupported field: ${key.slice(0, 64)}`;
+        if (key !== 'durationMs' && key !== 'data' && typeof track[key] !== 'string')
+          return `tracks[${index}].${key} must be a string`;
+      }
+      // 宿主要的是 QVariant::QVariantMap（:76-82）：null 的 typeof 也是 'object'，必须显式点名才拦得住。
+      if (
+        track.data !== undefined &&
+        (track.data === null || typeof track.data !== 'object' || Array.isArray(track.data))
+      )
+        return `tracks[${index}].data must be a JSON object`;
+      if (!idPattern.test(track.id || '')) {
+        return `tracks[${index}].id must contain 1..512 letters, digits, underscores, dots, colons or hyphens`;
+      }
+      for (const field of ['title', 'artist', 'album', 'cover']) {
+        const limit = field === 'cover' ? 16384 : 1024;
+        const length = (track[field] || '').length;
+        if (length > limit)
+          return `tracks[${index}].${field} length ${length} exceeds limit ${limit}`;
+      }
+      const hasDuration = track.durationMs !== undefined;
+      if (hasDuration && typeof track.durationMs !== 'number')
+        return `tracks[${index}].durationMs must be a number`;
+      const duration = hasDuration ? track.durationMs : 0;
+      if (!isFinite(duration) || duration < 0 || duration > 86400000)
+        return `tracks[${index}].durationMs must be finite and within 0..86400000`;
+      for (const field of ['albumId', 'songId']) {
+        // 宿主对缺省键用 map.value(field, '0')（:112）——不带键合法，带键就必须十进制串。
+        if (track[field] !== undefined && !decimalId.test(track[field]))
+          return `tracks[${index}].${field} must be an unsigned integer string`;
+      }
+      if (!track.hash) {
+        if (!state.audioSource)
+          return `tracks[${index}].sourceId requires audioSource capability for a track without hash`;
+        if (!sourceIdPattern.test(track.sourceId || ''))
+          return `tracks[${index}].sourceId must contain 1..256 letters, digits, underscores, dots, colons, slashes or hyphens`;
+      } else if (!hashPattern.test(track.hash)) {
+        return `tracks[${index}].hash must contain 32 hexadecimal characters`;
+      }
+    }
+    return '';
+  };
   return {
+    id: 'ai-picks',
     playlist: {
       replace(id, title, tracks, startIndex) {
         state.calls.push({ id, title, tracks, startIndex });
         if (!/^[a-zA-Z0-9_.-]{1,128}$/.test(id)) {
           return fail('Queue id must contain 1..128 letters, digits, underscores, dots or hyphens');
         }
-        if (title.length > 1024)
-          return fail(`Queue title length ${title.length} exceeds limit 1024`);
-        for (let index = 0; index < tracks.length; index += 1) {
-          const track = tracks[index];
-          for (const key of Object.keys(track)) {
-            if (!FIELDS.includes(key)) {
-              return fail(`tracks[${index}] contains an unsupported field: ${key}`);
-            }
-            if (key !== 'durationMs' && key !== 'data' && typeof track[key] !== 'string') {
-              return fail(`tracks[${index}].${key} must be a string`);
-            }
-          }
-          if (!idPattern.test(track.id || '')) {
-            return fail(
-              `tracks[${index}].id must contain 1..512 letters, digits, underscores, dots, colons or hyphens`,
-            );
-          }
-          for (const field of ['title', 'artist', 'album', 'cover']) {
-            const limit = field === 'cover' ? 16384 : 1024;
-            const length = (track[field] || '').length;
-            if (length > limit)
-              return fail(`tracks[${index}].${field} length ${length} exceeds limit ${limit}`);
-          }
-          const duration = track.durationMs === undefined ? 0 : track.durationMs;
-          if (
-            typeof duration !== 'number' ||
-            !isFinite(duration) ||
-            duration < 0 ||
-            duration > 86400000
-          ) {
-            return fail(`tracks[${index}].durationMs must be finite and within 0..86400000`);
-          }
-          if (!track.hash) {
-            return fail(
-              'tracks[0].sourceId requires audioSource capability for a track without hash',
-            );
-          }
-          if (!hashPattern.test(track.hash)) {
-            return fail(`tracks[${index}].hash must contain 32 hexadecimal characters`);
-          }
-        }
+        if ((title || '').length > 1024)
+          return fail(`Queue title length ${(title || '').length} exceeds limit 1024`);
+        const error = validateTracks(tracks);
+        if (error) return fail(error);
         if (startIndex < -1 || startIndex >= tracks.length) {
           return fail(
             `startIndex ${startIndex} must be -1 or a valid index in ${tracks.length} tracks`,
           );
         }
+        state.exists = true;
+        // 宿主 replace 在末尾才拼命名空间（EchoPluginPlaylist.cpp:168），catalog 里存的是全键。
+        state.queueKey = 'plugin/ai-picks/' + id;
+        return { state: 2, result: undefined };
+      },
+      append(key, tracks, placement) {
+        if (!state.appendCalls) state.appendCalls = [];
+        state.appendCalls.push({ key, tracks, placement });
+        // 宿主 modelForKey 是 entry.key == key 的线性精确匹配（PlaybackQueueCatalog.cpp:35-41），
+        // 所以 Queue does not exist 有两种成因：队列真没了，以及键形状写错（短 id 顶不上全键）。
+        // 桩必须两种都给得出来 —— 只看 exists 的闸会让「append 传短 id」这种真机必炸的写法全绿过关。
+        if (!state.exists || key !== state.queueKey) return fail('Queue does not exist');
+        const error = validateTracks(tracks);
+        if (error) return fail(error);
+        if (!['last', 'next', 'after'].includes(placement))
+          return fail('placement must be last, next or after');
         return { state: 2, result: undefined };
       },
     },
@@ -1456,7 +1926,21 @@ test('toQueueTrack emits only host-allowed fields', () => {
     language: '粤语',
     artistHint: 'Beyond',
   });
+  // 宿主对 albumId 走十进制校验（EchoPluginPlaylist.cpp:111-121），空串会整批拒收，所以
+  // 这份没带可用专辑 id 的夹具只出 7 键 —— 键省略不是丢字段，是保住整单 replace 的唯一姿势。
   assert.deepEqual(Object.keys(track).sort(), [
+    'album',
+    'artist',
+    'cover',
+    'durationMs',
+    'hash',
+    'id',
+    'title',
+  ]);
+  // 带十进制专辑 id 才是原来的 8 键形态：钉住「合法就进键」，与上面的省略成对。
+  assert.deepEqual(Object.keys(toQueueTrack({ hash: 'a'.repeat(32), albumId: '72771' })).sort(), [
+    'album',
+    'albumId',
     'artist',
     'cover',
     'durationMs',
@@ -1493,6 +1977,149 @@ test('toQueueTrack keeps the host hash case rules and drops oversized text', () 
   assert.equal(toQueueTrack({ hash: 'a'.repeat(32), durationMs: '326000' }).durationMs, 0);
   assert.equal(toQueueTrack({ hash: 'a'.repeat(32), durationMs: NaN }).durationMs, 0);
   assert.equal(toQueueTrack().id, 'kugou:');
+});
+
+test('toQueueTrack carries the album pair inside the host whitelist', async () => {
+  // 队列层只做长度收口，不做 trim：去空白是 kugou.ts clampText 的活（`toCandidate` 出来就没有首尾空格）。
+  const track = toQueueTrack(cand({ hash: 'A'.repeat(32), album: 'Surprise', albumId: '72771' }));
+  assert.equal(track.album, 'Surprise');
+  assert.equal(track.albumId, '72771');
+  assert.equal(
+    toQueueTrack(cand({ hash: 'a'.repeat(32), album: 'z'.repeat(2000) })).album.length,
+    1024,
+  );
+  assert.equal(
+    toQueueTrack(cand({ hash: 'a'.repeat(32) })).album,
+    '',
+    'album 是纯文本字段，空串合法，缺专辑也带键',
+  );
+  // R2 F1：宿主对 albumId 走 toULongLong 十进制校验（:111-121），空串 ok=false ——
+  // 「缺专辑也要带键写空串」是假话，会把手上每一单 replace 都炸成 InvalidArgument。
+  assert.equal(
+    'albumId' in toQueueTrack(cand({ hash: 'a'.repeat(32) })),
+    false,
+    '没有可用专辑 id 时整键省略（宿主缺省值本来就是 0），写空串键会让整批被拒',
+  );
+  // 闸比宿主严的那一格是 ' 12'：Qt toULongLong 忽略首尾空白、宿主也没先 trim（:111-115），宿主其实收。
+  // 这条钉的是我们「宁可省略键」的行为，不是宿主判拒 —— 把它写成宿主行为，下一轮就会有人来「放宽对齐」。
+  for (const junk of ['q'.repeat(200), 'abc', '0x1f', ' 12', '12.5', '1'.repeat(21), '-3', '0x0']) {
+    assert.equal(
+      'albumId' in toQueueTrack(cand({ hash: 'a'.repeat(32), albumId: junk })),
+      false,
+      `非十进制的 ${JSON.stringify(junk)} 必须整键省略；旧断言「钳到 64 字符」保不住它——64 个 q 照样拒收`,
+    );
+  }
+  // 合法边界反向也要钉：1 位与 19 位十进制（含前导零）照样进键，别把闸收紧成「只认小数字」。
+  assert.equal(toQueueTrack(cand({ hash: 'a'.repeat(32), albumId: '0' })).albumId, '0');
+  assert.equal(toQueueTrack(cand({ hash: 'a'.repeat(32), albumId: '007' })).albumId, '007');
+  assert.equal(
+    toQueueTrack(cand({ hash: 'a'.repeat(32), albumId: '7'.repeat(19) })).albumId,
+    '7'.repeat(19),
+    '19 位是 ULLONG_MAX 位数的安全上界，必须进键',
+  );
+  // R3-1 溢出窗口：ULLONG_MAX = 18446744073709551615 本身就是 20 位，更大的 20 位串宿主
+  // toULongLong 判溢出 → ok=false → 整批 replace/append 拒收。闸收到 19 位后这两条必须整键省略
+  // ——把 DECIMAL_ID 放宽回 {1,20} 这条就红。
+  for (const overflow20 of ['9'.repeat(20), '7'.repeat(20)]) {
+    assert.equal(
+      'albumId' in toQueueTrack(cand({ hash: 'a'.repeat(32), albumId: overflow20 })),
+      false,
+      `大于 ULLONG_MAX 的 20 位串（${overflow20.slice(0, 4)}…）必须整键省略，写进去会让整批被拒`,
+    );
+  }
+  // 端到端（R2 F1）：候选缺 album_id 时整条链在忠实桩下仍 ok —— 新鲜 state 不带 exists，
+  // enqueue 能成功本身就吃住了「replace 建队 → 之后可 append」这条因果链（桩见 hostPlaylist 头注）。
+  const state = { calls: [], appendCalls: [] };
+  const ctx = hostPlaylist(state);
+  const bare = toQueueTrack(cand({ hash: 'a'.repeat(32), title: '没专辑的歌' }));
+  const got = await enqueue(ctx, [bare], 'AI · Beyond', 0);
+  assert.equal(got.ok, true, '缺专辑 id 的候选不能把整单挤成 InvalidArgument');
+  assert.equal(state.exists, true, 'replace 落地后桩要认队列存在');
+  const appended = await insertInto(ctx, [bare], 'next');
+  assert.equal(appended.ok, true, '建队之后的追加闸要能过');
+  // R4-1：replace 落地后桩要按宿主形状记**全键**（短 id 是宿主自己拼前缀前的入参，:168）。
+  assert.equal(state.queueKey, 'plugin/ai-picks/temp');
+  // 同一个已建队的 state：裸短键打 append 必被拒，全键必过 —— 桩不钉这一条，
+  // 「append 传短 id」这种真机上每次都说 Queue does not exist 的写法就能一路全绿。
+  const bareKeyOp = ctx.playlist.append('temp', [bare], 'next');
+  assert.equal(bareKeyOp.state, 3, '宿主 modelForKey 逐字相等，短 id 顶不上全键');
+  assert.match(bareKeyOp.errorMessage, /Queue does not exist/);
+  const fullKeyOp = ctx.playlist.append('plugin/ai-picks/temp', [bare], 'next');
+  assert.equal(fullKeyOp.state, 2, '全键才过得去存在性闸');
+  const rejected = await insertInto(
+    hostPlaylist({ calls: [], appendCalls: [], exists: false }),
+    [bare],
+    'next',
+  );
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /Queue does not exist/);
+  assert.equal(rejected.code, 'InvalidArgument', 'code 要透传宿主 errorCode 供 entry 分流');
+  const empty = await insertInto(
+    hostPlaylist({ calls: [], appendCalls: [], exists: true, queueKey: 'plugin/ai-picks/temp' }),
+    [],
+    'last',
+  );
+  assert.equal(empty.ok, false, '空批次必须自己挡在宿主调用之前');
+});
+
+test('the host playlist stub really enforces the parse gates it claims', async () => {
+  // R2 F2.5 桩见证：桩的严格性本身要有测试引用，否则下一轮又会像 F1 那样被悄悄放宽。
+  // 全部手拼载荷、不经过 toQueueTrack —— 这里钉的是桩，不是实现。
+  const valid = { id: 'kugou:' + 'a'.repeat(32), hash: 'a'.repeat(32), title: 't' };
+  // exists 预置成「队列已在，且键是全键」——R4-1 后 append 的键闸也属于「exists」这一闸，
+  // 不记 queueKey 会让下面两条 parse/placement 断言先被 Queue does not exist 拦下、测不到靶子。
+  const state = { calls: [], appendCalls: [], exists: true, queueKey: 'plugin/ai-picks/temp' };
+  const ctx = hostPlaylist(state);
+  // 宿主原句 must be an unsigned integer string（:111-121）：空串 toULongLong ok=false。
+  const emptyAlbum = await enqueue(ctx, [{ ...valid, albumId: '' }], 'AI · 测试', 0);
+  assert.equal(emptyAlbum.ok, false, 'albumId 空串必须被桩拒掉');
+  assert.match(emptyAlbum.error, /tracks\[0\]\.albumId must be an unsigned integer string/);
+  const badSong = await insertInto(ctx, [{ ...valid, songId: '0x1f' }], 'next');
+  assert.equal(badSong.ok, false);
+  assert.match(badSong.error, /tracks\[0\]\.songId must be an unsigned integer string/);
+  // 闸序照宿主 append（:221-227）：exists 先于 parse 先于 placement。
+  const gone = await insertInto(
+    hostPlaylist({ calls: [], appendCalls: [], exists: false }),
+    [{ ...valid, albumId: 'zzz' }],
+    'middle',
+  );
+  assert.match(gone.error, /Queue does not exist/, '队列存在性闸必须先于载荷校验');
+  const badPlacement = await insertInto(ctx, [{ ...valid, albumId: 'zzz' }], 'middle');
+  assert.match(
+    badPlacement.error,
+    /albumId must be an unsigned integer string/,
+    'parse 先于 placement',
+  );
+  // data 必须是普通对象（:76-81）；durationMs 给字符串吃的是「must be a number」（:100-106），
+  // 不是白名单循环的 must be a string（那两个字段被排除在外，:72-74）。
+  const badData = await enqueue(ctx, [{ ...valid, data: [1] }], 'AI · 测试', 0);
+  assert.match(badData.error, /tracks\[0\]\.data must be a JSON object/);
+  // R4-4：宿主 :76-82 要的是 QVariantMap，null 不是 —— 而 typeof null === 'object'，
+  // 少了显式的 === null 判定这条就漏网（宿主给的原句与 [1] 同句）。
+  const nullData = await enqueue(ctx, [{ ...valid, data: null }], 'AI · 测试', 0);
+  assert.equal(nullData.ok, false, 'data: null 必须被桩拒掉');
+  assert.match(nullData.error, /tracks\[0\]\.data must be a JSON object/);
+  const badDuration = await enqueue(ctx, [{ ...valid, durationMs: '123' }], 'AI · 测试', 0);
+  assert.match(badDuration.error, /tracks\[0\]\.durationMs must be a number/);
+  // audioSource 能力开关（:122-130）：默认关 → 空 hash 拒；开 → 还要过 sourceId 正则。
+  const noHash = { id: 'kugou:stream', title: 't' };
+  const needCap = await enqueue(ctx, [noHash], 'AI · 测试', 0);
+  assert.match(needCap.error, /requires audioSource capability for a track without hash/);
+  const capCtx = hostPlaylist({ calls: [], appendCalls: [], exists: true, audioSource: true });
+  const badSource = await enqueue(capCtx, [noHash], 'AI · 测试', 0);
+  assert.match(badSource.error, /sourceId must contain 1\.\.256/);
+  const goodSource = await enqueue(
+    capCtx,
+    [{ ...noHash, sourceId: 'ai-picks/stream/1' }],
+    'AI · 测试',
+    0,
+  );
+  assert.equal(goodSource.ok, true);
+  // 批次行数闸（:50-51）：10001 行整批拒。
+  const flooded = new Array(10001).fill(valid);
+  const tooMany = await enqueue(ctx, flooded, 'AI · 测试', 0);
+  assert.equal(tooMany.ok, false);
+  assert.match(tooMany.error, /tracks count 10001 exceeds limit 10000/);
 });
 
 test('queueTitleFor summarises the artists and stays short', () => {
@@ -1533,7 +2160,7 @@ test('enqueue replaces the plugin-owned queue and starts at the picked index', a
     toQueueTrack({ hash: 'a'.repeat(32), title: 't', artist: 'a', cover: '', durationMs: 1 }),
   ];
   const got = await enqueue(ctx, tracks, 'AI · 测试', 0);
-  assert.deepEqual(got, { ok: true, error: '' });
+  assert.deepEqual(got, { ok: true, error: '', code: '' });
   assert.equal(state.calls[0].id, 'temp');
   assert.equal(state.calls[0].startIndex, 0);
 });
@@ -1579,7 +2206,7 @@ test('enqueue clips the title to the host limit and repairs an out-of-range star
     toQueueTrack({ hash: 'b'.repeat(32), title: 'two', artist: 'b', cover: '', durationMs: 1 }),
   ];
   const got = await enqueue(ctx, tracks, 'q'.repeat(2000), 7);
-  assert.deepEqual(got, { ok: true, error: '' });
+  assert.deepEqual(got, { ok: true, error: '', code: '' });
   assert.equal(state.calls[0].title.length, 1024);
   assert.equal(state.calls[0].startIndex, 0);
 });
@@ -1593,18 +2220,18 @@ test('enqueue forwards a legal index and repairs every illegal one before the ho
   ];
   // 合法下标必须原样透传：把守卫写成「永远给 0」也能过前面那批用例，
   // 却会悄悄吃掉「从第 N 首开始播」这个功能。
-  assert.deepEqual(await enqueue(ctx, tracks, 'AI · 测试', 1), { ok: true, error: '' });
+  assert.deepEqual(await enqueue(ctx, tracks, 'AI · 测试', 1), { ok: true, error: '', code: '' });
   assert.equal(state.calls[0].startIndex, 1);
   // 越界要自己修成 0：放行到宿主就是整批 InvalidArgument，用户看到的是点了没反应。
   // 这条专门钉 `< length` 的右边界——写成 `<= length` 时 2 会被原样送出去。
-  assert.deepEqual(await enqueue(ctx, tracks, 'AI · 测试', 2), { ok: true, error: '' });
+  assert.deepEqual(await enqueue(ctx, tracks, 'AI · 测试', 2), { ok: true, error: '', code: '' });
   assert.equal(state.calls[1].startIndex, 0);
   // -1 在宿主侧是「只挂队列不起播」，本插件不供这个语义，归一到 0 而不是透传。
-  assert.deepEqual(await enqueue(ctx, tracks, 'AI · 测试', -1), { ok: true, error: '' });
+  assert.deepEqual(await enqueue(ctx, tracks, 'AI · 测试', -1), { ok: true, error: '', code: '' });
   assert.equal(state.calls[2].startIndex, 0);
-  assert.deepEqual(await enqueue(ctx, tracks, 'AI · 测试', NaN), { ok: true, error: '' });
+  assert.deepEqual(await enqueue(ctx, tracks, 'AI · 测试', NaN), { ok: true, error: '', code: '' });
   assert.equal(state.calls[3].startIndex, 0);
-  assert.deepEqual(await enqueue(ctx, tracks, 'AI · 测试', '1'), { ok: true, error: '' });
+  assert.deepEqual(await enqueue(ctx, tracks, 'AI · 测试', '1'), { ok: true, error: '', code: '' });
   assert.equal(state.calls[4].startIndex, 0);
 });
 
@@ -1690,10 +2317,13 @@ function fullHost(script) {
   const conf = script || {};
   const state = {
     calls: [],
+    appendCalls: [],
     kugouCalls: [],
     netCalls: [],
     ioWrites: [],
     heldWrites: [],
+    heldAppends: [],
+    heldReplaces: [],
     toasts: [],
     commands: {},
     ui: {},
@@ -1754,8 +2384,81 @@ function fullHost(script) {
     },
     playlist: {
       replace: (id, title, tracks, start) => {
+        // 有意的轻桩：只记录调用 + 可注失败，不跑 validateTracks —— 载荷合法性由 hostPlaylist
+        // 忠实桩与 toQueueTrack 用例在队列层钉（见其头注与本文件端到端那条），这里是路由层分工，不是漏抄。
         state.calls.push({ id, title, tracks, start });
-        return conf.replaceFail ? failOp(conf.replaceFail) : opOk(undefined);
+        if (conf.replaceFail) return failOp(conf.replaceFail);
+        // replaceHold：把 replace 的回包停在未决态、由用例显式放行（形状照下面的 appendHold），
+        // 钉的是「宿主写往返期间点了清空」这条时序。settle 默认落**成功** —— 最伤的一种正是
+        // 成功回包：它会把 queueLive 抬回 true、给已回 idle 的页面刷一句「已播放整单」。
+        if (conf.replaceHold) {
+          const listeners = [];
+          const op = {
+            state: 1,
+            result: undefined,
+            completed: {
+              connect: (fn) => listeners.push(fn),
+              disconnect: (fn) => {
+                const at = listeners.indexOf(fn);
+                if (at >= 0) listeners.splice(at, 1);
+              },
+            },
+            // settle() 不带参数 = 放行成成功；settle(code, message) = 让宿主拒绝这次写入。
+            settle: (code, message) => {
+              if (code) {
+                op.state = 3;
+                op.errorMessage = message || 'InvalidArgument: queue write rejected';
+                op.errorCode = code;
+              } else {
+                op.state = 2;
+              }
+              listeners.slice().forEach((fn) => fn());
+            },
+          };
+          state.heldReplaces.push(op);
+          return op;
+        }
+        return opOk(undefined);
+      },
+      append: (key, tracks, placement) => {
+        // 与 replace 同款轻桩分工：记录 + 注失败，载荷闸在 hostPlaylist，不在这里重复。
+        state.appendCalls.push({ key, tracks, placement });
+        if (conf.appendFail) {
+          // 纯字符串保持向后兼容（老用例只喂 message）；{ message, code } 形态用来分型：
+          // 宿主失败至少四类 —— InvalidArgument: Queue does not exist（:223）、
+          // StaleQueue: Queue was replaced or removed（:197）、
+          // StaleQueue: Queue changed before the command ran（:209）、op->cancel()（:207），
+          // 语义不同，桩必须能把 code 递到 awaitOperation 抛出的 error.code（sdk.mjs:13-15）。
+          const box =
+            typeof conf.appendFail === 'string' ? { message: conf.appendFail } : conf.appendFail;
+          return failOp(box.message || '', box.code);
+        }
+        // appendHold：把回包停在未决态由用例显式 settle（形状照 holdWrites），钉的是
+        // 「在途 append 遇上 epoch 变更，迟到回包不许写状态」。settle 默认落一句队列没了 ——
+        // 正是守卫缺席时最伤的一种：会把新队列判死、把页面打成错误页。
+        if (conf.appendHold) {
+          const listeners = [];
+          const op = {
+            state: 1,
+            result: undefined,
+            completed: {
+              connect: (fn) => listeners.push(fn),
+              disconnect: (fn) => {
+                const at = listeners.indexOf(fn);
+                if (at >= 0) listeners.splice(at, 1);
+              },
+            },
+            settle: (code, message) => {
+              op.state = 3;
+              op.errorMessage = message || 'Queue does not exist';
+              op.errorCode = code || 'InvalidArgument';
+              listeners.slice().forEach((fn) => fn());
+            },
+          };
+          state.heldAppends.push(op);
+          return op;
+        }
+        return opOk(undefined);
       },
     },
     ui: {
@@ -1807,6 +2510,94 @@ const KEYED = {
   size: 2,
 };
 
+const KEYED3 = { ...KEYED, size: 3 };
+const AI3 = aiResponse('{"artists":["Beyond"],"songs":[],"lang":""}');
+
+/**
+ * Beyond 的三首不同时长，专门给排序 / 筛选用例用。形状照上面的 `beyondKugou`：`fullHost` 的 kugou
+ * 桩在 `typeof conf.kugou === 'function'` 时按 `(method, args)` 分派，`search(kind='artist')`
+ * 必须回 `{kind:'artists', page:{items}}`，直接给 `{items}` 会让 bestArtistMatch 拿不到歌手、
+ * 候选归零。语种留空是因为 `songPrivileges` 回空数组时 `attachLanguages` 只会把 `language` 全抹成
+ * `''`，`filterLanguage` 见无命中就原样放行（`kugou.ts:95-98` 注释里钉过这条）。
+ */
+function beyond3(method, args) {
+  if (method === 'search' && args.kind === 'artist') {
+    return { kind: 'artists', page: { items: [{ id: '7', name: 'Beyond' }] } };
+  }
+  if (method === 'artistSongs') {
+    return {
+      items: [
+        {
+          hash: hex32('b1'),
+          title: 'A',
+          artists: [{ name: 'Beyond' }],
+          album_title: 'Al',
+          album_id: '11',
+          duration_ms: 100000,
+        },
+        {
+          hash: hex32('b2'),
+          title: 'B',
+          artists: [{ name: 'Beyond' }],
+          album_title: 'Bb',
+          album_id: '12',
+          duration_ms: 300000,
+        },
+        {
+          hash: hex32('b3'),
+          title: 'C',
+          artists: [{ name: 'Beyond' }],
+          album_title: 'Cc',
+          album_id: '13',
+          duration_ms: 200000,
+        },
+      ],
+    };
+  }
+  return { items: [] };
+}
+
+/**
+ * 候选出片前过 `composeCandidates` → `shuffle(list, Math.random)`（picker.ts:163），顺序是随机的。
+ * 本簇钉的是「A 在原序号 0 / B 在 1 / C 在 2」这类位次断言（`rows[0].resourceId`、降序后的
+ * `[1, 2, 0]`、`artists[0].sample`、`calls[0].start`），不钉住随机源就是六次里红五次。
+ * 随机源只有一个入口：`value` 是喂给 `Math.random` 的常量，默认 `0.9` 让 Fisher-Yates 每步都取到
+ * `j === i`（恒等置换，位次 = 夹具顺序）；传 `0` 得到另一端的非恒等置换（实测 A B C 出成 B C A），
+ * 给「换一种出片顺序」的用例用。桩在 `finally` 里立刻还原，不外漏给同文件后面的用例 ——
+ * 本文件没有用过 `t.mock`，这里也不为一条用例引入第二套打桩机制。
+ */
+async function readyWithRandom(state, value) {
+  const ratio = value === undefined ? 0.9 : value;
+  const real = Math.random;
+  Math.random = () => ratio;
+  try {
+    await state.ready();
+  } finally {
+    Math.random = real;
+  }
+}
+
+/**
+ * ui.rows 每行恰好是宿主 SongRow 认的那 13 个键。`view.ts` 里的同名 `ROW_KEYS` 是模块私有的
+ * （`publicRow` 用它挑键），import 不到，所以测试侧立一份当契约：载荷多一个键（比如漏出
+ * `durationMs`）或少一个键都红。本簇两处用例共用这一份，别再抄第三种写法。
+ */
+const HOST_ROW_KEYS = [
+  'albumId',
+  'albumText',
+  'artistLinks',
+  'artistText',
+  'coverUrl',
+  'durationText',
+  'extraText',
+  'index',
+  'original',
+  'privilegeTags',
+  'qualityLabel',
+  'resourceId',
+  'title',
+];
+
 test('activate registers the page, the sidebar entry and the command set', async () => {
   const state = fullHost({});
   await activate(state.ctx);
@@ -1828,7 +2619,9 @@ test('activate registers the page, the sidebar entry and the command set', async
     'ai.generate',
     'ai.playAll',
     'ai.playOne',
+    'ai.queue.insert',
     'ai.reset',
+    'ai.view',
   ]);
   // 这两行真正钉的是「activate 自己就 publish 过一帧，且那一帧不带密钥」；
   // phase/hasKey 的取值本身由下面的 backfill 用例负责，别在这里当第二个副本养着。
@@ -1914,9 +2707,9 @@ test('generate publishes ready state with the resolved songs', async () => {
   assert.equal(state.ui.phase, 'ready');
   assert.equal(state.ui.count, 2);
   // 打散是真的：只钉集合与索引，别把随机顺序也钉成断言。
-  assert.deepEqual(state.ui.songs.map((s) => s.title).sort(), ['光辉岁月', '海阔天空']);
+  assert.deepEqual(state.ui.rows.map((s) => s.title).sort(), ['光辉岁月', '海阔天空']);
   assert.deepEqual(
-    state.ui.songs.map((s) => s.index),
+    state.ui.rows.map((s) => s.index),
     [0, 1],
   );
   assert.match(state.ui.statusText, /Beyond/);
@@ -1938,6 +2731,217 @@ test('ui.state never carries the api key', async () => {
   const dumped = JSON.stringify(state.ui);
   assert.equal(dumped.indexOf('sk-secret'), -1);
   assert.equal(Object.keys(state.ui).indexOf('apiKey'), -1);
+});
+
+test('publish projects host-ready rows plus view state into ui.state', async () => {
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  const ui = state.ui;
+  assert.equal(ui.count, 3, '夹具没接上就先看这里');
+  assert.ok(Array.isArray(ui.rows) && ui.rows.length === 3);
+  assert.deepEqual(
+    Object.keys(ui.rows[0]).sort(),
+    HOST_ROW_KEYS,
+    'durationMs 只在装配层内部排序，不进载荷',
+  );
+  assert.equal(ui.rows[0].resourceId, 'kugou:' + hex32('b1'));
+  assert.equal(ui.rows[0].albumText, 'Al');
+  assert.equal(ui.rows[0].durationText, '1:40');
+  assert.deepEqual(ui.totals, {
+    shown: 3,
+    total: 3,
+    artistCount: 1,
+    durationText: '10 分',
+    filtering: false,
+  });
+  assert.deepEqual(ui.view, { tab: 'songs', sortField: 1, sortDirection: 1, query: '' });
+  assert.deepEqual(ui.artists, [{ name: 'Beyond', count: 3, sample: 'A' }]);
+  assert.ok(typeof ui.rowsToken === 'string' && ui.rowsToken.length > 0);
+  // Task 6 起页面直接吃 rows（宿主 SongRow 认的 13 个键），载荷不再另发一份 {index,title,artist}
+  // 简形：同一批行两套字段名既白烧一次遍历与字节，又让「页面渲染的是哪一份」变成两可。
+  // AI 计划里的 plan.songs 是用户自选的种子歌，同名不同物，不在这条约束之内。
+  assert.equal(
+    Object.keys(ui).indexOf('songs'),
+    -1,
+    'the derived songs key must stay out of ui.state',
+  );
+});
+
+test('ai.view merges the patch, reorders rows and bumps rowsToken only', async () => {
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  const before = state.ui.generation;
+  const beforeToken = state.ui.rowsToken;
+  await state.commands['ai.view']({ sortField: 5, sortDirection: 2 });
+  assert.deepEqual(state.ui.view, { tab: 'songs', sortField: 5, sortDirection: 2, query: '' });
+  assert.deepEqual(
+    state.ui.rows.map((r) => r.index),
+    [1, 2, 0],
+    'B(300s) C(200s) A(100s)',
+  );
+  assert.equal(state.ui.generation, before, '视图改动不是换单，generation 不许动');
+  assert.notEqual(state.ui.rowsToken, beforeToken);
+  await state.commands['ai.view']({ query: 'nope' });
+  assert.deepEqual(state.ui.rows, []);
+  assert.equal(state.ui.totals.filtering, true);
+  assert.equal(state.ui.totals.shown, 0);
+  assert.equal(state.ui.totals.total, 3);
+});
+
+test('ai.view rejects bad patches with a sentence instead of coercing them', async () => {
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  const token = state.ui.rowsToken;
+  const bad = await state.commands['ai.view']({ sortField: 9 });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /排序列/);
+  assert.equal(state.ui.errorText, bad.error, '拒绝要在页面上看得见');
+  assert.equal(state.ui.rowsToken, token, '被拒的补丁不许留下半套状态');
+  const worse = await state.commands['ai.view']({ tab: 'albums' });
+  assert.match(worse.error, /页签/);
+});
+
+test('a rejected view patch flags the command without wrecking the healthy list', async () => {
+  // Task 6 把 ai.view 接到搜索框之后，最日常的清空动作送来的就是 null（QML 空字段序列化过来常是
+  // null，见 entry.ts 里 ai.config.save 那段注释），viewProblem 按「搜索词要填字符串」拒掉它。
+  // 拒绝要在页面上看得见，但它改的只是「这次命令没生效」：列表还是那张列表，所以 phase 与
+  // statusText 这两个**列表**的状态不许被顺手改写 —— 否则一次误触就把健康的单子打成错误页。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  assert.equal(state.ui.phase, 'ready', '前置：这是一份健康的列表');
+  const beforeStatus = state.ui.statusText;
+  const beforeView = state.ui.view;
+  const beforeToken = state.ui.rowsToken;
+  const bad = await state.commands['ai.view']({ query: null });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /搜索词/);
+  assert.equal(state.ui.phase, 'ready', '被拒的视图补丁不许把列表写成错误态');
+  assert.equal(state.ui.statusText, beforeStatus, '「找到 3 首」这类列表状态文案不许被抹');
+  assert.equal(state.ui.errorText, bad.error, '拒绝本身要看得见');
+  assert.deepEqual(state.ui.view, beforeView, '视图键一个都不许动');
+  assert.equal(state.ui.rowsToken, beforeToken, '被拒的补丁不许留下半套状态');
+  assert.equal(state.ui.rows.length, 3, '行还是那三行');
+});
+
+test('a filtered row still asks for its own song', async () => {
+  // spec §8.7：筛过之后「可视第 1 行」不是原始第 1 首。这里用载荷自带的 index 走一遍，
+  // 证明 ai.playOne 认的是候选原序号；QML 侧的 sourceIndex() 是同一条链的另一半（Task 6 棘轮）。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  await state.commands['ai.view']({ sortField: 5, sortDirection: 2 });
+  await state.commands['ai.view']({ query: 'Cc' });
+  assert.equal(state.ui.rows.length, 1, '只有 C 的专辑命中');
+  assert.equal(state.ui.rows[0].index, 2, '序号是生成时的位次，不是可见下标 0');
+  await state.commands['ai.playOne']({ index: state.ui.rows[0].index });
+  assert.equal(state.calls.length, 1);
+  assert.equal(state.calls[0].start, 2, '入队起点必须是 C，落在 0 就是把可视下标当原序号');
+});
+
+test('ai.view is registered and reset returns the view to defaults', async () => {
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  await state.commands['ai.view']({ query: '海', tab: 'artists' });
+  assert.equal(state.ui.view.tab, 'artists');
+  state.commands['ai.reset']({});
+  await Promise.resolve();
+  assert.deepEqual(state.ui.view, { tab: 'songs', sortField: 1, sortDirection: 1, query: '' });
+  assert.deepEqual(state.ui.rows, []);
+});
+
+test('a new generation drops the stale sort and query but keeps the current tab', async () => {
+  // 换单成功时为什么只复位排序与搜索：新单的内容与旧单毫无关系，旧的排序键（如按时长）
+  // 和旧的搜索词都是上一单的属性，延续过来会把新单筛成空表，还被 totals.filtering 说成
+  // 「筛出来的」。但「在看歌曲还是看歌手」是用户的浏览位置，在歌手页重生成不该被踢回歌曲页。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  await state.commands['ai.view']({ tab: 'artists' });
+  await state.commands['ai.view']({ sortField: 5, sortDirection: 2, query: '不存在的词' });
+  assert.equal(state.ui.rows.length, 0, '前置：旧搜索词确实把这一单的三首筛空了');
+  const beforeGeneration = state.ui.generation;
+  await state.commands['ai.generate']({ prompt: '再来一次' });
+  assert.equal(state.ui.phase, 'ready');
+  assert.ok(state.ui.generation > beforeGeneration, '换单要换新号');
+  assert.equal(state.ui.rows.length, 3, '新单不许被上一单的搜索词筛成空表');
+  assert.deepEqual(
+    state.ui.view,
+    { tab: 'artists', sortField: 1, sortDirection: 1, query: '' },
+    '排序与搜索回默认，页签留在用户所在的那一页',
+  );
+  assert.equal(state.ui.totals.filtering, false, '没筛过就不许自称在筛');
+  assert.equal(state.ui.totals.shown, 3);
+});
+
+test('the artists tab does not filter rows out of the payload', async () => {
+  // applyView 完全不看 view.tab：页签是页面自己的分流（Task 6 拿 rows 渲歌曲、拿 artists 渲歌手），
+  // 载荷里的行始终是「排序 + 搜索之后」的那一批。将来谁在 applyView 里按 tab 过滤行，这条就得红 ——
+  // 那时两页共用一份 rows 的口径就塌了，页面会凭空少一半内容。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  await state.commands['ai.view']({ tab: 'artists' });
+  assert.equal(state.ui.view.tab, 'artists');
+  assert.equal(state.ui.rows.length, 3, '切到歌手页不许把行滤掉');
+});
+
+test('a query-only view patch still bumps rowsToken', async () => {
+  // rowsToken 是页面决定「要不要整表重排 / 重绘」的唯一信号，query 是它的一个分量：
+  // 少拼这一项，搜索看着就像没生效（列表还停在旧词命中的那几行）。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  const before = state.ui.rowsToken;
+  const beforeGeneration = state.ui.generation;
+  const beforePhase = state.ui.phase;
+  await state.commands['ai.view']({ query: 'a' });
+  assert.notEqual(state.ui.rowsToken, before, '只改搜索词也必须换号');
+  assert.equal(state.ui.generation, beforeGeneration, '改视图不是换单');
+  assert.equal(state.ui.phase, beforePhase, '改视图不该把 phase 挤到别的态');
+});
+
+test('a no-op view patch does not republish the whole payload', async () => {
+  // 视图合出来与现值完全相同时不重发：一次 publish 是整份载荷（含全部行）走一遍宿主 setState。
+  // 三个空转入口都在真实路径上 —— 重复点同一个表头、`{}`、只改了会被 mergeView 的 cut 吃掉的空白。
+  // 桩里 setState 是 `state.ui = values`，每次 publish 都给一个新的载荷对象，所以引用不变就是
+  // 「这一趟没发」的现成计数器，不必另造调用计数。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  await state.commands['ai.view']({ sortField: 5, sortDirection: 2 });
+  const frame = state.ui;
+  const again = await state.commands['ai.view']({ sortField: 5, sortDirection: 2 });
+  assert.deepEqual(again, { ok: true, error: '' });
+  assert.equal(state.ui, frame, '重复点同一个表头不该重发整包');
+  const empty = state.commands['ai.view']({});
+  assert.deepEqual(empty, { ok: true, error: '' });
+  assert.equal(state.ui, frame, '空补丁 {} 是空转');
+  await state.commands['ai.view']({ query: '   ' });
+  assert.equal(state.ui, frame, '只有空白的搜索词被 cut 吃掉，同样是空转');
+  // 反过来：真改了就必须重发，否则这条早退会静默吞掉用户的排序。
+  await state.commands['ai.view']({ sortField: 2 });
+  assert.notEqual(state.ui, frame, '真正改动视图的补丁必须重发');
+});
+
+test('the projection does not depend on the pick order', async () => {
+  // `readyWithRandom` 默认钉 `() => 0.9`，Fisher-Yates 每步 j === i，也就是恒等置换 —— 本簇那一批
+  // 位次断言全建立在「没打散」的巧合上。这条换一个非恒等的固定随机源（`0` 实测把 A B C 出成
+  // B C A），只问**与出片顺序无关**的那几件事：行数、index 恰好是这批生成位次的集合、行的键名契约。
+  // 它也钉不住「出片顺序变了载荷顺序会变」，而且方向和字面直觉相反：默认 `sortField: 1` 排的就是
+  // `index`，而 `index` 本身是打散后的位次 —— 换随机源必然换可见顺序，那半条没有稳定的对错可钉。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state, 0);
+  assert.equal(state.ui.phase, 'ready');
+  assert.equal(state.ui.count, 3);
+  assert.equal(state.ui.rows.length, 3);
+  assert.deepEqual(
+    state.ui.rows
+      .map((r) => r.index)
+      .slice()
+      .sort((a, b) => a - b),
+    [0, 1, 2],
+    'index 必须是这批生成位次的排列，顺序交给排序层决定',
+  );
+  assert.deepEqual(
+    Object.keys(state.ui.rows[0]).sort(),
+    HOST_ROW_KEYS,
+    '换一种出片顺序，载荷行的键名契约不许变（尤其不许混进 durationMs）',
+  );
 });
 
 test('generate maps AI failures to distinct user-facing text', async () => {
@@ -2047,7 +3051,7 @@ test('a failed regeneration empties the list instead of leaving the old rows', a
   await state.commands['ai.generate']({ prompt: '换个口味' });
   assert.equal(state.ui.phase, 'error');
   assert.equal(state.ui.count, 0);
-  assert.deepEqual(state.ui.songs, []);
+  assert.deepEqual(state.ui.rows, []);
   await state.commands['ai.playAll']({});
   assert.equal(state.calls.length, 0);
 });
@@ -2107,7 +3111,7 @@ test('playAll writes the plugin queue from the first track', async () => {
   assert.match(state.ui.statusText, /已播放整单/);
 });
 
-test('playOne starts at the requested row and clamps a bad index', async () => {
+test('playOne starts at the requested row and refuses an out-of-range one', async () => {
   const state = fullHost({
     settings: KEYED,
     ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
@@ -2117,10 +3121,82 @@ test('playOne starts at the requested row and clamps a bad index', async () => {
   await state.commands['ai.playOne']({ index: 1 });
   assert.equal(state.calls[0].start, 1);
   assert.match(state.toasts[state.toasts.length - 1][1], /开始播/);
-  await state.commands['ai.playOne']({ index: 99 });
-  assert.equal(state.calls[1].start, 0);
-  // 夹回 0 之后文案也得跟着换：enqueue 自己也会夹，但那样 toasts 会说「从「」开始播」。
-  assert.match(state.toasts[state.toasts.length - 1][1], /已播放整单/);
+  // 越界不再夹到 0：夹了就把「播这一首」变成「播第一首」，正是自家 ai.queue.insert
+  // 那句注释批评的事。页面完全不读命令返回值，所以拒绝必须同时落一条 toast。
+  const calls = state.calls.length;
+  const toasts = state.toasts.length;
+  const got = await state.commands['ai.playOne']({ index: 99 });
+  assert.deepEqual(got, { ok: false, error: '这一行不在当前歌单里。', code: '' });
+  assert.equal(state.calls.length, calls, '越界那一次不许发出任何宿主队列写入');
+  assert.deepEqual(state.toasts[state.toasts.length - 1], ['danger', '这一行不在当前歌单里。']);
+  assert.equal(state.toasts.length, toasts + 1, '只回值不发声，页面看起来就是按钮坏了');
+  assert.equal(state.ui.phase, 'ready', '越界拒绝不许把页面打成错误态');
+  // 缺 index 与负数同一条路：老写法都会 play(0)，把「没给行号」也当成「播第一首」。
+  const missing = await state.commands['ai.playOne']({});
+  assert.deepEqual(missing, { ok: false, error: '这一行不在当前歌单里。', code: '' });
+  const negative = await state.commands['ai.playOne']({ index: -1 });
+  assert.deepEqual(negative, { ok: false, error: '这一行不在当前歌单里。', code: '' });
+  assert.equal(state.calls.length, calls, '三种越界入参都得原封不动');
+});
+
+test('playOne and queue.insert refuse non-finite indexes without touching the host', async () => {
+  // R3-3：旧写法 `typeof args.index === 'number' ? Math.round(args.index) : -1` 对 NaN 放行 ——
+  // typeof NaN === 'number'，而 NaN < 0 与 NaN >= length 全为 false，直接 play(NaN)，落到
+  // enqueue 的 start 上行为未定义（今天页面只送整数，这是外部/失同步调用面的防御）。
+  // 修法是 Number.isFinite 把非有限值折成 -1，走既有的越界拒绝；小数仍归 Math.round，语义不变。
+  // Infinity 单独钉一次是有实测依据的：Number.isFinite(Infinity) === false，它在 Math.round
+  // **之前**就被拦下；若去掉 isFinite 只留 typeof，Infinity >= tracks.length 也会拒 ——
+  // 同句、同零写入，所以 Infinity 那条是冗余的形状钉，价值只在证明「拦截发生在 Math.round 前」。
+  const state = fullHost({
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
+    kugou: beyondKugou,
+  });
+  await state.ready();
+  const calls = state.calls.length;
+  const appends = state.appendCalls.length;
+  const toasts = state.toasts.length;
+  const nan = await state.commands['ai.playOne']({ index: NaN });
+  assert.deepEqual(nan, { ok: false, error: '这一行不在当前歌单里。', code: '' });
+  assert.equal(state.calls.length, calls, 'NaN 不许落成任何宿主 replace');
+  assert.equal(state.appendCalls.length, appends, 'NaN 不许落成任何宿主 append');
+  assert.deepEqual(state.toasts[state.toasts.length - 1], ['danger', '这一行不在当前歌单里。']);
+  const inf = await state.commands['ai.playOne']({ index: Infinity });
+  assert.deepEqual(inf, { ok: false, error: '这一行不在当前歌单里。', code: '' });
+  assert.equal(state.toasts.length, toasts + 2, '两条拒绝各发一声，静默等于按钮坏了');
+  assert.equal(state.ui.phase, 'ready', '非有限入参的拒绝不许把页面打成错误态');
+  // queue.insert 侧同一条原则、同一句拒绝：NaN 若不折 -1，会带着 NaN 进 append/回落分支。
+  const ins = await state.commands['ai.queue.insert']({ index: NaN, placement: 'next' });
+  assert.deepEqual(ins, { ok: false, error: '这一行不在当前歌单里。', code: '' });
+  assert.equal(state.calls.length, calls, 'NaN 的插入不许回落到整单起播');
+  assert.equal(state.appendCalls.length, appends, 'NaN 也不许落进 append');
+  assert.deepEqual(state.toasts[state.toasts.length - 1], ['danger', '这一行不在当前歌单里。']);
+});
+
+test('playAll on an empty list refuses without touching the host', async () => {
+  // entry.ts 的 play() 首行是空列表守卫（toast + 回三键），但 ai.playAll 家族的用例全在 ready()
+  // 之后跑 —— 那条守卫从没被执行过：删掉它，playAll 会带着空 tracks 去 enqueue，落到 queue.ts
+  // 的兜底再被 play() 包成「队列写入失败：…」并打错误页，宿主侧行为变成未定义。
+  // 前置态用「activate 但不 generate」（同 config.save 那批用例的写法），钉四件事：
+  // 返回值三键齐备、零 replace、零 append、末尾那句 toast。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await activate(state.ctx);
+  assert.equal(state.ui.count, 0, '前置条件：还没生成过，一条候选都没有');
+  const got = await state.commands['ai.playAll']({});
+  assert.deepEqual(got, { ok: false, error: '歌单是空的，先生成一份。', code: '' });
+  assert.equal(state.calls.length, 0, '空列表的整单起播不许向宿主发 replace');
+  assert.equal(state.appendCalls.length, 0, '空列表的整单起播不许向宿主发 append');
+  assert.deepEqual(state.toasts[state.toasts.length - 1], ['danger', '歌单是空的，先生成一份。']);
+  // ai.playOne 的空列表同一条通路（R3-4 对齐）：空列表守卫排在越界判定**之前**，与 ai.queue.insert
+  // 的守卫顺序同形 —— 同一个「还没生成」状态在 playAll / playOne / queue.insert 三条命令里说同一句话。
+  // 两条都是「回值 + 发声」同形，零宿主写入的口径与 playAll 一致。删掉这条前置守卫会退回越界句
+  // （0 >= tracks.length === 0 先命中），本条必须红；把守卫挪到越界之后同样红。
+  const one = await state.commands['ai.playOne']({ index: 0 });
+  assert.deepEqual(one, { ok: false, error: '歌单是空的，先生成一份。', code: '' });
+  assert.equal(state.calls.length, 0, '空列表的行内播放同样不许落宿主');
+  assert.equal(state.appendCalls.length, 0);
+  assert.deepEqual(state.toasts[state.toasts.length - 1], ['danger', '歌单是空的，先生成一份。']);
+  assert.equal(state.ui.phase, 'idle', '没生成过的空列表拒绝不许把页面打成错误态');
 });
 
 test('a rejected queue write surfaces the host error instead of pretending success', async () => {
@@ -2135,6 +3211,364 @@ test('a rejected queue write surfaces the host error instead of pretending succe
   assert.equal(state.ui.phase, 'error');
   assert.match(state.ui.errorText, /队列写入失败/);
   assert.match(state.ui.errorText, /Queue id/);
+});
+
+test('ai.queue.insert appends when our queue is live', async () => {
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  // 位次断言（index 2 是 C 那首）要恒等置换才成立，见 `readyWithRandom`。
+  await readyWithRandom(state);
+  await state.commands['ai.playOne']({ index: 0 });
+  state.appendCalls.length = 0;
+  const got = await state.commands['ai.queue.insert']({ index: 2, placement: 'next' });
+  assert.equal(got.ok, true);
+  assert.equal(state.appendCalls.length, 1);
+  // 宿主 modelForKey 是逐字相等（PlaybackQueueCatalog.cpp:35-41），append 收的是**全键**，
+  // 短 id 在真机上每次都吃 Queue does not exist —— 这里钉住请求端的形状（R4-1）。
+  assert.equal(state.appendCalls[0].key, 'plugin/ai-picks/temp');
+  assert.equal(state.appendCalls[0].placement, 'next');
+  assert.equal(state.appendCalls[0].tracks.length, 1);
+  assert.equal(state.appendCalls[0].tracks[0].id, 'kugou:' + hex32('b3'), 'index 2 是 C 那首');
+  // R2 F4：成功回执不许承诺宿主不保证的效果（append :426-433 静默跳行、:434-441 非活动队列
+  // 落队首）。文案钉死「已加入本插件队列」，两个 placement 同句；写回「将在下一首播放」这条红。
+  assert.deepEqual(state.toasts[state.toasts.length - 1], ['success', '已加入本插件队列：C']);
+  assert.equal(state.ui.phase, 'ready', '行内插入成功不许动 phase');
+});
+
+test('ai.queue.insert tells placements apart in the request but not in the promise', async () => {
+  // 两条 placement 的请求端仍有区别（next/last 各落各的），回执端共用同一句不承诺位次的话术。
+  // 与上一条合起来钉住「placement 透传」与「文案不承诺」可以各自演化而互不遮蔽。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  await state.commands['ai.playAll']({});
+  state.toasts.length = 0;
+  const got = await state.commands['ai.queue.insert']({ index: 1, placement: 'last' });
+  assert.equal(got.ok, true);
+  assert.equal(state.appendCalls[0].placement, 'last');
+  assert.deepEqual(state.toasts[state.toasts.length - 1], ['success', '已加入本插件队列：B']);
+});
+
+test('ai.queue.insert falls back to a full enqueue before the queue exists', async () => {
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await state.ready();
+  const got = await state.commands['ai.queue.insert']({ index: 1, placement: 'next' });
+  assert.equal(got.ok, true);
+  assert.equal(
+    state.appendCalls.length,
+    0,
+    '宿主会拒「Queue does not exist」，不能把首次点击送上去',
+  );
+  assert.equal(state.calls.length, 1);
+  assert.equal(state.calls[0].start, 1, '回落到整单起播，从该行开始');
+});
+
+test('ai.queue.insert surfaces a host rejection and forgets a dead queue', async () => {
+  const state = fullHost({
+    settings: KEYED3,
+    ai: AI3,
+    kugou: beyond3,
+    appendFail: 'Queue does not exist',
+  });
+  await state.ready();
+  await state.commands['ai.playAll']({});
+  state.calls.length = 0;
+  const got = await state.commands['ai.queue.insert']({ index: 1, placement: 'last' });
+  assert.equal(got.ok, false);
+  assert.match(state.ui.errorText, /队列写入失败/);
+  const again = await state.commands['ai.queue.insert']({ index: 1, placement: 'last' });
+  assert.equal(again.ok, true, '被宿主判「不存在」之后要忘掉队列活着，下一次直接回落');
+  assert.equal(state.calls.length, 1);
+});
+
+test('ai.queue.insert ignores an out-of-range index without touching the queue', async () => {
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await state.ready();
+  // R2 F6：旧写法在 queueLive === false 态下发越界 index，appendCalls 空本来就恒成立（近乎恒真）。
+  // 先 playAll 把队列真养起来，越界闸必须**早于 queueLive 分流**生效：既不走 append 也不回落整单。
+  await state.commands['ai.playAll']({});
+  assert.equal(state.ui.queueLive, true, '前置条件：队列活着，分流闸此刻是放行态');
+  state.calls.length = 0;
+  state.appendCalls.length = 0;
+  const got = await state.commands['ai.queue.insert']({ index: 99, placement: 'next' });
+  assert.equal(got.ok, false);
+  assert.equal(got.error, '这一行不在当前歌单里。');
+  assert.equal(state.appendCalls.length, 0, '越界行不许被塞进 append');
+  assert.equal(state.calls.length === 0, true, '越界不许回落到整单起播');
+  // R1-7：与 ai.playOne 的越界分支同一种反馈 —— 同一个失败句在两条命令里都得发声，
+  // 否则页面（不读返回值）上「下一首播放」点了像坏了。
+  assert.deepEqual(state.toasts[state.toasts.length - 1], ['danger', '这一行不在当前歌单里。']);
+});
+
+test('a stale-but-live append failure keeps the queue flag and stays off the error page', async () => {
+  // R2 F3：宿主 :209 的 `Queue changed before the command ran` 只说 next-tick 里行序变了，
+  // 队列还在。无差别 queueLive = false + fail() 会把能用的队列判死、把能看的页面打成错误页。
+  const state = fullHost({
+    settings: KEYED3,
+    ai: AI3,
+    kugou: beyond3,
+    appendFail: { message: 'Queue changed before the command ran', code: 'StaleQueue' },
+  });
+  await state.ready();
+  await state.commands['ai.playAll']({});
+  const token = state.ui.rowsToken;
+  const got = await state.commands['ai.queue.insert']({ index: 1, placement: 'next' });
+  assert.equal(got.ok, false);
+  assert.match(got.error, /Queue changed before the command ran/);
+  assert.equal(got.code, 'StaleQueue', 'code 要透传宿主 errorCode 供调用方分型');
+  assert.equal(state.ui.queueLive, true, '队列还在：一次行序变更不许把它判死');
+  assert.equal(state.ui.phase, 'ready', '不能因此把页面切成错误态');
+  assert.equal(state.ui.rowsToken, token, '失败分型不该扰动列表载荷');
+  assert.equal(state.ui.errorText, '');
+  assert.deepEqual(state.toasts[state.toasts.length - 1], [
+    'danger',
+    '插入失败：Queue changed before the command ran',
+  ]);
+  // 标志保住 = 下一次行内点击仍走 append，而不是回落整单重起。
+  state.calls.length = 0;
+  state.appendCalls.length = 0;
+  await state.commands['ai.queue.insert']({ index: 0, placement: 'last' });
+  assert.equal(state.appendCalls.length, 1);
+  assert.equal(state.calls.length, 0, '没被判死的队列不该回落整单');
+});
+
+test('a queue the host replaced or removed is declared dead, not merely toasted', async () => {
+  // R4-2：dead 分型的第二个 disjunct —— 宿主 mutate 里取不到 model 或 revision 已变 →
+  // StaleQueue: Queue was replaced or removed（EchoPluginPlaylist.cpp:195-198）。它是 next-tick
+  // 行序变更之外唯一该判死队列的句子，与上一条（changed before the command ran 不判死）成镜像：
+  // 那句钉「不该死的没死」，这句钉「该死的死了」。删掉 entry.ts 这一 disjunct 必须让本条变红。
+  const conf = {
+    settings: KEYED3,
+    ai: AI3,
+    kugou: beyond3,
+    appendFail: { message: 'Queue was replaced or removed', code: 'StaleQueue' },
+  };
+  const state = fullHost(conf);
+  await state.ready();
+  await state.commands['ai.playAll']({});
+  assert.equal(state.ui.queueLive, true, '前置条件：replace 刚落地，队列此刻归我们');
+  const got = await state.commands['ai.queue.insert']({ index: 1, placement: 'next' });
+  assert.equal(got.ok, false);
+  assert.equal(got.code, 'StaleQueue', 'code 要透传宿主 errorCode 供调用方分型');
+  assert.match(got.error, /Queue was replaced or removed/);
+  assert.equal(state.ui.queueLive, false, 'model 对象换了 = 队列真没了，标志必须落下');
+  assert.equal(state.ui.phase, 'error', '该死的死了：打成错误页，不能只落一条 toast 继续宣称活着');
+  assert.match(state.ui.errorText, /队列写入失败/);
+  // 标志真被作废 = 下一次行内点击不再白发一次 append，而是回落整单起播。
+  // fullHost 的 playlist 桩在**调用点**读 conf，所以就地摘掉注入的失败即可，不必另起 state。
+  delete conf.appendFail;
+  state.calls.length = 0;
+  state.appendCalls.length = 0;
+  const again = await state.commands['ai.queue.insert']({ index: 1, placement: 'next' });
+  assert.equal(again.ok, true);
+  assert.equal(state.appendCalls.length, 0, '已被判死的队列不该再走 append');
+  assert.equal(state.calls.length, 1, '回落点要落回宿主，且只落一次');
+});
+
+test('a late append reply across an epoch bump writes no page state', async () => {
+  // R2 F3 迟到回包守卫：append 在途时 generate bump epoch（:202-203），回包若是「队列没了」
+  // 也无权作废**新一代表决为活**的队列、不打错误页、不发 toast。没有守卫时这条必红
+  // （dead 分流会 fail() + queueLive=false）。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, appendHold: true });
+  await state.ready();
+  await state.commands['ai.playAll']({});
+  const inFlight = state.commands['ai.queue.insert']({ index: 1, placement: 'next' });
+  assert.equal(state.appendCalls.length, 1, '前置条件：append 已发出且未回');
+  await state.commands['ai.generate']({ prompt: '再来一轮' });
+  // 新一轮把整单重新起播（新队列活着），迟到的失败回包若再走 dead 分支就会错杀它。
+  await state.commands['ai.playAll']({});
+  assert.equal(state.ui.queueLive, true, '前置条件：新队列已落地为活');
+  const toastCount = state.toasts.length;
+  state.heldAppends[0].settle('InvalidArgument', 'Queue does not exist');
+  const got = await inFlight;
+  assert.equal(got.ok, false, '迟到的回包只能向调用方报失败');
+  assert.match(got.error, /Queue does not exist/, '失败回包透传宿主原句');
+  assert.equal(state.ui.queueLive, true, '旧世代无权作废新队列');
+  assert.equal(state.ui.phase, 'ready', '迟到回包不许把页面打成错误页');
+  assert.equal(state.toasts.length, toastCount, '迟到回包连 toast 都不许补发');
+});
+
+test('a late play reply across a reset writes no page state', async () => {
+  // F-1：play() 在 await enqueue 之前取号、之后判代。清空（reset 会 epoch += 1）落在 replace
+  // 往返期间时，迟到的成功回包既不许抬 queueLive、不许刷「已播放整单」、不许补 toast。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, replaceHold: true });
+  await state.ready();
+  const inFlight = state.commands['ai.playAll']({});
+  assert.equal(state.calls.length, 1, '前置条件：replace 已发出且未回');
+  assert.equal(state.heldReplaces.length, 1);
+  state.commands['ai.reset']({});
+  assert.equal(state.ui.phase, 'idle', '前置条件：清空已把页面打回 idle');
+  const toastCount = state.toasts.length;
+  state.heldReplaces[0].settle();
+  const got = await inFlight;
+  assert.deepEqual(
+    got,
+    { ok: false, error: '这一轮已经作废。', code: '' },
+    '被作废那轮只向调用方报失败，三键形状与其余队列命令齐平',
+  );
+  assert.equal(state.ui.phase, 'idle', '迟到的成功回包不许把 idle 打成 ready');
+  assert.deepEqual(state.ui.rows, [], '清屏之后不许再落回上一批行');
+  assert.equal(state.ui.statusText, '', '「已播放整单（N 首）」不许写进已清空的页面');
+  assert.equal(state.ui.errorText, '', '守卫排在 result.ok 之前，被拒的那轮也不该打成错误横幅');
+  assert.equal(state.ui.queueLive, false, '上一轮的 replace 无权宣告队列活着');
+  assert.equal(state.toasts.length, toastCount, '被作废那轮连一声都不许发');
+});
+
+test('a late play reply across a rejected replace stays silent too', async () => {
+  // 同一条守卫的另一半：replace 被宿主拒了也照样不许发声 —— 少了「判代排在 !result.ok 之前」
+  // 这一条，清空后的 idle 页面会被迟到的失败回包直接打成错误横幅。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, replaceHold: true });
+  await state.ready();
+  const inFlight = state.commands['ai.playOne']({ index: 1 });
+  state.commands['ai.reset']({});
+  const toastCount = state.toasts.length;
+  state.heldReplaces[0].settle('InvalidArgument', 'Queue does not exist');
+  const got = await inFlight;
+  assert.deepEqual(got, { ok: false, error: '这一轮已经作废。', code: '' });
+  assert.equal(state.ui.phase, 'idle', '迟到的失败回包不许把页面打成错误态');
+  assert.equal(state.ui.errorText, '');
+  assert.equal(state.ui.queueLive, false);
+  assert.equal(state.toasts.length, toastCount);
+});
+
+test('the replace hold fixture still lands when nothing resets it', async () => {
+  // 正向对照（与上面那条共用夹具）：证明 replaceHold 不是恒真闸门——不点清空时同一挂起照常落地，
+  // queueLive 抬起、状态文案与 toast 照旧，命令回 { ok: true, error: '', code: '' }。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, replaceHold: true });
+  await state.ready();
+  const inFlight = state.commands['ai.playAll']({});
+  assert.equal(state.heldReplaces.length, 1, '前置条件：回包停在未决态');
+  assert.equal(state.ui.queueLive, false, '前置条件：往返期间队列还不算活');
+  state.heldReplaces[0].settle();
+  const got = await inFlight;
+  assert.deepEqual(got, { ok: true, error: '', code: '' });
+  assert.equal(state.ui.queueLive, true, 'replace 落地成功就把队列认下来');
+  assert.equal(state.ui.phase, 'ready');
+  assert.match(state.ui.statusText, /已播放整单（3 首）/);
+  assert.deepEqual(state.toasts[state.toasts.length - 1], ['success', '已播放整单（3 首）']);
+});
+
+test('the queue-insert fallback inherits the same play guard', async () => {
+  // 守卫落在 play() 内部，三个调用方一起继承 —— 注释点名了 `ai.queue.insert` 的 `!queueLive` 回落，
+  // 这里把它用例化：队列没建起来时「插入」会转成整单 replace，挂起期间点清空，回包同样只回值不发声。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, replaceHold: true });
+  await state.ready();
+  const inFlight = state.commands['ai.queue.insert']({ index: 1, placement: 'last' });
+  assert.equal(state.calls.length, 1, '前置条件：回落已把整单 replace 发出去');
+  assert.equal(state.appendCalls.length, 0, '前置条件：队列未活时不该走 append');
+  assert.equal(state.heldReplaces.length, 1, '前置条件：回包停在未决态');
+  state.commands['ai.reset']({});
+  const toastCount = state.toasts.length;
+  state.heldReplaces[0].settle();
+  const got = await inFlight;
+  assert.deepEqual(got, { ok: false, error: '这一轮已经作废。', code: '' });
+  assert.equal(state.ui.phase, 'idle', '迟到的回包不许把已清空的页面打回 ready');
+  assert.deepEqual(state.ui.rows, []);
+  assert.equal(state.ui.queueLive, false, '上一轮的 replace 无权宣告队列活着');
+  assert.equal(state.toasts.length, toastCount, '被作废那轮连一声都不许发');
+});
+
+test('reset forgets the live queue and an empty list writes nothing', async () => {
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await state.ready();
+  await state.commands['ai.playAll']({});
+  assert.equal(state.calls.length, 1, '前置条件：整单已经入过队');
+  state.calls.length = 0;
+  state.commands['ai.reset']({});
+  const got = await state.commands['ai.queue.insert']({ index: 0, placement: 'last' });
+  assert.equal(got.ok, false, '清空后没有候选可插，回落路径也必须自己挡空');
+  assert.equal(state.appendCalls.length, 0);
+  assert.equal(state.calls.length, 0, '一条宿主写入都不许发出去');
+  assert.match(got.error, /歌单是空的/);
+  // R3-2 形状钉：队列类命令（playAll/playOne/queue.insert）统一 {ok,error,code}，
+  // 空列表守卫分支三键齐备 —— 删掉 entry 里的 code: '' 这条必须红。
+  assert.deepEqual(got, { ok: false, error: '歌单是空的，先生成一份。', code: '' });
+});
+
+test('ai.queue.insert sends placement last through and folds the rest to next', async () => {
+  // 旧 concern M13 的补牙：上一轮只断言了 'next' 方向，entry 的归一化行硬编码成 'next' 也能全绿。
+  // 三个方向合起来（'last' 透传 / 缺省落 'next' / 非白名单值折 'next'）让那一行成为唯一杀手。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await state.ready();
+  await state.commands['ai.playAll']({});
+  state.appendCalls.length = 0;
+  const last = await state.commands['ai.queue.insert']({ index: 1, placement: 'last' });
+  assert.equal(last.ok, true);
+  assert.equal(state.appendCalls[0].placement, 'last', '队尾插入必须以 last 落到宿主');
+  const missing = await state.commands['ai.queue.insert']({ index: 0 });
+  assert.equal(missing.ok, true);
+  assert.equal(state.appendCalls[1].placement, 'next', '没带 placement 时落回「下一首」');
+  const bogus = await state.commands['ai.queue.insert']({ index: 0, placement: 'after' });
+  assert.equal(bogus.ok, true);
+  assert.equal(
+    state.appendCalls[2].placement,
+    'next',
+    "'after' 在宿主白名单里但本插件不供，非 last 一律折成 next",
+  );
+});
+
+test('ui.state.queueLive tracks the host queue across the payload lifecycle', async () => {
+  // 旧 concern「queueLive 零测试引用」的补牙：载荷键曾被整行删掉仍全绿。
+  // 四个点名观测点：初始 false → playAll 落地 true → 宿主拒 append 回落 false → reset 后 false。
+  const state = fullHost({
+    settings: KEYED3,
+    ai: AI3,
+    kugou: beyond3,
+    appendFail: 'Queue does not exist',
+  });
+  await activate(state.ctx);
+  assert.equal(state.ui.queueLive, false, '初始：队列还没建起来');
+  await state.commands['ai.generate']({ prompt: '来点粤语摇滚' });
+  assert.equal(state.ui.queueLive, false, '生成只换候选，不碰队列标志');
+  await state.commands['ai.playAll']({});
+  assert.equal(state.ui.queueLive, true, 'replace 落地 = 宿主队列归我们');
+  const got = await state.commands['ai.queue.insert']({ index: 1, placement: 'next' });
+  assert.equal(got.ok, false);
+  assert.equal(state.ui.queueLive, false, 'append 被宿主判死，载荷要跟着回落');
+  await state.commands['ai.playAll']({});
+  assert.equal(state.ui.queueLive, true, '重新整单起播 = 又活了');
+  state.commands['ai.reset']({});
+  assert.equal(state.ui.queueLive, false, '清屏后行内插入必须走回落');
+});
+
+test('ai.queue.insert reports the real outcome of its full-enqueue fallback', async () => {
+  // 旧 concern「回落路径谎报成功」：`play(raw).then(() => ({ ok: true }))` 在 replace 也被拒时
+  // 仍回成功，页面同时拿到 ok:true 与「队列写入失败」横幅。正向钉一条回落成功确实 ok:true。
+  const alive = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await alive.ready();
+  const okGot = await alive.commands['ai.queue.insert']({ index: 1, placement: 'next' });
+  assert.equal(okGot.ok, true, '回落整单成功时要报成功');
+  assert.equal(okGot.error, '');
+  assert.equal(alive.calls.length, 1);
+  assert.equal(alive.appendCalls.length, 0);
+
+  const state = fullHost({
+    settings: KEYED3,
+    ai: AI3,
+    kugou: beyond3,
+    replaceFail: 'Queue id must contain 1..128 letters',
+  });
+  await state.ready();
+  const got = await state.commands['ai.queue.insert']({ index: 1, placement: 'next' });
+  assert.equal(got.ok, false, '回落的整单 replace 也被拒时不能再谎报成功');
+  assert.match(got.error, /Queue id/, 'error 透传宿主原句');
+  assert.match(state.ui.errorText, /队列写入失败/);
+});
+
+test('a new generation keeps appending into the live queue by design', async () => {
+  // 控制方裁定：queueLive 表示「宿主侧我们那条队列还在、可 append」，不是「内容等于当前这代候选」。
+  // 换单后行内「下一首」插进正在播的存活队列，比为了插一首把整单重起（打断当前播放）更贴意图 ——
+  // 本条把刻意不清 queueLive 的 setList 钉成契约：动了它（清标志）这条红。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  await state.commands['ai.playAll']({});
+  assert.equal(state.ui.queueLive, true);
+  await state.commands['ai.generate']({ prompt: '再来一轮' });
+  assert.equal(state.ui.queueLive, true, '换单不作废宿主队列：载荷口径与实现一致');
+  state.appendCalls.length = 0;
+  const before = state.calls.length;
+  const got = await state.commands['ai.queue.insert']({ index: 0, placement: 'next' });
+  assert.equal(got.ok, true);
+  assert.equal(state.appendCalls.length, 1, '跨代插入走 append');
+  assert.equal(state.calls.length, before, '不许为插一首整单重起');
 });
 
 test('config.save keeps the stored key when the form omits it and rejects a bad base', async () => {
@@ -2178,7 +3612,7 @@ test('reset clears the result and bumps the generation counter', async () => {
   await state.commands['ai.reset']({});
   assert.equal(state.ui.phase, 'idle');
   assert.equal(state.ui.count, 0);
-  assert.deepEqual(state.ui.songs, []);
+  assert.deepEqual(state.ui.rows, []);
   assert.equal(state.ui.generation > before, true);
 });
 
@@ -2207,7 +3641,7 @@ test('a round that yields songs bumps the generation, and so does the round that
   await state.commands['ai.generate']({ prompt: '又点了一次' });
   assert.equal(state.ui.generation > twice, true);
   assert.equal(state.ui.count, 0);
-  assert.deepEqual(state.ui.songs, []);
+  assert.deepEqual(state.ui.rows, []);
 });
 
 test(
@@ -2293,10 +3727,10 @@ test(
     const hang = hangingNet(state, [undefined]);
     const second = state.commands['ai.generate']({ prompt: '再来一次' });
     // 请求还挂着，屏上那两行已经是过期数据：清屏的那次 publish 就得带着新号，
-    // 否则 Task 9 的 syncSongs() 按 generation 相等提前返回，旧行留在屏上。
+    // 否则页面按 rowsToken 相等提前跳过重投，旧行留在屏上。
     assert.equal(state.ui.generation, g1 + 1);
     assert.equal(state.ui.count, 0);
-    assert.deepEqual(state.ui.songs, []);
+    assert.deepEqual(state.ui.rows, []);
     hang.release();
     await second;
   },
@@ -2324,7 +3758,7 @@ test(
     assert.equal(state.ui.phase, 'idle');
     assert.equal(state.ui.count, 0);
     assert.equal(state.ui.loading, false);
-    assert.deepEqual(state.ui.songs, []);
+    assert.deepEqual(state.ui.rows, []);
     // 作废要作废在「还没开始问酷狗」之前：被取消那轮不许再为一堆歌手发请求。
     assert.equal(asked, 0);
     // 重置也必须是「这一轮不算了」的哨兵，而不是只改界面：紧接着的点击要真发得出请求。
@@ -2415,6 +3849,7 @@ test('ui rows are clipped for display while the queue keeps the full artist', as
               hash: hex32('a1'),
               title: longTitle,
               artists: [{ name: long }, { name: long }],
+              album_title: long,
               duration_ms: 326000,
               cover_url: 'https://c/9',
             },
@@ -2430,8 +3865,10 @@ test('ui rows are clipped for display while the queue keeps the full artist', as
   await state.ready();
   assert.equal(state.ui.count, 1);
   // 宿主 setState 超 1 MiB 是静默返 false，整个页面会冻住：进 payload 的展示串必须就地收口。
-  assert.equal(state.ui.songs[0].artist.length, 80);
-  assert.equal(state.ui.songs[0].title.length, 160);
+  assert.equal(state.ui.rows[0].artistText.length, 80);
+  assert.equal(state.ui.rows[0].title.length, 160);
+  // 投影层的专辑同样要收口：专辑是新增列，宿主整表渲染时它和歌名一样能撑爆 setState。
+  assert.equal(state.ui.rows[0].albumText.length, 120);
   await state.commands['ai.playAll']({});
   // 播出去的仍是完整字段，收口只发生在展示层。
   assert.equal(state.calls[0].tracks[0].artist.length > 80, true);
@@ -2554,7 +3991,7 @@ test(
     await first;
     assert.equal(state.ui.phase, 'idle');
     assert.equal(state.ui.count, 0);
-    assert.deepEqual(state.ui.songs, []);
+    assert.deepEqual(state.ui.rows, []);
   },
 );
 

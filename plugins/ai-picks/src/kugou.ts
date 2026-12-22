@@ -65,6 +65,8 @@ export function toCandidate(row: JsonValue, artistHint: string): Candidate | nul
     title: clampText(box.title, 1024),
     artist: artists.length ? artists.join(' / ') : single,
     cover: clampText(box.cover_url, 16384),
+    album: clampText(box.album_title, 1024),
+    albumId: clampText(box.album_id, 64),
     durationMs:
       typeof box.duration_ms === 'number' && isFinite(box.duration_ms)
         ? Math.round(box.duration_ms)

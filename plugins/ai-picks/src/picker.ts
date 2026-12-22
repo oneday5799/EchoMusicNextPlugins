@@ -3,6 +3,8 @@ export interface Candidate {
   title: string;
   artist: string;
   cover: string;
+  album: string;
+  albumId: string;
   durationMs: number;
   language: string;
   /** AI 说出的那位歌手，用来核对搜到的歌到底是不是它要的人。 */
