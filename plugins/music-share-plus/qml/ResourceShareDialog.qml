@@ -7,7 +7,8 @@ import EchoMusic.PluginSdk
 import EchoMusic.Theme
 
 /**
- * 歌单 / 歌手分享面板。宿主「分享歌单」「分享歌手」按钮被插件 handler 接管后弹出。
+ * 歌单 / 歌手 / 专辑分享面板。宿主「分享歌单」「分享歌手」「分享专辑」经 `kugou-resource-share`
+ * handler 接管后弹出（专辑的短链走 generate/common，与歌曲/歌单的 sharesong.php 不同）。
  * 入口把资源会话发布到 ui.state，这里只读不写；交互全部走 executeCommand。
  * 四种链接格式（EchoMusicNext / EchoMusic / 酷狗标准版 / 酷狗概念版）。
  * 版面参考 auto-team-vip PanelDialog：内容自适应高度、超长整体滚动、
@@ -151,6 +152,7 @@ Item {
                 colors: root.colors
                 text: '复制分享链接'
                 accent: true
+                // state 1 = 在途（0 未开始 / 2 已结束），与 ShareDialog.qml 同一判据
                 loading: root.lastCommand === 'copy-resource-link'
                          && !!root.pending && root.pending.state === 1
                 enabled: root.bodyText.length > 0

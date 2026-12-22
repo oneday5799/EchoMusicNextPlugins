@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import test from 'node:test';
 import { activate } from '../plugins/music-share-plus/src/entry.ts';
+import { loadContract } from '../packages/tools/contract.mjs';
 import {
   CARD_PROGRESS,
   CARD_TEMPLATES,
@@ -2119,10 +2120,10 @@ function activateHost(
     request = () => operation({ status: 200, data: { code: 1 } }),
     dialogOperation,
     route = { name: 'search', resourceId: '', query: {} },
-    existingParts = [],
     ioValues = {},
     ioRead,
     permissionRequest,
+    permissionGranted = false,
     failRegistrations = [],
     setStateRejects = false,
     registerSettingsLease = true,
@@ -2149,28 +2150,15 @@ function activateHost(
   const settingsComponents = [];
   const observers = [];
   const routeObservers = [];
-  const parts = [...existingParts];
   const ioStore = new Map(Object.entries(ioValues));
   const ioWrites = [];
-  const matches = (selector, part) =>
-    (!selector.owner || selector.owner === part.owner) &&
-    (!selector.id || selector.id === part.id) &&
-    (!selector.key || selector.key === part.key) &&
-    (!selector.role || selector.role === part.role) &&
-    (!selector.surface || selector.surface === part.surface) &&
-    (!selector.ancestor || selector.ancestor.key === part.ancestorKey);
   let uiState = {};
+  // 宿主租约句柄：插件的 dispose 链路与「重复 dispose 不再改变状态」都靠 active 观察。
   const registration = () => ({
     active: true,
-    activeChanged: hostSignal(),
-    // A3 行为锁要看「同一个租约被 dispose 了几次」：已失活的句柄再被 dispose 一次，
-    // 说明入口把它留在了 entryLeases 里没摘干净。
-    disposeCalls: 0,
     dispose() {
-      this.disposeCalls += 1;
       if (!this.active) return;
       this.active = false;
-      this.activeChanged.emit();
     },
   });
   const ctx = {
@@ -2201,7 +2189,7 @@ function activateHost(
     },
     permissions: {
       granted() {
-        return false;
+        return permissionGranted;
       },
       request(capability, purpose) {
         permissionRequests.push({ capability, purpose });
@@ -2216,6 +2204,7 @@ function activateHost(
         return handle;
       },
       registerHandler(id, definition) {
+        if (failRegistrations.includes(id)) return null;
         const handle = registration();
         sharingHandlers.set(id, { definition, handle });
         return handle;
@@ -2240,7 +2229,6 @@ function activateHost(
         contribute(id, selector, definition) {
           const handle = {
             ...registration(),
-            active: true,
             pending: false,
             revision: '',
             errorMessage: '',
@@ -2249,35 +2237,22 @@ function activateHost(
             changed: hostSignal(),
             committed: hostSignal(),
             rejected: hostSignal(),
-            update() {
-              return true;
-            },
+            update: () => true,
             cancel() {},
           };
           contributions.push({ id, selector, definition, handle });
           return handle;
         },
-        query(selector = {}) {
-          return parts.find((part) => matches(selector, part)) ?? null;
-        },
-        queryAll(selector = {}) {
-          return parts.filter((part) => matches(selector, part));
-        },
+        query: () => null,
+        queryAll: () => [],
         contributeModel(id, selector, definition, provider) {
           const handle = registration();
           models.push({ id, selector, definition, provider, handle });
           return handle;
         },
-        observeChanges(id, selector, changes, callback, immediate) {
-          if (failRegistrations.includes(id)) {
-            this.errorMessage = 'A4 injected observeChanges failure';
-            return null;
-          }
+        observeChanges(id, selector, changes, callback) {
           const handle = registration();
           observers.push({ id, selector, changes, callback, handle });
-          if (immediate)
-            for (const part of parts)
-              if (matches(selector, part)) callback({ type: 'added', part });
           return handle;
         },
         applyBatch(id, entries) {
@@ -2376,59 +2351,55 @@ function activateHost(
     settingsComponents,
     observers,
     routeObservers,
-    emitPart(part, type = 'added', group = 'visuals') {
-      if (type === 'added') parts.push(part);
-      else if (type === 'removed') parts.splice(parts.indexOf(part), 1);
-      for (const { selector, changes, callback, handle } of observers) {
-        if (!handle.active || !matches(selector, part)) continue;
-        if (type === 'changed' && !changes.includes(group)) continue;
-        if (type === 'event' && !changes.includes('event')) continue;
-        callback({ type, part });
-      }
-    },
     changeTrack(track) {
       ctx.player.snapshot.track = track;
       ctx.player.currentTrack = track;
       ctx.player.currentTrackChanged.emit();
     },
-    revokeNavigation() {
-      // 快照后逐个回收：失活重连会在循环里往 routeObservers 追加新租约，
-      // 不快照会把刚建好的那条一并 dispose，测不到「重连后在场」。
-      for (const { handle } of [...routeObservers]) handle.dispose();
-    },
-    changeRoute(next) {
-      route = next;
-      for (const { callback, handle } of routeObservers) if (handle.active) callback(next);
-    },
     dispose,
   };
 }
 
-function sharePart(key, id = key) {
+/** 宿主宿主统一分享管道交给 song handler 的入参（与 SharingCommands 的 payload 同形）。 */
+function sharePayloadForTrack(track) {
+  const record = track && typeof track === 'object' && !Array.isArray(track) ? { ...track } : {};
+  const query = {};
+  const albumAudioId = record.albumAudioId;
+  delete record.albumAudioId;
+  if (albumAudioId !== undefined && albumAudioId !== null && albumAudioId !== '')
+    query.albumAudioId = String(albumAudioId);
+  if (record.albumId !== undefined && record.albumId !== null && record.albumId !== '')
+    query.albumId = String(record.albumId);
+  const rawHash = typeof record.hash === 'string' ? record.hash.trim().toLowerCase() : '';
   return {
-    id,
-    key,
-    owner: '@host',
-    role: 'control.button',
-    valid: true,
-    visible: true,
-    state: { enabled: true },
-    visuals: { glyph: 'share', text: '分享' },
-    ancestorKey: key === 'detail-share' ? 'songPageHeader' : '',
+    target: { type: 'song', id: rawHash, query },
+    title: typeof record.title === 'string' ? record.title : '',
+    metadata: record,
+    text: '',
+    url: '',
+    appUrl: '',
+    request: { context: null },
   };
 }
 
-function selectSong(f, track) {
-  const [, definition] = [...f.menus.entries()][0];
-  definition.onSelect({ track });
+function invokeSongHandler(f, track) {
+  const attempt = () => {
+    const registration = f.sharingHandlers.get('song-card-share');
+    // handler 在 sharing 授权的微任务之后注册；没就绪就等一拍再交
+    if (!registration) return flushShareCommands().then(attempt);
+    return registration.definition.handle(sharePayloadForTrack(track));
+  };
+  return attempt();
 }
 
-function clickPlayerShare(f, part = sharePart('playerbar-action-share')) {
-  f.emitPart(part);
-  const contribution = f.contributions.find((entry) => entry.id === 'player-share');
-  contribution.handle.active = true;
-  contribution.handle.matches = [{ id: part.id, state: 'active', error: '' }];
-  f.commands.get('share-entry')({ partId: part.id });
+/** 入口（右键菜单 / 搜索）分享一首歌：宿主统一管道把 song 目标交给插件 handler。 */
+function selectSong(f, track) {
+  void invokeSongHandler(f, track);
+}
+
+/** 播放栏分享按钮：宿主原生分享当前播放曲目，同样经统一管道进 handler。 */
+function clickPlayerShare(f) {
+  void invokeSongHandler(f, f.ctx.player.currentTrack);
 }
 
 // 入口回调刻意不返回 openShare 的 Promise；让已完成的宿主 operation 的微任务自然跑完。
@@ -2458,473 +2429,6 @@ function captureWarnings() {
   };
 }
 
-test('activate keeps the native menu share and registers one 分享+ entry instead of a model projection', (t) => {
-  const f = activateHost(t);
-  assert.equal(f.playerbar.size, 0, 'must not add a second playerbar share action');
-  assert.equal(f.models.length, 0, 'a menu model projection rebuilds every host menu');
-  assert.equal(f.menus.size, 1);
-  const [id, definition] = [...f.menus.entries()][0];
-  assert.equal(typeof id, 'string');
-  assert.equal(definition.label, '分享+');
-  assert.equal(typeof definition.onSelect, 'function');
-  assert.equal(typeof f.commands.get('share-entry'), 'function');
-});
-
-test('song-menu entry is offered only for hashable songs and shares that song', async (t) => {
-  const f = activateHost(t);
-  const [, definition] = [...f.menus.entries()][0];
-  assert.equal(definition.visible({ track: CURRENT_SONG }), true);
-  for (const context of [{}, { track: { hash: 'local' } }, { track: { hash: '' } }])
-    assert.equal(definition.visible(context), false);
-  definition.onSelect({ track: OTHER_SONG });
-  await flushShareCommands();
-  assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
-  assert.equal(f.dialogs.length, 1);
-});
-
-test('playerbar uses declarative replace on stable share key; host owns mounting', (t) => {
-  const f = activateHost(t, { existingParts: [sharePart('playerbar-action-share')] });
-  const contribution = f.contributions.find((entry) => entry.id === 'player-share');
-  assert.ok(contribution);
-  assert.deepEqual(contribution.selector, { owner: '@host', key: 'playerbar-action-share' });
-  assert.deepEqual(contribution.definition, {
-    operation: 'replace',
-    component: 'qml/ShareAction.qml',
-  });
-  assert.equal(
-    f.observers.some((observer) => observer.id === 'player-share'),
-    false,
-  );
-  assert.equal(f.batches.length, 0);
-
-  const qml = readFileSync(
-    new URL('../plugins/music-share-plus/qml/ShareAction.qml', import.meta.url),
-    'utf8',
-  );
-  assert.match(qml, /plugin\.executeCommand\("share-entry", \{partId: part\.id\}\)/);
-  assert.doesNotMatch(qml, /part\.invoke\("activate"/);
-});
-
-test('overflow sharing stays native without safe keyboard and popup replacement', async (t) => {
-  const f = activateHost(t);
-  const part = sharePart('playerbarMenuAction-host/share');
-  f.emitPart(part);
-  f.emitPart(part, 'changed');
-  assert.equal(f.batches.length, 0);
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.states.length, 0);
-});
-
-function emitPlayerbarReplacement(f, part = sharePart('playerbar-action-share')) {
-  f.emitPart(part);
-  const contribution = f.contributions.find((entry) => entry.id === 'player-share');
-  contribution.handle.active = true;
-  contribution.handle.matches = [{ id: part.id, state: 'active', error: '' }];
-  return part;
-}
-
-test('playerbar replacement restores native share without a valid current song', async (t) => {
-  const f = activateHost(t);
-  const part = emitPlayerbarReplacement(f);
-  const contribution = f.contributions.find((entry) => entry.id === 'player-share');
-  assert.equal(contribution.handle.active, true);
-  f.changeTrack({ title: '本地音乐' });
-  assert.equal(contribution.handle.active, false, 'original share button is restored');
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 0);
-  f.changeTrack(CURRENT_SONG);
-  assert.equal(f.contributions.filter((entry) => entry.id === 'player-share').length, 2);
-  assert.equal(f.contributions.at(-1).handle.active, true);
-});
-
-test('replacement uses playback at click time; invalid targets are rejected', async (t) => {
-  const f = activateHost(t);
-  const part = emitPlayerbarReplacement(f);
-  f.changeTrack({ ...CURRENT_SONG, hash: OTHER_HASH, title: '切换后的歌曲' });
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
-  assert.equal(f.dialogs.length, 1);
-
-  f.changeTrack({ title: '本地音乐' });
-  const before = f.dialogs.length;
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, before, 'current song must have valid hash');
-
-  f.changeTrack(CURRENT_SONG);
-  part.state.enabled = false;
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, before, 'disabled target');
-
-  part.state.enabled = true;
-  part.valid = false;
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, before, 'invalid target');
-
-  part.valid = true;
-  const contribution = f.contributions.find((entry) => entry.id === 'player-share');
-  contribution.handle.matches = [];
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, before, 'unloaded replacement retains host share');
-});
-
-for (const name of ['song-detail', 'song-comments']) {
-  for (const type of [undefined, '', 'music']) {
-    test(`${name} shares its route song when music type is ${String(type)}`, async (t) => {
-      const f = activateHost(t, {
-        route: {
-          name,
-          resourceId: '42',
-          query: { ...(type === undefined ? {} : { type }), hash: OTHER_HASH, title: '页面歌曲' },
-        },
-      });
-      await flushShareCommands();
-      const part = sharePart('detail-share');
-      f.emitPart(part);
-      assert.equal(f.batches.length, 1);
-      f.commands.get('share-entry')({ partId: part.id });
-      await flushShareCommands();
-      assert.equal(f.dialogs.length, 1);
-      assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
-      assert.equal(f.states.at(-1).share.title, '页面歌曲');
-    });
-  }
-}
-
-test('comments share restores the host for unrelated routes, non-music and missing hashes', async (t) => {
-  const f = activateHost(t, {
-    route: { name: 'song-comments', resourceId: '42', query: { hash: OTHER_HASH } },
-  });
-  await flushShareCommands();
-  const part = sharePart('detail-share');
-  f.emitPart(part);
-  assert.equal(f.batches.length, 1);
-  for (const route of [
-    { name: 'song-comments', resourceId: '42', query: { type: 'mv', hash: OTHER_HASH } },
-    { name: 'song-comments', resourceId: '42', query: {} },
-    { name: 'album-detail', resourceId: '42', query: { hash: OTHER_HASH } },
-  ]) {
-    f.changeRoute(route);
-    assert.equal(f.batches.at(-1).handle.active, false);
-    f.commands.get('share-entry')({ partId: part.id });
-    await flushShareCommands();
-    assert.equal(f.dialogs.length, 0);
-    f.changeRoute({ name: 'song-comments', resourceId: '42', query: { hash: OTHER_HASH } });
-    assert.equal(f.batches.at(-1).handle.active, true);
-  }
-  f.revokeNavigation();
-  assert.equal(f.batches.at(-1).handle.active, false);
-});
-
-function sideSharePart(id = 'side-share') {
-  return {
-    ...sharePart('', id),
-    owner: 'apple-music-style',
-    surface: 'playback',
-    ancestorKey: 'playbackLyricTools',
-    visuals: { glyph: 'share', text: '' },
-  };
-}
-
-test('side share uses the current song independently of the active comments route', async (t) => {
-  const part = sideSharePart();
-  const f = activateHost(t, {
-    existingParts: [part],
-    route: { name: 'song-comments', resourceId: '42', query: { hash: OTHER_HASH } },
-  });
-  await flushShareCommands();
-  assert.equal(f.batches.length, 1, 'takes over a pre-existing side action');
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 1);
-  assert.equal(f.states.at(-1).share.hash, HASH);
-  f.changeTrack(OTHER_SONG);
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 1, 'reuses the active dialog');
-  assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
-});
-
-test('side share only takes over the skin share button on playback lyric tools', async (t) => {
-  const f = activateHost(t);
-  await flushShareCommands();
-  for (const [id, overrides] of [
-    ['host-action', { owner: '@host' }],
-    ['other-plugin', { owner: 'other-plugin' }],
-    ['wrong-surface', { surface: 'mini' }],
-    ['wrong-parent', { ancestorKey: 'other-tools' }],
-    ['comments-action', { visuals: { glyph: 'message-circle', text: '' } }],
-  ]) {
-    const part = { ...sideSharePart(id), ...overrides };
-    f.emitPart(part);
-    f.commands.get('share-entry')({ partId: part.id });
-  }
-  await flushShareCommands();
-  assert.equal(f.batches.length, 0);
-  assert.equal(f.dialogs.length, 0);
-});
-
-test('side share restores on invalid songs and takes over on same-source metadata completion', async (t) => {
-  const f = activateHost(t);
-  const part = sideSharePart();
-  f.emitPart(part);
-  assert.equal(f.batches.length, 1);
-  f.changeTrack({ ...CURRENT_SONG, hash: '' });
-  assert.equal(f.batches[0].handle.active, false);
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 0);
-  f.changeTrack(CURRENT_SONG);
-  assert.equal(f.batches.length, 2);
-  assert.equal(f.batches.at(-1).handle.active, true);
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.states.at(-1).share.hash, HASH);
-});
-
-test('side share refuses disabled, invalid and uncommitted targets and restores on glyph change', async (t) => {
-  const f = activateHost(t);
-  const part = sideSharePart();
-  f.emitPart(part);
-  const batch = f.batches[0].handle;
-  for (const state of ['disabled', 'invalid', 'loading']) {
-    part.state.enabled = state !== 'disabled';
-    part.valid = state !== 'invalid';
-    batch.state = state === 'loading' ? 'loading' : 'active';
-    f.commands.get('share-entry')({ partId: part.id });
-    await flushShareCommands();
-    assert.equal(f.dialogs.length, 0);
-  }
-  part.valid = true;
-  part.visuals.glyph = 'message-circle';
-  f.emitPart(part, 'changed', 'visuals');
-  assert.equal(batch.active, false);
-  part.visuals.glyph = 'share';
-  f.emitPart(part, 'changed', 'visuals');
-  assert.equal(f.batches.length, 2);
-  part.valid = false;
-  f.emitPart(part, 'removed');
-  assert.equal(f.batches.at(-1).handle.active, false);
-  const next = sideSharePart('side-share-recreated');
-  f.emitPart(next);
-  assert.equal(f.batches.length, 3);
-  f.dispose();
-  assert.ok(f.batches.every(({ handle }) => !handle.active));
-  assert.equal(f.ctx.player.currentTrackChanged.listenerCount, 0);
-});
-
-test('current-track and filtered part notifications do not respond to unrelated volume or geometry', (t) => {
-  const f = activateHost(t);
-  const part = sideSharePart();
-  f.emitPart(part);
-  const batch = f.batches[0].handle;
-  f.ctx.player.volumeChanged.emit();
-  f.emitPart(part, 'changed', 'geometry');
-  assert.equal(f.batches.length, 1);
-  assert.equal(batch.active, true);
-  assert.equal(f.ctx.player.currentTrackChanged.listenerCount, 1);
-  f.dispose();
-  assert.equal(f.ctx.player.currentTrackChanged.listenerCount, 0);
-});
-
-test('detail filtering + replacement uses route song rather than current playback', async (t) => {
-  const f = activateHost(t, {
-    route: {
-      name: 'song-detail',
-      resourceId: '42',
-      query: {
-        type: 'music',
-        hash: OTHER_HASH,
-        title: '详情歌曲',
-        artist: '详情歌手',
-        mixSongId: '42',
-      },
-    },
-  });
-  const unrelated = sharePart('other-action', 'unrelated');
-  unrelated.ancestorKey = 'songPageHeader';
-  unrelated.visuals.glyph = 'heart';
-  f.emitPart(unrelated);
-  assert.equal(f.batches.length, 0, 'glyph filter protects other buttons');
-
-  const part = sharePart('detail-share');
-  f.emitPart(part);
-  await flushShareCommands();
-  assert.equal(f.batches.length, 1);
-  const batch = f.batches[0];
-  assert.equal(batch.entries.length, 2);
-  assert.ok(batch.entries.every((entry) => entry.selector.id === part.id));
-  const definitions = batch.entries.map((entry) => entry.definition);
-  assert.ok(definitions.some((d) => d.operation === 'hide'));
-  assert.ok(
-    definitions.some(
-      (d) =>
-        d.operation === 'insert' &&
-        d.position === 'before' &&
-        d.component === 'qml/ShareAction.qml',
-    ),
-  );
-
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.states.at(-1).share.hash, OTHER_HASH);
-  assert.equal(f.states.at(-1).share.title, '详情歌曲');
-  assert.equal(f.states.at(-1).share.albumAudioId, '42');
-});
-
-test('detail replacement checks disabled + valid + active + song + route + membership', async (t) => {
-  const f = activateHost(t, {
-    route: {
-      name: 'song-detail',
-      resourceId: '42',
-      query: { type: 'music', hash: OTHER_HASH },
-    },
-  });
-  await flushShareCommands();
-  const part = sharePart('detail-share');
-  f.emitPart(part);
-  assert.equal(f.batches.length, 1);
-
-  part.state.enabled = false;
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 0, 'disabled target');
-  part.state.enabled = true;
-
-  part.valid = false;
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 0, 'invalid target');
-  part.valid = true;
-
-  f.commands.get('share-entry')({ partId: 'not-a-share-part' });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 0, 'unknown target');
-
-  f.batches[0].handle.state = 'loading';
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 0, 'replacement not committed');
-  f.batches[0].handle.state = 'active';
-
-  f.changeRoute({ name: 'song-detail', resourceId: '42', query: { type: 'music' } });
-  assert.equal(f.batches[0].handle.active, false);
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 0, 'song without valid hash');
-});
-
-test('invalid or unrelated detail routes restore native sharing; no playback fallback', async (t) => {
-  const f = activateHost(t, {
-    route: {
-      name: 'song-detail',
-      resourceId: '42',
-      query: { type: 'music', hash: OTHER_HASH },
-    },
-  });
-  const part = sharePart('detail-share');
-  f.emitPart(part);
-  await flushShareCommands();
-  assert.equal(f.batches.length, 1);
-  for (const route of [
-    { name: 'song-detail', resourceId: '99', query: { type: 'music' } },
-    { name: 'album-detail', resourceId: '99', query: { hash: HASH } },
-  ]) {
-    f.changeRoute(route);
-    f.commands.get('share-entry')({ partId: part.id });
-    await flushShareCommands();
-    assert.equal(f.batches[0].handle.active, false);
-    assert.equal(f.dialogs.length, 0);
-  }
-});
-
-test('unrelated song, route, part and settings notifications do not repeat takeover', async (t) => {
-  const initialRoute = {
-    name: 'song-detail',
-    resourceId: '42',
-    query: { type: 'music', hash: OTHER_HASH, title: '详情歌曲' },
-  };
-  const f = activateHost(t, { route: initialRoute });
-  await flushShareCommands();
-  const part = sharePart('detail-share');
-  f.emitPart(part);
-  assert.equal(f.batches.length, 1);
-  const originalBatch = f.batches[0].handle;
-
-  f.emitPart(part, 'changed');
-  f.emitPart(part, 'event');
-  f.changeRoute({
-    ...initialRoute,
-    query: { ...initialRoute.query, title: '只改标题', artist: '不影响' },
-  });
-  f.commands.get('set-share-username')({ enabled: false });
-  await flushShareCommands();
-  assert.equal(f.batches.length, 1);
-  assert.equal(originalBatch.active, true);
-
-  f.changeRoute({ ...initialRoute, query: { ...initialRoute.query, hash: HASH } });
-  assert.equal(f.batches.length, 1, 'existing replacement stays');
-  assert.equal(originalBatch.active, true);
-});
-
-test('revoking navigation restores detail sharing; cached song not reused', async (t) => {
-  const f = activateHost(t, {
-    route: {
-      name: 'song-detail',
-      resourceId: '42',
-      query: { type: 'music', hash: OTHER_HASH },
-    },
-  });
-  const part = sharePart('detail-share');
-  f.emitPart(part);
-  await flushShareCommands();
-  assert.equal(f.batches.length, 1);
-  f.revokeNavigation();
-  assert.equal(f.batches[0].handle.active, false);
-  f.changeRoute({ name: 'song-detail', resourceId: '99', query: { type: 'music', hash: HASH } });
-  const next = sharePart('detail-share', 'new-detail');
-  f.emitPart(next);
-  f.commands.get('share-entry')({ partId: next.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 0, 'navigation lease revoked');
-
-  clickPlayerShare(f);
-  await flushShareCommands();
-  assert.equal(f.states.at(-1).share.hash, HASH);
-});
-
-test('removed + recreated controls and disposal restore everything', async (t) => {
-  const f = activateHost(t);
-  await flushShareCommands();
-  emitPlayerbarReplacement(f, sharePart('playerbar-action-share', 'old-instance'));
-
-  const detail = sharePart('detail-share', 'detail-instance');
-  f.changeRoute({
-    name: 'song-detail',
-    resourceId: '42',
-    query: { type: 'music', hash: OTHER_HASH },
-  });
-  f.emitPart(detail);
-  assert.equal(f.batches.length, 1);
-  detail.valid = false;
-  f.emitPart(detail, 'removed');
-  assert.equal(f.batches[0].handle.active, false);
-
-  f.dispose();
-  assert.ok(f.batches.every((batch) => !batch.handle.active));
-  assert.ok(f.models.every((model) => !model.handle.active));
-  assert.ok(f.observers.every((observer) => !observer.handle.active));
-  assert.ok(f.contributions.every((contribution) => !contribution.handle.active));
-  f.emitPart(sharePart('playerbar-action-share', 'after-dispose'));
-  assert.equal(f.batches.length, 1);
-});
-
 test('activate registers native-entry commands without opening a dialog', (t) => {
   const f = activateHost(t);
   assert.deepEqual([...f.commands.keys()].sort(), [
@@ -2937,9 +2441,16 @@ test('activate registers native-entry commands without opening a dialog', (t) =>
     'select-template',
     'set-share-username',
     'share-current-card',
-    'share-entry',
     'short-link',
   ]);
+  // 歌曲分享走宿主统一分享处理器：不再追加「分享+」菜单项，也不替换播放栏/详情页/侧栏按钮
+  assert.equal(f.menus.size, 0);
+  assert.equal(f.playerbar.size, 0, '播放栏动作定义不再由插件覆盖');
+  assert.equal(f.contributions.length, 0);
+  assert.equal(f.models.length, 0, '不再向宿主部件注入模型');
+  assert.equal(f.observers.length, 0);
+  assert.equal(f.routeObservers.length, 0);
+  assert.equal(f.batches.length, 0);
   assert.deepEqual(f.states, []);
   assert.deepEqual(f.dialogs, []);
   assert.deepEqual(f.metadataCalls, []);
@@ -2955,7 +2466,6 @@ test('invalid native contexts stay untouched while the explicit current-song com
     selectSong(f, track);
   }
   await flushShareCommands();
-  assert.equal(f.batches.length, 0);
   assert.equal(f.notices.length, 3);
   for (const notice of f.notices)
     assert.deepEqual(notice, { level: 'warning', message: '当前没有正在播放的歌曲' });
@@ -4190,7 +3700,6 @@ test('dispose during showDialog closes the late handle and never reopens it', as
 
 // ---------- review regressions: session atomicity / async cleanup / cache ----------
 
-const shareMenuOf = (f) => [...f.menus.values()][0];
 const kugouChainOk = (id = '1AbC1234') =>
   operation({
     status: 200,
@@ -4208,9 +3717,7 @@ test('copy-link session switch copies original session and never publishes it ov
 
   const copyPromise = f.commands.get('copy-link')({ style: 'kugou-standard' });
   await flushShareCommands();
-  shareMenuOf(f).onSelect({
-    track: { ...OTHER_SONG, title: '另一首', artist: '其他歌手', hash: OTHER_HASH },
-  });
+  selectSong(f, { ...OTHER_SONG, title: '另一首', artist: '其他歌手', hash: OTHER_HASH });
   await flushShareCommands();
 
   pending.resolve({ status: 200, data: { err_code: 0, data: { id: '1AbC1234' } } });
@@ -4252,15 +3759,14 @@ test('openShare opens shell + dialog before async session enrichment', async (t)
   await flushShareCommands();
 
   assert.equal(f.dialogs.length, 1, 'dialog shell opens without waiting for async enrichment');
-  // shell 发布 + 恢复「分享用户名」的回填发布；两次都还是 shell 会话（元数据在途）
-  assert.equal(f.states.length, 2, 'shell published twice while enrichment is pending');
+  assert.equal(f.states.length, 1, 'only the shell publish exists while enrichment is pending');
   const shell = f.states[0];
   assert.equal(shell.card.name, '晴天');
   assert.equal(shell.card.artist, '周杰伦');
   assert.equal(shell.share.title, '晴天');
   assert.equal(shell.share.hash, HASH);
-  assert.equal(f.states[1].card.coverUrl, '', 'the refill publish must not carry metadata yet');
-  assert.equal(f.states[1].share.albumAudioId, '77');
+  assert.equal(shell.card.coverUrl, '', 'the shell publish must not carry metadata yet');
+  assert.equal(shell.share.albumAudioId, '77');
 });
 
 test('openSession runs resolveSong + sharerName in parallel', async (t) => {
@@ -4302,7 +3808,7 @@ test('openShare dialogActive unified error handling reports rejection', async (t
   f.ctx.playlist.tracks = () => {
     throw new Error('review queue failure');
   };
-  shareMenuOf(f).onSelect({ track: { hash: OTHER_HASH, title: 'x' } });
+  selectSong(f, { hash: OTHER_HASH, title: 'x' });
   await flushShareCommands();
   await flushShareCommands();
 
@@ -4386,6 +3892,7 @@ test('set-share-username rechecks disposed after sharerName before session + per
     request: (name) => (name === 'userDetail' ? pendingUser.op : operation([])),
   });
   selectSong(f, CURRENT_SONG);
+  await flushShareCommands();
   // openSession 的 sharerName 在途（memo）：命令停在同一 promise 上，dispose 后不得写存储
   const promise = f.commands.get('set-share-username')({ enabled: true });
   f.dispose();
@@ -4402,7 +3909,7 @@ test('kugou-standard cache key tracks title + duration + albumId', async (t) => 
   await f.commands.get('copy-link')({ style: 'kugou-standard' });
   const firstRequests = f.requests.length;
 
-  shareMenuOf(f).onSelect({ track: { ...base, title: 'B', duration: 200 } });
+  selectSong(f, { ...base, title: 'B', duration: 200 });
   await flushShareCommands();
   await f.commands.get('copy-link')({ style: 'kugou-standard' });
   assert.equal(f.requests.length, firstRequests + 1, 'title/duration changes require new chain');
@@ -4424,9 +3931,7 @@ test('kugou-standard cache key excludes concept-only ids', async (t) => {
   await f.commands.get('copy-link')({ style: 'kugou-standard' });
   const firstRequests = f.requests.length;
 
-  shareMenuOf(f).onSelect({
-    track: { ...base, albumAudioId: '99', sourceId: '99', aiSongId: '99' },
-  });
+  selectSong(f, { ...base, albumAudioId: '99', sourceId: '99', aiSongId: '99' });
   await flushShareCommands();
   await f.commands.get('copy-link')({ style: 'kugou-standard' });
   assert.equal(
@@ -4459,7 +3964,7 @@ test('kugou-concept cache key includes hash + album ids + source_id + ai_song_id
   await f.commands.get('copy-link')({ style: 'kugou-concept' });
   const firstRequests = f.requests.length;
 
-  shareMenuOf(f).onSelect({ track: { ...base, sourceId: '99' } });
+  selectSong(f, { ...base, sourceId: '99' });
   await flushShareCommands();
   await f.commands.get('copy-link')({ style: 'kugou-concept' });
   assert.equal(f.requests.length, firstRequests + 1);
@@ -4476,7 +3981,7 @@ test('kugouChain cache is a 128-entry LRU that refreshes recency on a hit', asyn
   // 返回本次操作新发出的 sharesong 请求数：1 = 走网络签发，0 = 命中缓存
   const signFor = async (i) => {
     const before = f.requests.length;
-    shareMenuOf(f).onSelect({ track: trackOf(i) });
+    selectSong(f, trackOf(i));
     await flushShareCommands();
     await f.commands.get('copy-link')({ style: 'kugou-standard' });
     return f.requests.length - before;
@@ -4619,18 +4124,6 @@ test('closing the share dialog drops the song session so late chain results stop
   assert.equal(f.states.length, statesBeforeResolve, 'no republish after the dialog closed');
 });
 
-test('detail share observer takes over a header part that already exists at activation', async (t) => {
-  const part = sharePart('detail-share');
-  const f = activateHost(t, {
-    existingParts: [part],
-    route: { name: 'song-detail', resourceId: '42', query: { type: 'music', hash: HASH } },
-  });
-  await flushShareCommands();
-  assert.equal(f.batches.length, 1, 'pre-existing parts are announced on observe');
-  assert.deepEqual(f.batches[0].entries[0].selector, { id: part.id });
-  assert.equal(f.batches[0].entries[0].definition.component, 'qml/ShareAction.qml');
-});
-
 test('failed songMetadata lookups are retried while resolved misses stay cached', async (t) => {
   const stripped = { hash: HASH, title: '晴天', artist: '周杰伦', albumAudioId: '77' };
   const failed = { state: 3, errorMessage: 'network down', errorCode: 'Network' };
@@ -4663,43 +4156,6 @@ test('failed songMetadata lookups are retried while resolved misses stay cached'
   );
 });
 
-test('ShareAction detail button pins the full icon-only geometry expression', () => {
-  const qml = readFileSync(
-    new URL('../plugins/music-share-plus/qml/ShareAction.qml', import.meta.url),
-    'utf8',
-  );
-  const start = qml.indexOf('id: detailAction');
-  assert.ok(start >= 0, 'ShareAction.qml lost the detailAction component');
-  // 只截 detailAction 这一个 Component，避免 iconAction 里的其它绑定混进来
-  const detail = qml.slice(
-    start,
-    qml.indexOf('Component', start) > 0 ? qml.indexOf('Component', start) : qml.length,
-  );
-
-  // 宽度门：够宽才放文案。比较方向、常量 8、三元两个分支都必须在场，
-  // 把 >= 写成 <=（或换成 > / <）都会让下面的整式匹配失败。
-  assert.match(
-    detail,
-    /display:\s*width \+ 8 >= labelExtent \? AbstractButton\.TextBesideIcon : AbstractButton\.IconOnly/,
-    'detailAction 的 display 绑定不再是「够宽才带文案」那条整式',
-  );
-  // labelExtent 定义式：漏掉任一项（glyph 间距 / 左右内边距 / 图标尺寸）都会低估所需宽度，
-  // 文案重新被挤裁；这条把「退让判断」的另一半钉住。
-  assert.match(
-    detail,
-    /readonly property real labelExtent:\s*labelMetrics\.implicitWidth \+ glyphSize \+ 8 \+ leftPadding \+ rightPadding/,
-    'detailAction 的 labelExtent 定义式被改动',
-  );
-  // 量宽用的隐藏 Text 必须绑回同一按钮的 text/font，否则 labelExtent 量的是默认字体
-  assert.match(
-    detail,
-    /Text\s*\{\s*id: labelMetrics\b[\s\S]*?text: soft\.text[\s\S]*?font: soft\.font/,
-  );
-  assert.match(detail, /visible: false/);
-  // 图标-only 退让只属于详情页按钮；播放器条的 icon 按钮不该带这套几何门
-  assert.ok(!qml.slice(0, start).includes('labelExtent'), 'labelExtent 泄漏到了 detailAction 之外');
-});
-
 // ---------- 第三轮加固：B 组行为锁 ----------
 
 /** 资源分享会话用的歌单入参（B3/B4/B6 共用，避免整段 metadata 字面量重复）。 */
@@ -4722,10 +4178,11 @@ const RESOURCE_PLAYLIST = {
 const conceptShortOk = (short) =>
   operation({ status: 200, data: { status: 1, err_code: 0, data: { short_path: short } } });
 
-/** 打开资源分享会话（handler 已注册后）。 */
+/** 打开资源分享会话（handler 已注册后），并把 handler 的接管布尔交回调用方。 */
 async function openResource(f, args) {
-  await f.sharingHandlers.get('kugou-resource-share').definition.handle(args);
+  const handled = await f.sharingHandlers.get('kugou-resource-share').definition.handle(args);
   await flushShareCommands();
+  return handled;
 }
 
 test('standard album resource share signs the t3 link with a generate/common POST, not sharesong.php', async (t) => {
@@ -5260,102 +4717,6 @@ test('D3 资源弹窗打开失败补 toast；Canceled 仍保持静默', async (t
   );
 });
 
-test('A2 navigation 租约失活后重连，详情页分享不再恒 null', async (t) => {
-  // 门：lease.activeChanged 只有 `if (!lease.active)` 的失活分支，没有重连。
-  // 宿主在页面回收时确实会 dispose（EchoPluginNavigation.cpp:143-146），此后
-  // navigationLease?.active 永远为 false → detailSong() 恒 null，详情页分享彻底哑掉。
-  const f = activateHost(t, {
-    route: { name: 'song-detail', resourceId: '42', query: { type: 'music', hash: HASH } },
-  });
-  await flushShareCommands();
-  assert.equal(f.routeObservers.length, 1, '激活时应 observe 一次路由');
-
-  const part = sharePart('detail-share');
-  f.emitPart(part);
-  await flushShareCommands();
-  assert.equal(f.batches.length, 1, '详情页分享入口应被接管');
-
-  f.revokeNavigation();
-  assert.equal(f.batches.at(-1).handle.active, false, '失活即释放批次');
-  await flushShareCommands();
-  assert.equal(f.routeObservers.length, 2, '租约失活后必须重新 observe 一次');
-  assert.equal(f.routeObservers[1].handle.active, true, '重连拿到的租约应在场');
-
-  f.commands.get('share-entry')({ partId: part.id });
-  await flushShareCommands();
-  assert.equal(f.dialogs.length, 1, '重连后 detailSong() 不再恒 null，点击要能开弹窗');
-
-  // 重连不得无限自我放大：再失活一次只再多一个观察器
-  f.revokeNavigation();
-  await flushShareCommands();
-  assert.equal(f.routeObservers.length, 3, '每次失活最多重连一次');
-
-  // 旧租约的失活信号必须整体忽略：既不能清掉现役路由，也不能再起一个观察器
-  const stale = f.routeObservers[0].handle;
-  assert.equal(stale.active, false);
-  const liveBatch = f.batches.at(-1);
-  stale.activeChanged.emit();
-  await flushShareCommands();
-  assert.equal(f.routeObservers.length, 3, '旧租约不得再触发重连');
-  assert.equal(liveBatch.handle.active, true, '旧租约不得清掉现役详情页批次');
-});
-
-test('A3 播放栏替换租约交替多次后不被重复 dispose（不堆积在 onDispose 表里）', async (t) => {
-  // 门：`entryLeases.push(playerbarReplacement)` 单调增长，失活分支只 dispose 不回滚数组，
-  // 于是停用插件时会对早已失活的句柄再 dispose 一次；长会话下这张表只增不减。
-  const f = activateHost(t);
-  await flushShareCommands();
-  for (const track of [EMPTY_SONG, CURRENT_SONG, EMPTY_SONG, CURRENT_SONG]) {
-    f.changeTrack(track);
-    await flushShareCommands();
-  }
-  const playerShares = f.contributions.filter((entry) => entry.id === 'player-share');
-  assert.equal(playerShares.length, 3, '交替三次可分享应起三个替换句柄');
-  assert.equal(playerShares[0].handle.active, false);
-  assert.equal(playerShares[1].handle.active, false);
-  assert.equal(playerShares[2].handle.active, true);
-
-  f.dispose();
-  for (const [index, entry] of playerShares.entries())
-    assert.equal(
-      entry.handle.disposeCalls,
-      1,
-      '替换句柄只能被 dispose 一次（第 ' + (index + 1) + ' 个重复回收）',
-    );
-});
-
-test('A4 菜单项与两处 observeChanges 注册失败各留一条告警（宿主原因只有 parts 侧可读）', async (t) => {
-  // 门：三处都直接 entryLeases.push(...)，注册失败（返回 null）完全静默。
-  // 对照同文件播放栏替换的判空 + errorMessage 写法（grep 锚：播放栏分享替换未注册）。
-  // 三处注册都在 activate() 里同步发生，必须先装捕获再激活
-  const { lines, restore } = captureWarnings();
-  const f = activateHost(t, {
-    failRegistrations: ['share-card', 'detail-share', 'playback-side-share'],
-  });
-  await flushShareCommands();
-  restore();
-  assert.equal(f.observers.length, 0, '注册失败不应记下观察者');
-  const relevant = lines.filter((line) => /注册失败|未注册/.test(line));
-  assert.equal(relevant.length, 3, '三处失败各一条日志，实得：' + lines.join(' | '));
-  // detail-share / playback-side-share 走 ctx.ui.parts，宿主在那上面挂了 errorMessage
-  // （EchoPluginUiParts.h:21），所以这两条能带上宿主给的原因。
-  for (const id of ['detail-share', 'playback-side-share'])
-    assert.ok(
-      relevant.some((line) => line.includes(id) && line.includes('A4 injected')),
-      '日志需点明失败项 ' + id + ' 并带宿主原因',
-    );
-  // share-card 走 ctx.ui，而 EchoPluginUi 上没有任何 error 面 —— 借 parts.errorMessage 冒充本次原因
-  // 会写出 `undefined`（菜单注册早于两处 observeChanges 失败）或上一次的部件错误（晚于）。
-  // 所以这里用逐字相等，而不是「不含 A4 injected」：后者在早退路径上会被 undefined 版绕过。
-  const menuLine = relevant.find((line) => line.includes('share-card'));
-  assert.ok(menuLine, '菜单项注册失败也要留日志');
-  assert.equal(
-    menuLine,
-    '[music-share-plus] 歌曲右键菜单项 share-card 注册失败，右键无「分享+」',
-    '菜单项失败没有宿主原因可读，行尾不得再接任何 error 值：' + menuLine,
-  );
-});
-
 test('A5 停用插件后在途的读取与注册失败不得再打日志', async (t) => {
   // 门：restoreShareLinkStyle / restoreResourceStyle / persistResourceStyle /
   // registerResourceShareHandler / registerKugouShareResolver 的 catch 漏了 `if (!disposed)`，
@@ -5479,10 +4840,11 @@ test('A13 A14 注释归位：存储键注释回到 RESOURCE_STYLE_KEY，失效�
 
 test('A15 RESOURCE_SHARE_IDS 与 ShareLinkStyle 同源，两个网页格式仍判为资源样式', async (t) => {
   const source = entrySource();
-  const block = source.slice(
-    source.indexOf('const RESOURCE_SHARE_IDS = new Set'),
-    source.indexOf('];', source.indexOf('const RESOURCE_SHARE_IDS = new Set')),
-  );
+  const start = source.indexOf('const RESOURCE_SHARE_IDS = new Set');
+  assert.ok(start >= 0, 'entry.ts 必须保留 RESOURCE_SHARE_IDS 声明');
+  const end = source.indexOf(']);', start);
+  assert.ok(end > start, 'RESOURCE_SHARE_IDS 声明必须以 ]); 收尾');
+  const block = source.slice(start, end);
   assert.ok(!/'echomusicnext-web'/.test(block), '集合里仍写死 echomusicnext-web 字面量');
   assert.ok(!/'echomusic-web'/.test(block), '集合里仍写死 echomusic-web 字面量');
 
@@ -5514,4 +4876,603 @@ test('A16 测试注释锚点改为可 grep 符号，不再写死行号', () => {
     entry.includes(anchor[1] + ' = new Map'),
     '注释声明的锚 ' + anchor[1] + ' 在 entry.ts 里 grep 不到',
   );
+});
+
+// ---------- 统一分享 handler（song-card-share）行为锁 ----------
+
+test('host song shares are taken over by the song-card-share handler with payload fields', async (t) => {
+  const f = activateHost(t);
+  await flushShareCommands();
+  const registration = f.sharingHandlers.get('song-card-share');
+  assert.ok(registration);
+  assert.deepEqual(registration.definition.types, ['song']);
+  assert.deepEqual([...f.sharingHandlers.keys()].sort(), [
+    'kugou-resource-share',
+    'song-card-share',
+  ]);
+
+  const handled = await registration.definition.handle({
+    target: {
+      type: 'song',
+      id: '  ' + HASH.toUpperCase() + '  ',
+      query: { albumAudioId: '77', albumId: '88' },
+    },
+    title: '  晴天  ',
+    metadata: {
+      title: '旧标题',
+      artist: '周杰伦',
+      album: '叶惠美',
+      coverUrl: 'https://example.com/current.jpg',
+      duration: 269,
+      hash: OTHER_HASH,
+      albumAudioId: '12345',
+    },
+    text: '',
+    url: '',
+    appUrl: '',
+    request: { context: null },
+  });
+  assert.equal(handled, true);
+  assert.equal(f.dialogs.length, 1);
+  assert.equal(f.dialogs[0].options.component, 'qml/ShareDialog.qml');
+  await flushShareCommands();
+  const state = f.states.at(-1);
+  assert.equal(state.share.hash, HASH, 'hash is normalized to lowercase');
+  assert.equal(state.share.title, '晴天', 'payload title overrides metadata title');
+  assert.equal(state.share.albumAudioId, '77', 'target.query.albumAudioId wins over metadata');
+  assert.equal(state.card.name, '晴天');
+  assert.equal(state.card.artist, '周杰伦');
+  assert.equal(state.card.album, '叶惠美');
+  assert.equal(state.card.duration, 269);
+  assert.ok(state.card.qrUrl.includes('album_audio_id=77'), state.card.qrUrl);
+  assert.deepEqual(f.textWrites, [], 'handler path never copies the link itself');
+  assert.deepEqual(f.notices, []);
+});
+
+test('song handler falls back to metadata songId/albumId and keeps metadata title', async (t) => {
+  const f = activateHost(t, {
+    ioValues: { 'share-link-style': 'kugou-standard' },
+    request: () => kugouChainOk(),
+  });
+  await flushShareCommands();
+  const handled = await f.sharingHandlers.get('song-card-share').definition.handle({
+    target: { type: 'song', id: HASH, query: { albumAudioId: 'not-digits', albumId: '0' } },
+    title: '   ',
+    metadata: { title: '来自元数据', artist: '陶喆', albumId: '983267', songId: '259479795' },
+    text: '',
+    url: '',
+    appUrl: '',
+    request: { context: null },
+  });
+  assert.equal(handled, true);
+  await flushShareCommands();
+  const state = f.states.at(-1);
+  assert.equal(state.card.name, '来自元数据');
+  assert.equal(state.share.albumAudioId, '259479795', 'metadata.songId backs albumAudioId');
+  const requestUrl = new URL(f.requests[0].url).searchParams.get('url');
+  assert.ok(requestUrl.includes('album_id=983267'), requestUrl);
+});
+
+test('song handler declines invalid targets and disposed state without toast or dialog', async (t) => {
+  const f = activateHost(t);
+  await flushShareCommands();
+  const registration = f.sharingHandlers.get('song-card-share');
+  const payload = (target) => ({
+    target,
+    title: '晴天',
+    metadata: { title: '晴天' },
+    text: '',
+    url: '',
+    appUrl: '',
+    request: { context: null },
+  });
+  for (const target of [
+    { type: 'playlist', id: HASH },
+    { type: 'artist', id: HASH },
+    { type: 'song', id: '' },
+    { type: 'song', id: 'not-a-hash' },
+    { type: 'song', id: '0'.repeat(31) },
+  ]) {
+    assert.equal(
+      await registration.definition.handle(payload(target)),
+      false,
+      JSON.stringify(target),
+    );
+  }
+  assert.deepEqual(f.notices, []);
+  assert.deepEqual(f.dialogs, []);
+  assert.deepEqual(f.states, []);
+
+  f.dispose();
+  assert.equal(registration.handle.active, false, 'dispose releases the handler registration');
+  assert.equal(await registration.definition.handle(payload({ type: 'song', id: HASH })), false);
+  assert.deepEqual(f.notices, []);
+  assert.deepEqual(f.dialogs, []);
+});
+
+test('song handler returns false on dialog open failure and true on user cancel', async (t) => {
+  muteWarnings(t);
+  const failed = activateHost(t, {
+    dialogOperation: { state: 3, errorMessage: 'No window available', errorCode: 'Unavailable' },
+  });
+  await flushShareCommands();
+  const handledFailure = await failed.sharingHandlers
+    .get('song-card-share')
+    .definition.handle(sharePayloadForTrack(CURRENT_SONG));
+  assert.equal(
+    handledFailure,
+    false,
+    'open failure must let the host fall back to its native copy-link',
+  );
+  assert.ok(
+    failed.notices.some((n) => n.level === 'warning' && n.message === '分享卡片打开失败'),
+    JSON.stringify(failed.notices),
+  );
+
+  const canceled = activateHost(t, {
+    dialogOperation: { state: 3, errorMessage: 'User dismissed the dialog', errorCode: 'Canceled' },
+  });
+  await flushShareCommands();
+  const handledCancel = await canceled.sharingHandlers
+    .get('song-card-share')
+    .definition.handle(sharePayloadForTrack(CURRENT_SONG));
+  assert.equal(handledCancel, true, 'Esc / mask cancel must not trigger the host copy fallback');
+  assert.deepEqual(canceled.notices, []);
+});
+
+test('song handler registration failure warns and leaves the resource handler active', async (t) => {
+  const warnings = captureWarnings();
+  t.after(warnings.restore);
+  const f = activateHost(t, { failRegistrations: ['song-card-share'] });
+  await flushShareCommands();
+  assert.equal(f.sharingHandlers.has('song-card-share'), false);
+  assert.ok(f.sharingHandlers.has('kugou-resource-share'), 'resource handler still registers');
+  assert.ok(
+    warnings.lines.some((line) => line.includes('歌曲分享 handler 注册失败，保留宿主默认分享')),
+    warnings.lines.join(' | '),
+  );
+});
+
+test('sharing permission denial leaves both handlers unregistered without noise', async (t) => {
+  const warnings = captureWarnings();
+  t.after(warnings.restore);
+  const f = activateHost(t, { permissionRequest: () => operation(false) });
+  await flushShareCommands();
+  assert.equal(f.sharingHandlers.size, 0);
+  assert.deepEqual(f.dialogs, []);
+  assert.deepEqual(warnings.lines, []);
+});
+
+// ---------- 第四轮：统一管道审查后的行为锁（2026-12-22）----------
+
+test('弹窗在场时换歌：handler 立刻返回 true，不等元数据与昵称', async (t) => {
+  // 门：dialogActive 分支曾 `await openSession(...)`。宿主把整条分享动作串行化
+  // （SharingCommands::shareTarget 的 m_pendingShare）并给每个 handler 15s 期限，
+  // 挂住 promise 期间所有分享入口静默失效，超时后宿主还会擅自复制一次。
+  const metadata = pendingOperation();
+  const f = activateHost(t, {
+    track: CURRENT_SONG,
+    metadata: (name) => (name === 'songMetadata' ? metadata.op : operation([])),
+  });
+  assert.equal(await invokeSongHandler(f, CURRENT_SONG), true, '首次分享已接管');
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+
+  // 不 await 这条 promise：修复前它被在途元数据挂住，正是要测的阻塞点。
+  let settled = 'pending';
+  const second = invokeSongHandler(f, {
+    hash: OTHER_HASH,
+    title: '换歌',
+    albumAudioId: '88',
+  }).then((value) => {
+    settled = value;
+    return value;
+  });
+  void second.catch(() => {});
+  await flushShareCommands();
+  assert.equal(settled, true, '换歌的接管结果不得压在在途元数据后面');
+  assert.equal(f.dialogs.length, 1, '换歌只切内容，不再叠一层弹窗');
+  assert.equal(f.states.at(-1).share.hash, OTHER_HASH, 'shell 发布已在切换当帧完成');
+
+  metadata.resolve([CURRENT_SONG]);
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1);
+});
+
+test('dialogActive 换歌时会话构建抛错仍算已接管，只补一条警告', async (t) => {
+  muteWarnings(t);
+  const f = activateHost(t, { track: CURRENT_SONG });
+  assert.equal(await invokeSongHandler(f, CURRENT_SONG), true);
+  await flushShareCommands();
+  f.ctx.playlist.snapshot = [{ key: 'broken', active: true, count: 1 }];
+  f.ctx.playlist.tracks = () => {
+    throw new Error('review switch failure');
+  };
+  assert.equal(await invokeSongHandler(f, { hash: OTHER_HASH, title: 'x' }), true);
+  await flushShareCommands();
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 1, '异常不得触发第二次开弹窗');
+  assert.ok(
+    f.notices.some((n) => n.level === 'warning' && n.message === '分享卡片打开失败'),
+    JSON.stringify(f.notices),
+  );
+});
+
+test('弹窗开启中重复点击：handler 报已接管，宿主才不会顺手复制链接', async (t) => {
+  const dialog = pendingOperation();
+  const f = activateHost(t, { track: CURRENT_SONG, dialogOperation: dialog.op });
+  const first = invokeSongHandler(f, CURRENT_SONG);
+  void first.catch(() => {});
+  await flushShareCommands();
+  assert.equal(await invokeSongHandler(f, CURRENT_SONG), true, 'dialogOpening 守卫必须返回 true');
+  assert.equal(f.dialogs.length, 1);
+  dialog.resolve(f.dialogs[0].handle);
+  await flushShareCommands();
+});
+
+test('取昵称期间关掉用户名开关：歌曲会话按当前开关落笔', async (t) => {
+  // 门：sharerName() 只在「取」的时候看开关，在途 promise 落笔时又无开关判断，
+  // 关档后迟到的昵称会把「EchoMusicNext用户」顶回去（两套 revision 各守一条链路）。
+  const user = pendingOperation();
+  const f = activateHost(t, { track: { hash: HASH, title: '晴天', albumAudioId: '77' } });
+  f.ctx.kugou.request = (name) => {
+    if (name === 'userDetail') return user.op;
+    if (name === 'songMetadata') return operation([CURRENT_SONG]);
+    return operation([]);
+  };
+  selectSong(f, { hash: HASH, title: '晴天', albumAudioId: '77' });
+  await flushShareCommands();
+  f.commands.get('set-share-username')({ enabled: false });
+  await flushShareCommands();
+  assert.ok(f.states.at(-1).share.text.startsWith('EchoMusicNext用户'), f.states.at(-1).share.text);
+
+  user.resolve({ nickname: '串档用户' });
+  await flushShareCommands();
+  assert.ok(
+    !f.states.at(-1).share.text.includes('串档用户'),
+    '迟到的昵称不得覆盖已关闭的开关：' + f.states.at(-1).share.text,
+  );
+});
+
+test('取昵称期间关掉用户名开关：资源会话同样按当前开关落笔', async (t) => {
+  const user = pendingOperation();
+  const f = activateHost(t);
+  f.ctx.kugou.request = (name) => (name === 'userDetail' ? user.op : operation([]));
+  await flushShareCommands();
+  assert.equal(await openResource(f, RESOURCE_PLAYLIST), true);
+  f.commands.get('set-share-username')({ enabled: false });
+  await flushShareCommands();
+  user.resolve({ nickname: '串档用户' });
+  await flushShareCommands();
+  const resource = f.states.at(-1).resource;
+  assert.ok(!resource.text.includes('串档用户'), resource.text);
+  assert.ok(resource.text.includes('EchoMusicNext用户'), resource.text);
+});
+
+test('A1 歌曲侧：旧弹窗补发 closed 不得丢弃现役句柄与会话', async (t) => {
+  // 门：歌曲弹窗的 closed 回调缺身份门（资源侧已有），旧句柄补发一次 closed
+  // 就把现役会话清掉：复制入口直接拒绝，弹窗还在但状态不再跟随。
+  const f = activateHost(t, { track: CURRENT_SONG });
+  assert.equal(await invokeSongHandler(f, CURRENT_SONG), true);
+  await flushShareCommands();
+  const stale = f.dialogs[0].handle;
+  stale.close();
+  await flushShareCommands();
+  assert.equal(await invokeSongHandler(f, CURRENT_SONG), true);
+  await flushShareCommands();
+  assert.equal(f.dialogs.length, 2, '真关一次后应能重开');
+  const live = f.dialogs[1].handle;
+
+  stale.closed.emit();
+  await flushShareCommands();
+  assert.deepEqual(await f.commands.get('copy-link')(), { ok: true });
+  assert.equal(f.textWrites.length, 1, JSON.stringify(f.textWrites));
+
+  // 守卫不能过宽：关掉现役弹窗仍要丢会话
+  live.close();
+  await flushShareCommands();
+  assert.deepEqual(await f.commands.get('copy-link')(), { ok: false });
+  assert.equal(f.textWrites.length, 1);
+});
+
+test('资源 handler 注册失败要留下警告，歌曲接管保持有效', async (t) => {
+  // 门：资源侧 `if (!registration) return;` 静默吞掉失败，用户与日志都看不到
+  // 「歌单/歌手/专辑仍走宿主默认分享」的原因（歌曲侧有警告，这里补齐对称）。
+  const warnings = captureWarnings();
+  t.after(warnings.restore);
+  const f = activateHost(t, { failRegistrations: ['kugou-resource-share'] });
+  await flushShareCommands();
+  assert.equal(f.sharingHandlers.has('kugou-resource-share'), false);
+  assert.ok(f.sharingHandlers.has('song-card-share'), '歌曲 handler 不受影响');
+  assert.ok(
+    warnings.lines.some((line) => line.includes('资源分享 handler 注册失败，保留宿主默认分享')),
+    warnings.lines.join(' | '),
+  );
+});
+
+test('handler 抛错必须收敛为 false，让宿主回退原生复制', async (t) => {
+  muteWarnings(t);
+  const f = activateHost(t, { track: CURRENT_SONG });
+  await flushShareCommands();
+  const boom = {
+    get target() {
+      throw new Error('review payload failure');
+    },
+  };
+  const song = f.sharingHandlers.get('song-card-share');
+  const resource = f.sharingHandlers.get('kugou-resource-share');
+  assert.equal(await song.definition.handle(boom), false, '歌曲 handler 不得把异常抛给宿主');
+  assert.equal(await resource.definition.handle(boom), false, '资源 handler 不得把异常抛给宿主');
+  assert.deepEqual(f.dialogs, []);
+});
+
+test('空白歌手 id 判为未接管，而不是抛出打断统一管道', async (t) => {
+  muteWarnings(t);
+  const f = activateHost(t);
+  await flushShareCommands();
+  const handled = await openResource(f, {
+    target: { type: 'artist', id: '   ' },
+    title: '陶喆',
+    metadata: null,
+    text: '',
+    url: '',
+    appUrl: '',
+    request: { context: null },
+  });
+  assert.equal(handled, false, '只有空白符的 singerId 必须走宿主兜底');
+  assert.deepEqual(f.dialogs, []);
+});
+
+test('export-failed 在插件停用后不再补提示', async (t) => {
+  muteWarnings(t);
+  const f = activateHost(t, { track: CURRENT_SONG });
+  assert.equal(f.commands.get('export-failed')({ message: '画布太小' }), null);
+  assert.deepEqual(f.notices, [{ level: 'warning', message: '画布太小' }]);
+  f.dispose();
+  assert.equal(f.commands.get('export-failed')({ message: '迟到的失败' }), null);
+  assert.equal(f.notices.length, 1, JSON.stringify(f.notices));
+});
+
+test('export-image 在插件停用后不再写剪贴板也不补提示', async (t) => {
+  // 门：命令首行缺 disposed 门（其余命令都有），停用后迟到的 QML 回调
+  // 仍会往宿主剪贴板写一张没人再看的图。
+  muteWarnings(t);
+  const f = activateHost(t, { track: CURRENT_SONG });
+  f.dispose();
+  assert.deepEqual(
+    await f.commands.get('export-image')({
+      dataUrl: 'data:image/png;base64,TQ==',
+      width: 750,
+      height: 1000,
+    }),
+    { ok: false, width: 750, height: 1000 },
+  );
+  assert.deepEqual(f.imageWrites, []);
+  assert.deepEqual(f.notices, []);
+});
+
+test('标准版专辑迟到的 t3 短链落在现役会话上，面板与剪贴板同一条链接', async (t) => {
+  // 门：写 albumSignedUrl 用「会话对象身份」，重新发布用「targetId」——重开同一张专辑
+  // 后两者会分裂：复制拿到短链，面板仍显示长链。
+  const ALBUM_ID = '983267';
+  const sign = pendingOperation();
+  const f = activateHost(t, {
+    ioValues: { 'share-resource-link-style': 'kugou-standard' },
+    request: (options) =>
+      options.method === 'POST' ? sign.op : conceptShortOk('https://t1.kugou.com/ConceptOnlyG8V2'),
+  });
+  await flushShareCommands();
+  const payload = {
+    target: { type: 'album', id: ALBUM_ID },
+    title: '黑色柳丁',
+    metadata: { album_id: ALBUM_ID, album_title: '黑色柳丁', singer_name: '陶喆' },
+    text: '',
+    url: '',
+    appUrl: '',
+    request: { context: null },
+  };
+  assert.equal(await openResource(f, payload), true);
+  assert.equal(await openResource(f, payload), true, '重开同一张专辑仍算已接管');
+  const longUrl = f.states.at(-1).resource.url;
+  assert.ok(longUrl.includes('m.kugou.com/share'), longUrl);
+
+  sign.resolve({
+    status: 200,
+    data: { errcode: 0, status: 1, data: 'https://t3.kugou.com/LateSign' },
+  });
+  await flushShareCommands();
+  const state = f.states.at(-1).resource;
+  assert.equal(state.url, 'https://t3.kugou.com/LateSign', state.url);
+  assert.ok(state.text.includes('https://t3.kugou.com/LateSign'), state.text);
+  assert.deepEqual(await f.commands.get('copy-resource-link')(), { ok: true });
+  assert.ok(f.textWrites.at(-1).includes('https://t3.kugou.com/LateSign'), f.textWrites.at(-1));
+});
+
+test('宿主已授予 sharing 权限时不再重复申请', async (t) => {
+  // 门：granted() 短路一旦被改坏，每次激活都会弹一次授权申请；此前只覆盖「未授予」一侧。
+  const warnings = captureWarnings();
+  t.after(warnings.restore);
+  const f = activateHost(t, { permissionGranted: true, track: CURRENT_SONG });
+  await flushShareCommands();
+  assert.deepEqual(f.permissionRequests, [], '已授权不该再申请');
+  assert.ok(f.sharingHandlers.has('song-card-share'));
+  assert.ok(f.sharingHandlers.has('kugou-resource-share'));
+  assert.deepEqual(warnings.lines, []);
+});
+
+test('资源 handler 逐类拒绝不可接管的目标，宿主保留原生复制', async (t) => {
+  muteWarnings(t);
+  const f = activateHost(t);
+  await flushShareCommands();
+  const resource = f.sharingHandlers.get('kugou-resource-share').definition;
+  const cases = [
+    ['宿主未声明的资源类型', { target: { type: 'plugin', id: 'miaomiao' }, title: '' }],
+    ['一起听房间', { target: { type: 'listen-together', id: 'room-1' }, title: '' }],
+    ['空目标 id', { target: { type: 'album', id: '' }, title: '黑色柳丁' }],
+    ['非数字专辑 id', { target: { type: 'album', id: 'abc' }, title: '黑色柳丁' }],
+    ['歌单缺可用 metadata', { target: { type: 'playlist', id: 'x' }, title: '' }],
+  ];
+  for (const [name, payload] of cases) {
+    const handled = await resource.handle({
+      metadata: null,
+      text: '',
+      url: '',
+      appUrl: '',
+      request: { context: null },
+      ...payload,
+    });
+    assert.equal(handled, false, name + ' 必须交给宿主兜底');
+  }
+  assert.deepEqual(f.dialogs, [], '任何拒绝分支都不该开弹窗');
+  assert.deepEqual(f.states, [], '任何拒绝分支都不该改动发布状态');
+});
+
+test('歌曲 handler 兼容宿主 query 缺省、空对象与空串三种入参形状', async (t) => {
+  muteWarnings(t);
+  const f = activateHost(t);
+  await flushShareCommands();
+  const song = f.sharingHandlers.get('song-card-share').definition;
+  const shapes = [
+    ['无 query 字段', { type: 'song', id: HASH }],
+    ['空 query', { type: 'song', id: HASH, query: {} }],
+    ['query 为空串', { type: 'song', id: HASH, query: '' }],
+    ['query 为数字', { type: 'song', id: HASH, query: 7 }],
+    ['query 带 albumAudioId', { type: 'song', id: HASH, query: { albumAudioId: '77' } }],
+  ];
+  for (const [name, target] of shapes) {
+    const handled = await song.handle({
+      target,
+      title: '晴天',
+      metadata: null,
+      text: '',
+      url: '',
+      appUrl: '',
+      request: { context: null },
+    });
+    assert.equal(handled, true, name + ' 仍应接管分享');
+    await flushShareCommands();
+    assert.equal(f.states.at(-1).share.hash, HASH, name);
+    assert.equal(f.states.at(-1).share.title, '晴天', name);
+  }
+  assert.equal(f.dialogs.length, 1, '五种形状共用同一个已开弹窗');
+  assert.equal(f.notices.length, 0, JSON.stringify(f.notices));
+});
+
+test('包内版本常量与 manifest.json 保持一致', () => {
+  const manifest = JSON.parse(
+    readFileSync(new URL('../plugins/music-share-plus/manifest.json', import.meta.url), 'utf8'),
+  );
+  const source = readFileSync(
+    new URL('../plugins/music-share-plus/src/entry.ts', import.meta.url),
+    'utf8',
+  );
+  const declared = source.match(/const PLUGIN_VERSION = '([^']+)'/);
+  assert.ok(declared, 'entry.ts 必须保留 PLUGIN_VERSION 常量声明');
+  assert.equal(declared[1], manifest.version, '包内版本必须与 manifest.json 一致');
+});
+
+// ================= 第五轮：清单卫生（2026-12-22） =================
+
+/** 插件全部 TS / QML 源码（不含 webp 等资源），清单核验的「实际调用面」。 */
+function pluginSources() {
+  const base = new URL('../plugins/music-share-plus/', import.meta.url);
+  return readdirSync(base, { recursive: true })
+    .map((entry) => String(entry).split(/[\\/]/).join('/'))
+    .filter((rel) => /\.(ts|qml)$/.test(rel))
+    .map((rel) => readFileSync(new URL(rel, base), 'utf8'))
+    .join('\n');
+}
+
+/**
+ * 声明的 feature → 源码里必须出现的调用锚点。
+ * 统一分享管道接管前，插件靠 ui.parts / ui.songMenu 替换宿主按钮，用 ui.navigation 跳转；
+ * 迁移后这些调用全删了，声明却留着 —— kugou-share 套件只钉「用到的必须声明」，
+ * 抓不到这种反向漂移，所以在这里补一条双向闸。
+ */
+const USED_FEATURES = [
+  ['lifecycle', 'ctx.onDispose'],
+  ['operations', 'awaitOperation'],
+  ['commands', 'registerCommand'],
+  ['playback.queue', 'ctx.playlist'],
+  ['playback.currentTrack', 'currentTrack'],
+  ['kugou.api', 'ctx.kugou'],
+  ['kugou.playlistSpecialId', "'playlistDetails'"],
+  ['net.request', 'ctx.net.request'],
+  ['sharing.resolvers', 'registerResolver'],
+  ['sharing.handlers', 'registerHandler'],
+  ['ui.dialogs', 'showDialog'],
+  ['ui.dialogs.loading', 'loadingComponent'],
+  ['storage', 'ctx.io.readValue'],
+  ['ui.settings', 'registerSettings'],
+  ['ui.state', 'ctx.ui.setState'],
+  ['ui.toast', 'ctx.toast'],
+  ['graphics.imageCapture', 'ImageCapture {'],
+  ['clipboard.write', 'clipboard.writeImage('],
+  ['clipboard.writeImageCapture', 'writeImageCapture('],
+];
+
+const USED_CAPABILITIES = [
+  ['kugouApi', 'ctx.kugou'],
+  ['unrestrictedNetwork', 'ctx.net.request'],
+  ['sharing', 'ctx.sharing'],
+];
+
+const readManifest = () =>
+  JSON.parse(
+    readFileSync(new URL('../plugins/music-share-plus/manifest.json', import.meta.url), 'utf8'),
+  );
+
+test('requires.features 与实际调用面一致：不缺也不留僵尸声明', () => {
+  const manifest = readManifest();
+  const sources = pluginSources();
+  const declared = new Set(manifest.requires.features);
+  for (const [feature, anchor] of USED_FEATURES) {
+    assert.ok(declared.has(feature), `未声明仍在调用的 feature: ${feature}`);
+    assert.ok(sources.includes(anchor), `${feature} 已声明但源码里找不到调用锚点 ${anchor}`);
+  }
+  const stale = [...declared].filter(
+    (feature) => !new Set(USED_FEATURES.map(([f]) => f)).has(feature),
+  );
+  assert.deepEqual(stale, [], `声明了但源码从未使用的 feature: ${stale.join(', ')}`);
+});
+
+test('capabilities 与实际调用面一致：不留僵尸声明', () => {
+  const manifest = readManifest();
+  const sources = pluginSources();
+  for (const [capability, anchor] of USED_CAPABILITIES) {
+    assert.ok(
+      manifest.capabilities.includes(capability),
+      `未声明仍在使用的 capability: ${capability}`,
+    );
+    assert.ok(sources.includes(anchor), `${capability} 已声明但源码里找不到调用锚点 ${anchor}`);
+  }
+  const stale = manifest.capabilities.filter(
+    (capability) => !new Set(USED_CAPABILITIES.map(([c]) => c)).has(capability),
+  );
+  assert.deepEqual(stale, [], `声明了但源码从未使用的 capability: ${stale.join(', ')}`);
+});
+
+test('声明的 feature 与 capability 都存在于宿主契约', async () => {
+  const manifest = readManifest();
+  const contract = await loadContract();
+  for (const feature of manifest.requires.features) {
+    assert.ok(contract.features.includes(feature), `feature 不在宿主契约里: ${feature}`);
+  }
+  for (const capability of manifest.capabilities) {
+    assert.ok(
+      contract.capabilities.includes(capability),
+      `capability 不在宿主契约里: ${capability}`,
+    );
+  }
+});
+
+test('1.0.8 尚未发布：清单不带 distribution，宿主门槛保持 0.1.16', () => {
+  const manifest = readManifest();
+  assert.equal(manifest.version, '1.0.8');
+  assert.equal(
+    manifest.requires.hostVersion,
+    '>=0.1.16',
+    'playback.currentTrack 自 0.1.16 才有，门槛不能降',
+  );
+  assert.equal(manifest.distribution, undefined, '未发布版本不得填 Release URL（AGENTS.md）');
 });

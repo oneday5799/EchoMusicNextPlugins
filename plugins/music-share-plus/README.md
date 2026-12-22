@@ -16,10 +16,11 @@
 | `kugou-concept`     | 酷狗概念版    | `{username}分享了{歌手}的单曲《{歌名}》，快去听听吧\n{链接} （@酷狗概念版）`（无歌手→`{username}分享了单曲《…》`）；链接 `t1.kugou.com/<id>`；失败回退 `h5.kugou.com/...?hash=…&album_audio_id=…`；与二维码同一 `t1` 短链             |
 
 命令：`share-current-card`、`select-template`、`select-share-link-style {id}`、
-`copy-link {style?}`、`short-link {hash, albumAudioId?}`、`export-image`、`export-failed`、`share-entry`。
+`copy-link {style?}`、`short-link {hash, albumAudioId?}`、`export-image`、`export-failed`。
 `copy-link` 的 `style` 可一次性覆盖格式，不改当前选中。
-资源分享（歌单/歌手/专辑）命令：`select-resource-style {id}`、`copy-resource-link {style?}`、
-`set-share-username {enabled}`（分享文案里的「EchoMusicNext用户」署名开关）。
+资源分享（歌单/歌手/专辑）命令：`select-resource-style {id}`、`copy-resource-link {style?}`。
+`set-share-username {enabled}` 是插件设置页开关，同时作用于歌曲与资源分享文案里的署名
+（关闭时署名固定为「EchoMusicNext用户」）。
 
 ## 分享链接识别
 
@@ -94,20 +95,34 @@ generate/common 才给 `c_` 前缀的专辑短链，与真实 App 20.9.0 捕获�
 
 ## 接管范围与宿主要求
 
-最低宿主版本：**0.1.16**——`manifest.json` 的 `requires.hostVersion` 写的是 `">=0.1.16"`（与 `packages/sdk/host-contract.json` 的契约版本一致），宿主据此判断是否加载本插件。
+最低宿主版本：**0.1.16**——`manifest.json` 的 `requires.hostVersion` 写的是 `">=0.1.16"`（与 `packages/sdk/host-contract.json` 的契约版本一致），宿主据此判断是否加载本插件。门槛由 `playback.currentTrack` 顶着（`sharing.handlers` 自 0.1.13 就有）。
 
-本插件会把宿主原有的分享入口换成自己的 `ShareAction`，实测接管范围：
+`requires.features` 与 `capabilities` 只列源码真在调用的项，`tests/music-share-plus.test.mjs` 有双向闸。多声明一条，老宿主就会在 `PluginPackage` 的清单校验里把包判为 incompatible（「Required feature is unavailable」），白白缩小可安装范围；`ui.songMenu` / `ui.parts` / `ui.parts.changes` / `ui.composition` / `ui.transactions` / `ui.navigation` 与 `navigation` capability 是 UI 替换时代的遗留，统一管道迁移后已随本轮删除。
 
-- **播放栏**：`ctx.ui.parts.contribute('player-share', …)` 替换（grep 锚：`playerbarReplacement = ctx.ui.parts.contribute`）。
-- **详情页**：**仅接管展开态**的 `EchoSoftButton`。宿主 `SongDetailPage.qml` 的收起态分享按钮是 `EchoIconButton { objectName: "songShareCollapsed" }`（grep 锚：`songShareCollapsed`），其 `EchoUiPart.role` 为 `control.iconButton`（`EchoIconButton.qml` 的 `publicPart`），而插件选择器写的是 `role: 'control.button'`（详情替换件，grep 锚：`detail-share`），宿主按精确角色匹配（`EchoUiPartRegistry.cpp` 里的 `role != part.role()`）→ 窄窗口收起态**不接管**，仍是原生分享。
-- **播放页侧栏**：兄弟插件 `apple-music-style` 的 `playbackLyricTools` 下 `control.button`。
-- **歌曲右键菜单**：另加「分享+」一项，不改宿主原有「分享」。
-- **歌单 / 歌手 / 专辑**：宿主分享入口由插件接管（见上文「资源分享」）。
+歌曲分享通过宿主统一分享管道接管：插件用 `ctx.sharing.registerHandler('song-card-share', { types: ['song'] })`
+注册 handler（`sharing.handlers` feature），不替换任何宿主按钮，也不往歌曲右键菜单里追加「分享+」。
+右键「分享」、歌曲详情页、播放栏、播放页侧栏与搜索等原生入口都保留宿主界面，经宿主分享管道进入本 handler：
 
-替换失败时的回退：`contribute` 返回空时，插件只打一条 `console.warn`
-（grep 锚：「播放栏分享替换未注册，保留宿主入口」）并**保留宿主原生入口**——
-也就是说部件被别的插件占走、或宿主不提供该槽位时，用户看到的还是原生分享按钮，
-功能不会消失，只是少了「分享+」的定制样式与模板。详情页与播放页侧栏两处替换同样按这个口径处理。
+- 目标有效（32 位十六进制 hash）：打开 `ShareDialog.qml` 并返回 `true`，宿主不再复制链接；
+  弹窗已在场时换歌只重发状态并立刻返回 `true`（元数据与署名在后台补齐，补齐失败只 toast +
+  写日志，不改接管结果——宿主对每个 handler 有 15s 期限，且整条分享动作串行化，挂住 promise
+  会让期间的分享入口静默失效）；弹窗正在打开时同样返回 `true`。
+- 目标无效（本地音乐等无 hash）、已停用或弹窗打开失败：返回 `false`（失败会 toast「分享卡片打开失败」并写日志），
+  宿主按原流程回退复制链接；用户在加载中按 Esc / 点遮罩取消（`Canceled`）返回 `true`，避免取消后反而触发复制。
+- handler 内部抛错一律收敛为 `false`：宿主只在收到 `true` 时认为已接管，异常既不会弹窗也不会复制。
+- 歌单 / 歌手 / 专辑：同一管道上的 `kugou-resource-share` handler（见上文「资源分享」）。
+
+handler 入参只取宿主 payload 的 `target` / `title` / `metadata`：`title` 优先，缺省用 `metadata.title`；
+`target.query.albumAudioId` / `metadata.songId` 作为 `albumAudioId`，`target.query.albumId` / `metadata.albumId`
+作为 `albumId`，都经正整数校验后才采用。宿主只对歌曲与歌单下发 `metadata`，专辑与歌手只有
+`target.id` + `title`，因此专辑取 `album_id`（缺省回退 `target.id`，必须是正整数），
+歌手直接用 `target.id`（非空即可，进 URL 时编码）；形状不合即判为未接管，交给宿主原生复制。注册失败只打一条 `console.warn`
+（「歌曲分享 handler 注册失败，保留宿主默认分享」/「资源分享 handler 注册失败，保留宿主默认分享」）
+并保留宿主默认分享；未授予 `sharing` 权限时不注册任何 handler。
+
+排查「分享按钮没被接管」：先看插件是否被加载（低于 `requires.hostVersion` 的宿主会直接判为
+不兼容、不加载），再看宿主日志里 `SharingExtensions` / `music-share-plus` 的告警；两者都正常
+时才需要看 handler 的返回值。
 
 ## 开发
 
@@ -115,7 +130,7 @@ generate/common 才给 `c_` 前缀的专辑短链，与真实 App 20.9.0 捕获�
 node --import ./tests/helpers/register-echo-sdk.mjs --test \
   tests/music-share-plus.test.mjs tests/music-share-plus-kugou-share.test.mjs
 npx echo-plugin build plugins/music-share-plus --out dist
-npx echo-plugin validate dist/music-share-plus-1.0.7.echomod
+npx echo-plugin validate dist/music-share-plus-1.0.8.echomod
 ```
 
 Shader：5 个 `.frag` → `.qsb`；QML `SplitButton`；`Theme.floating`。见 `AGENTS.md`（根）。
