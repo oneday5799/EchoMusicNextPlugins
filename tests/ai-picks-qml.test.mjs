@@ -702,7 +702,8 @@ test('the footer carries the four empty states and the header carries the totals
  */
 test('the second sticky header carries generate, tabs, search and the sort row', async () => {
   const source = codeOf(await readFile(PAGE, 'utf8'));
-  // 实测 4667 → 预算 5400（宿主 0.1.17 退让那轮之后复量，量的是 codeOf 之后的源码；工具栏是本页最大的一块）
+  // 实测 4671 → 预算 5400（宿主 0.1.17 退让那轮之后复量，生成区换成 EchoTextArea 后 2026-12-23 再复量一次；
+  // 量的是 codeOf 之后的源码，注释不进这个数；工具栏是本页最大的一块）
   const toolbar = slice(source, 'id: toolbar', 'EchoMenu {', 'toolbar block', 5400);
   assert.match(source, /stickyTop:\s*pageHeader\.height/);
   assert.match(source, /flowPosition:\s*detailHeader\.expandedHeight/);
@@ -716,7 +717,16 @@ test('the second sticky header carries generate, tabs, search and the sort row',
   assert.match(toolbar, /objectName: "aiPicksPromptRow"/);
   assert.match(toolbar, /objectName: "aiPicksToolbarRow"/);
   assert.match(toolbar, /id: tabsRow/);
-  assert.match(toolbar, /TextArea\s*\{[\s\S]{0,400}?id: promptField/);
+  // 生成区那颗必须是宿主 EchoTextArea，不能是裸 TextArea：本页 import 的是 QtQuick.Controls.Basic，
+  // 而 Qt 自带样式里 TextArea 的 background 是 `visible: contrastPreference === Qt.HighContrast`
+  // （Basic/TextArea.qml:32-33）—— 普通主题下整层不画，:23-24 的配色还走窗口 palette 而非 Theme.colors，
+  // 真机上就是「按钮在，左边看不见能打字的地方」（宿主自己的多行输入一律用 EchoTextArea，
+  // 它 :53-55 挂 EchoInputBackground 那层圆角底、:26-27 用 colors.text / colors.secondaryText）。
+  // 旧断言写 /TextArea\s*\{/ 抓不住这件事：`EchoTextArea {` 里也含 "TextArea {"，改前改后都绿。
+  assert.match(toolbar, /EchoTextArea\s*\{[\s\S]{0,400}?id: promptField/);
+  // 反向钉按整页（不只工具栏）：本页任何位置再冒出裸 Basic 输入控件都是同一类缺陷，
+  // 而 `Echo` 前缀要排除掉 —— 宿主封装的 `EchoTextField {` 在本页已有两处（搜索框 :593）。
+  assert.doesNotMatch(source, /(?<!Echo)(TextArea|TextField)\s*\{/);
   assert.match(toolbar, /placeholderText: "比如：通勤路上提神的英文老歌"/);
   assert.match(toolbar, /text: root\.thinking \? "生成中…" : "生成歌单"/);
   assert.match(toolbar, /accent: true/);

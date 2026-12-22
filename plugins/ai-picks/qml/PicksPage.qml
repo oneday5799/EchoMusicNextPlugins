@@ -12,14 +12,14 @@ import EchoMusic.Music
 EchoPluginPage {
     id: root
 
-    // 工具栏三行的高度写成常量而非交给 ColumnLayout.implicitHeight：布局只累计子项的
-    // implicitHeight，不吃 Layout.preferredHeight，row1 里的 TextArea 自身只有 30 px 上下，
-    // 量出来会比实际排出来的矮一截，列表 topMargin 跟着偏就压住首行。
+    // 工具栏三行的高度写成常量而非交给 ColumnLayout.implicitHeight：布局累计的是子项的
+    // implicitHeight，row1 里主导那颗 EchoTextArea 的隐式高是 120（Controls/EchoTextArea.qml:19），
+    // 而排出来的行只有 66，量出来会高一截，第二条吸顶头与列表 topMargin 跟着偏就压住首行。
     // 宿主 BrowserPage 用 implicitHeight 成立是因为它那行的子项自带正确隐式高
     // （EchoDetailTabs.qml:69 `implicitHeight: 56`），这里凑不出同样的前提。
     // 三个数的出处：56 与 44 照宿主页签行（Controls/EchoDetailTabs.qml:69 `implicitHeight: 56`）
     // 与排序表头行（Music/SongListHeader.qml:19 `implicitHeight: 44`），66 是本页自选 ——
-    // 生成区是 TextArea + 按钮，宿主没有对应行可抄，取的是输入行比页签行高一档的手感值。
+    // 生成区是 EchoTextArea + 按钮，宿主没有对应行可抄，取的是输入行比页签行高一档的手感值。
     // 页头高度另有一处随宿主走：pageHeader.height 读 detailHeader.implicitHeight。宿主
     // SongDetailHeader.qml:63 的表达式确实带 wrapActions 分支
     // （implicitHeight = wrapActions ? max(sliverHeight, 56 + collapsed.implicitHeight) : sliverHeight），
@@ -547,13 +547,19 @@ EchoPluginPage {
                     Layout.rightMargin: root.contentInset
                     spacing: 10
 
-                    TextArea {
+                    // 宿主 EchoTextArea 而不是裸 TextArea：本页 import 的是 QtQuick.Controls.Basic，
+                    // Qt 自带样式里 TextArea 的 background 是 `Rectangle { visible: … === Qt.HighContrast }`
+                    // （Basic/TextArea.qml:32-33），普通主题下整层不画，:23-24 的 color 还取
+                    // control.palette.text 而非 Theme.colors —— 真机上这一行就只剩「生成歌单」那颗按钮，
+                    // 输入的地方看不见。宿主自己的多行输入一律走 EchoTextArea，
+                    // 它 :53-55 挂 EchoInputBackground、:26-27 用 colors.text / colors.secondaryText。
+                    EchoTextArea {
                         id: promptField
                         Layout.fillWidth: true
                         Layout.preferredHeight: 62
                         Layout.minimumWidth: 240
                         placeholderText: "比如：通勤路上提神的英文老歌"
-                        wrapMode: TextArea.Wrap
+                        wrapMode: TextEdit.Wrap
                         enabled: !root.thinking
                         font: Theme.font(13, Theme.regularWeight)
                     }
