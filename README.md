@@ -49,6 +49,7 @@ prepare:source 将本地包和候选发布清单写入 dist/，只更新索引�
 - [妙妙小工具](plugins/miaomiao-tools/README.md)：六个互相独立的小开关（完播经验、MV 倍速等），默认关闭。
 - [自定义图标](plugins/custom-icon/README.md)：自定义窗口、托盘、快捷方式与任务栏图标。
 - [局域网遥控 (WIN)](plugins/echo-remote-win/README.md)：手机浏览器遥控播放、点歌与查看歌词（回环 webServer + 桥接程序，仅支持 Windows）。
+- [AI 推歌](plugins/ai-picks/README.md)：说一句话描述想听什么，AI 挑歌手、酷狗搜歌去重打散成临时队列连播，自备 API Key。
 
 ## 许可证
 
