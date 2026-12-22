@@ -1,0 +1,49 @@
+{
+  "format": "echomod",
+  "schemaVersion": 1,
+  "id": "echo-remote-win",
+  "name": "局域网遥控 (WIN)",
+  "version": "1.0.0",
+  "description": "在手机、平板等同一局域网设备的浏览器上遥控 EchoMusicNext：播放控制、进度、音量、封面、播放模式、倍速，支持局域网点歌、播放列表与歌词。仅支持 Windows。",
+  "author": "Oneday5799",
+  "license": "MIT",
+  "icon": "icon.svg",
+  "kind": "qml-js",
+  "entry": "entry.mjs",
+  "requires": {
+    "hostVersion": ">=0.1.16",
+    "sdkVersion": ">=1.0.0 <2.0.0",
+    "features": [
+      "lifecycle",
+      "operations",
+      "commands",
+      "events",
+      "timers",
+      "storage",
+      "net.request",
+      "net.webServer",
+      "net.webSocket",
+      "process.launch",
+      "playback.controls",
+      "playback.clock",
+      "playback.queue",
+      "playback.queues",
+      "playback.lyrics",
+      "kugou.api",
+      "ui.settings",
+      "ui.state",
+      "ui.toast",
+      "clipboard.write",
+      "assets.sampleImage",
+      "manifest.platforms"
+    ],
+    "platforms": ["windows"]
+  },
+  "capabilities": ["webServer", "process", "kugouApi", "unrestrictedNetwork"],
+  "contexts": ["main"],
+  "tags": ["遥控", "局域网", "WebUI", "手机", "Windows"],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/echo-remote-win-v1.0.0/echo-remote-win-1.0.0.echomod",
+    "sha256": "588fbd5c30637324e8282907d39f3beb6d70e07bb937557cb6f3682aa0ab19eb"
+  }
+}

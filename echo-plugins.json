@@ -95,6 +95,11 @@
     {
       "id": "huawei-music-theme",
       "repo": "https://github.com/mingliangsky/mingliangsky"
+    },
+    {
+      "id": "echo-remote-win",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/echo-remote-win"
     }
   ]
 }
