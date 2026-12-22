@@ -61,6 +61,9 @@ function bridgeExitMessage(info: PluginProcessInfo, port: number): string {
     return `端口 ${port} 无法监听（可能被占用或没有权限），换一个端口后再启动`;
   if (info.exitCode === 4) return '插件本地服务无响应';
   if (info.exitCode === 2) return '桥接程序参数错误，请重新安装插件';
+  // 5 = 本机没有可用的网卡 IPv4 地址：断网/飞行模式/只有虚拟网卡，重装插件解决不了。
+  if (info.exitCode === 5)
+    return '本机没有可用的网卡 IPv4 地址（未联网、飞行模式或只有虚拟网卡），连上网络后再启动';
   const code = info.exitCode === undefined ? '未知' : String(info.exitCode);
   return `桥接程序异常退出（代码 ${code}）`;
 }
@@ -77,7 +80,10 @@ function toWebResponse(response: RemoteResponse): WebServerResponse {
 function sendText(socket: EchoPluginWebSocket, text: string): boolean {
   if (socket.readyState !== 1) return false;
   try {
-    return socket.sendText(text).state !== 3;
+    // 文档约定：Pending0/Running1/Succeeded2/Failed3/Canceled4，终态只发生一次。
+    // 3 和 4 都是「这一帧没发出去」，只有 0/1/2 可能被宿主接受。
+    const state = socket.sendText(text).state;
+    return state === 0 || state === 1 || state === 2;
   } catch {
     return false;
   }
@@ -92,6 +98,9 @@ export function activate(ctx: EchoPluginContext) {
   let stopping = false;
   let loopbackPort = 0;
   let bridgeId = '';
+  /** launch 回包前 bridge 就退出时暂存退出信息，回包后立即按失败处理。 */
+  let launchingRound = 0;
+  const earlyExits = new Map<string, PluginProcessInfo>();
   let tickTimer: EchoPluginRegistration | null = null;
   /** 在途的收尾任务；非空表示正在停，此时不能再起，也不能重复收尾。 */
   let teardownJob: Promise<void> | null = null;
@@ -166,17 +175,28 @@ export function activate(ctx: EchoPluginContext) {
       '--target',
       `http://127.0.0.1:${loopbackPort}`,
     ];
+    earlyExits.clear();
+    launchingRound = round;
     return awaitOperation(ctx.process.launch({ executable: BRIDGE_EXECUTABLE, args })).then(
       (info) => {
+        if (launchingRound === round) launchingRound = 0;
         if (round !== session) {
           // 等待授权期间链路已被取代：进程已起来，立即收掉
           void ctx.process.terminate(info.id);
+          return false;
+        }
+        const early = earlyExits.get(info.id);
+        earlyExits.delete(info.id);
+        if (early) {
+          // 进程在 launch 回包前就退了：不进 running，按既有失败路径收尾
+          remote.setStatus({ message: bridgeExitMessage(early, settings.port) });
           return false;
         }
         bridgeId = info.id;
         return true;
       },
       (error: unknown) => {
+        if (launchingRound === round) launchingRound = 0;
         if (round !== session) return false;
         if (isCancelled(error)) {
           remote.setStatus({
@@ -294,6 +314,8 @@ export function activate(ctx: EchoPluginContext) {
     stopping = false;
     tickTimer = null;
     bridgeId = '';
+    launchingRound = 0;
+    earlyExits.clear();
     loopbackPort = 0;
     teardownJob = null;
     remote.setServing(false);
@@ -401,7 +423,11 @@ export function activate(ctx: EchoPluginContext) {
       });
 
       ctx.process.exited.connect((info) => {
-        if (info.id !== bridgeId) return;
+        if (info.id !== bridgeId) {
+          // 退出早于 launch 回包（bridgeId 还没赋值）：记下来，回包时按启动失败处理
+          if (launchingRound === session) earlyExits.set(info.id, info);
+          return;
+        }
         bridgeId = '';
         if (stopping) return;
         // 意外退出（端口被占用、被系统结束等）：停掉本地服务，原因留在面板上

@@ -213,8 +213,6 @@ interface Client {
 
 /** 单帧上限：手机命令和订阅都是很小的 JSON，超过的不处理。 */
 const FRAME_LIMIT = 64 * 1024;
-/** 封面上限：宿主 webServer 正文上限 8 MiB，留出余量。 */
-const COVER_LIMIT = 6 * 1024 * 1024;
 const META_INTERVAL = 4;
 const PING_INTERVAL = 40;
 const NO_STORE = { 'cache-control': 'no-store' };
@@ -241,6 +239,13 @@ function settle(result: Promise<void> | void): CommandResult | Promise<CommandRe
 /** 上报的地址里能当手机访问地址用的：局域网 IPv4（桥接只在 IPv4 上监听）。 */
 function isLanIp(ip: string): boolean {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && !/^127\.|^169\.254\./.test(ip);
+}
+
+/** 命令里的数值参数：缺字段、null、空串都不能折算成 0，只有真数值才参与夹取。 */
+function commandNumber(value: unknown): number {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && value.trim() !== '') return Number(value);
+  return NaN;
 }
 
 export function createRemote(host: RemoteHost): RemoteController {
@@ -337,9 +342,13 @@ export function createRemote(host: RemoteHost): RemoteController {
     return '{"t":"' + type + '","data":' + JSON.stringify(data) + '}';
   }
 
-  function sendTo(client: Client, text: string): void {
-    if (!client.open) return;
-    if (!client.socket.send(text)) client.stale = true;
+  function sendTo(client: Client, text: string): boolean {
+    if (!client.open) return false;
+    if (!client.socket.send(text)) {
+      client.stale = true;
+      return false;
+    }
+    return true;
   }
 
   function broadcast(text: string, want: (client: Client) => boolean): void {
@@ -360,8 +369,10 @@ export function createRemote(host: RemoteHost): RemoteController {
     // 没变化时只补给新连接或之前丢帧（stale）的连接：暂停状态下不产生无谓流量，
     // 但后连上的手机必须立刻拿到当前状态，否则会一直空屏
     clients.forEach((client) => {
-      if (client.open && (changed || client.stale || client === only))
-        sendTo(client, lastStateFrame);
+      if (client.open && (changed || client.stale || client === only)) {
+        // 只有完整快照送达才清补发标记；ping/cmdres 走 sendTo 不算
+        if (sendTo(client, lastStateFrame)) client.stale = false;
+      }
     });
   }
 
@@ -434,8 +445,9 @@ export function createRemote(host: RemoteHost): RemoteController {
     }
     // 没变化时只补给之前丢帧（stale）的连接，暂停状态下不产生无谓流量
     clients.forEach((client) => {
-      if (wants(client) && (changed || client.stale || client === only))
-        sendTo(client, current.frame);
+      if (wants(client) && (changed || client.stale || client === only)) {
+        if (sendTo(client, current.frame)) client.stale = false;
+      }
     });
   }
 
@@ -688,16 +700,24 @@ export function createRemote(host: RemoteHost): RemoteController {
         return settle(host.next());
       case 'prev':
         return settle(host.previous());
-      case 'seek':
-        return settle(host.seek(Math.round(clampNumber(cmd.time, 0, 86400, 0) * 1000)));
+      case 'seek': {
+        // 非法时间必须拒绝：折算成 0 会把正在播的歌跳回开头还回 ok:true
+        const time = commandNumber(cmd.time);
+        if (!Number.isFinite(time) || time < 0)
+          return { ok: false, error: '无效的播放位置，请重新发送秒数' };
+        return settle(host.seek(Math.round(clampNumber(time, 0, 86400, 0) * 1000)));
+      }
       case 'volume':
         return settle(host.setVolume(clampNumber(cmd.volume, 0, VOLUME_MAX, host.volume())));
       case 'playMode': {
         const mode = playModeIndex(cmd.mode);
         return mode < 0 ? OK : settle(host.setPlayMode(mode));
       }
-      case 'rate':
-        return settle(host.setSpeed(clampNumber(cmd.rate, RATE_MIN, RATE_MAX, 1)));
+      case 'rate': {
+        const rate = commandNumber(cmd.rate);
+        if (!Number.isFinite(rate)) return { ok: false, error: '无效的播放倍速，请重新发送倍数' };
+        return settle(host.setSpeed(clampNumber(rate, RATE_MIN, RATE_MAX, 1)));
+      }
       case 'playQueueSong':
         return playQueueSong(cmd);
       case 'searchPlay':

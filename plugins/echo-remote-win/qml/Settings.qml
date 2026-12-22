@@ -399,13 +399,14 @@ ColumnLayout {
             Layout.fillWidth: true
         }
         Label {
+            objectName: "echoRemoteErrorText"
             Layout.fillWidth: true
             horizontalAlignment: Text.AlignRight
             elide: Text.ElideRight
             visible: settingsRoot.working || settingsRoot.lastResult !== ""
             text: settingsRoot.working ? qsTr("执行中…") : settingsRoot.lastResult
             font: Theme.font(12, Theme.regularWeight)
-            color: settingsRoot.working ? Theme.floatingSecondaryText : settings.colors.danger
+            color: settingsRoot.working ? Theme.floatingSecondaryText : Theme.colors.danger
         }
     }
 

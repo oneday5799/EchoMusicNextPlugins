@@ -7,10 +7,15 @@
 // 只做转发和上报自己的局域网地址，不含播放逻辑：
 //   - Host 必须是本机物理网卡的 IP、localhost 或回环地址（不解析主机名，防 DNS rebinding）；
 //     带 Origin 的请求必须与 Host 同源；/__* 路径永不转发。
-//   - /__info 只回应本机的诊断请求；启动后 POST /__bridge-report 把地址报给插件。
+//   - /__info 只回应本机的诊断请求：TCP 对端是回环、Host 指向本机、Origin 同源三项全过才给；
+//     启动后 POST /__bridge-report 把地址报给插件。
 //     只报物理网卡的 IPv4：桥接只在 IPv4 上监听，虚拟网卡与 IPv6 的地址手机连不上。
 //   - HTTP/1.1 逐段转发（不攒缓冲），WebSocket（101 Switching Protocols）双向透传。
-//   - 退出码：2 参数错误，3 端口无法监听，4 插件服务连续 3 次上报无响应。
+//   - 加固：按行读有 kLineLimit 上限，正文与转发阶段有 kBodyIdleTimeoutMs 空闲时限
+//     （按「没有字节前进」计时，慢但一直在动的封面下载不会被误杀），并发连接数有 kMaxConnections
+//     上限，升级后的透传不设空闲超时、靠两端 SO_KEEPALIVE 判定失联（阈值须大于 20 秒心跳周期）。
+//   - 退出码：2 参数错误，3 端口无法监听，4 插件服务上报无响应（首轮重试也有上限），
+//     5 本机没有可用的网卡 IPv4 地址（断网 / 飞行模式，不是参数错误）。
 //
 // 只用 Windows 自带的 Winsock 与 IP Helper API，不引入任何第三方库。
 
@@ -23,6 +28,7 @@
 
 #include <windows.h>
 #include <iphlpapi.h>
+#include <mstcpip.h>
 #include <netioapi.h>
 
 #include <algorithm>
@@ -632,6 +638,32 @@ std::string jsonEscape(std::string_view text) {
   return escaped;
 }
 
+// ---------- 加固判定 ----------
+
+bool lineOverLimit(size_t unconsumed) {
+  // 超过 kLineLimit 仍见不到换行，就不可能是任何合法报文的一部分。
+  // 上限取在合法行长（chunk 尺寸行、数据块后的 CRLF、状态行都只有几十字节）之上、
+  // 请求头与正文预算之下，一条永不换行的垃圾流最多吃掉 kLineLimit 字节。
+  return unconsumed > kLineLimit;
+}
+
+bool idleExpired(unsigned long long lastProgressMs, unsigned long long now, int idleMs) {
+  // 时钟回退时不能把无符号减法绕成巨值判成超时（GetTickCount64 单调，这条是防御性的）
+  if (now < lastProgressMs) return false;
+  return now - lastProgressMs >= static_cast<unsigned long long>(idleMs);
+}
+
+bool firstReportShouldRetry(int attempts) {
+  // 首次上报有限次重试：正常路径 1-2 秒内就被接受。无限重试会让进程常驻占着端口，
+  // 面板却以为服务在跑，局域网请求全部拿 502。
+  return attempts < kFirstReportRetries;
+}
+
+bool infoAllowed(bool loopbackPeer, bool hostOk, bool originOk) {
+  // 诊断信息含插件服务的回环端口，只有「TCP 对端是回环 + Host 指向本机 + 同源」三项全过才给。
+  return loopbackPeer && hostOk && originOk;
+}
+
 namespace {
 
 // ---------- 套接字 ----------
@@ -672,6 +704,25 @@ class Socket {
 void setNoDelay(SOCKET socket) {
   const int one = 1;
   setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+}
+
+// 保活：手机 Wi-Fi 静默消失（不发 FIN 也不发 RST）时，裸 recv 既不返回 0 也不返回错误，
+// 这一方向的线程就永久阻塞，一条线程加两条 socket 一直挂着；反复重连会累积。
+// 上下游两端都开 SO_KEEPALIVE，并把首次探测从系统默认的 2 小时量级收紧到 kKeepIdleMs。
+//
+// 这里是升级态（WebSocket）唯一的失联判定手段——升级后的透传故意不设空闲超时：
+// 插件每 kPluginPingIntervalMs（20 秒）经桥接向页面发一帧 ping，手机的 WebSocket 栈回 pong，
+// 所以健康连接的静默远达不到 kKeepIdleMs（当前取 60 秒，是 ping 周期的三倍余量）。
+// 保活探测只在「对端真的不再回包」时才累计失败，有流量的连接不会被误杀。
+void setKeepAlive(SOCKET socket) {
+  const int one = 1;
+  setsockopt(socket, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one));
+  tcp_keepalive params{};
+  params.onoff = 1;
+  params.keepalivetime = kKeepIdleMs;
+  params.keepaliveinterval = kKeepIntervalMs;
+  DWORD returned = 0;
+  WSAIoctl(socket, SIO_KEEPALIVE_VALS, &params, sizeof(params), nullptr, 0, &returned, nullptr, nullptr);
 }
 
 bool waitSocket(SOCKET socket, int timeoutMs, bool forWrite) {
@@ -740,35 +791,89 @@ std::string describeError(int code) {
 // 带缓冲的接收端：按行、按长度、按报文头读，没读到的字节留在缓冲里。
 class Reader {
  public:
-  explicit Reader(SOCKET socket) : socket_(socket) {}
+  explicit Reader(SOCKET socket) : socket_(socket), lastProgress_(nowMs()) {}
 
   bool atEof() const { return eof_; }
+  // 上一次失败是不是因为「超过 kLineLimit 仍见不到换行」：调用方据此区分协议错误与对端关断。
+  bool lineTooLong() const { return lineTooLong_; }
   std::string_view pending() const { return std::string_view(buffer_).substr(position_); }
 
   // 等到有未读的字节；连接结束、出错或过了 deadline 返回 false。
   bool fill(unsigned long long deadline) {
-    if (position_ < buffer_.size()) return true;
-    if (eof_) return false;
-    int timeoutMs = -1;
-    if (deadline != kNoDeadline) {
-      const unsigned long long now = nowMs();
-      if (now >= deadline) {
+    const int timeoutMs = remainingMs(deadline);  // -1 不限，0 已过期
+    if (position_ < buffer_.size()) {
+      // 缓冲里还有没消费的字节，但仍然要尊重 deadline：调用方是在「找行尾 / 找报文头结束」
+      // 的循环里靠 fill 返回 false 来收尾的。旧实现在这里无条件返回 true，于是
+      // 「收到过字节却一直没有换行」的连接对时限完全免疫，会在原地空转到天荒地老。
+      if (timeoutMs == 0) {
         eof_ = true;
         return false;
       }
-      timeoutMs = static_cast<int>(std::min<unsigned long long>(deadline - now, 0x7fffffff));
+      return true;
     }
+    if (eof_) return false;
     if (timeoutMs < 0 || waitReadable(socket_, timeoutMs)) {
       compact();
       char chunk[kIoBuffer];
       const int received = recv(socket_, chunk, sizeof(chunk), 0);
       if (received > 0) {
         buffer_.append(chunk, static_cast<size_t>(received));
+        // 真有字节前进，空闲计时重新开始
+        lastProgress_ = nowMs();
         return true;
       }
     }
     eof_ = true;
     return false;
+  }
+
+  // 空闲时限版的 fill：时限锚在「上一次真有字节到达」，不是这次调用的时刻。
+  // 若跟着 now 顺延，缓冲里有字节但没找到行尾时 fill 会立刻返回，循环就能无限续期——
+  // 那既不是「没有任何字节前进才计时」，也挡不住原地空转。
+  bool fillIdle(int idleMs) {
+    if (idleExpired(lastProgress_, nowMs(), idleMs)) {
+      eof_ = true;
+      return false;
+    }
+    return fill(lastProgress_ + static_cast<unsigned long long>(idleMs));
+  }
+
+  // 还剩多少时间可用；kNoDeadline 返回 -1（不限），已过期返回 0（select 立即返回）。
+  static int remainingMs(unsigned long long deadline) {
+    if (deadline == kNoDeadline) return -1;
+    const unsigned long long now = nowMs();
+    if (now >= deadline) return 0;
+    return static_cast<int>(std::min<unsigned long long>(deadline - now, 0x7fffffff));
+  }
+
+  // 在套接字上等到「下一批字节真的到达」：缓冲里已经有没消费的字节也照样等。
+  // 按行读与读报文头必须用它而不是 fill —— fill 在「已经有字节」时立刻返回，
+  // 于是「只发半截头 / 半截 chunk 尺寸行就停住」的对端会让扫描循环原地空转烧满一个核。
+  bool waitForData(int timeoutMs) {
+    if (eof_) return false;
+    if (timeoutMs >= 0 && !waitReadable(socket_, timeoutMs)) {
+      eof_ = true;
+      return false;
+    }
+    compact();
+    char chunk[kIoBuffer];
+    const int received = recv(socket_, chunk, sizeof(chunk), 0);
+    if (received <= 0) {
+      eof_ = true;
+      return false;
+    }
+    buffer_.append(chunk, static_cast<size_t>(received));
+    lastProgress_ = nowMs();
+    return true;
+  }
+
+  // 空闲时限版的等待：窗口锚在 lastProgress_，所以「一直有字节前进」不会累计成超时。
+  bool waitForDataIdle(int idleMs) {
+    if (idleExpired(lastProgress_, nowMs(), idleMs)) {
+      eof_ = true;
+      return false;
+    }
+    return waitForData(remainingMs(lastProgress_ + static_cast<unsigned long long>(idleMs)));
   }
 
   // 取走至多 maxSize 个已缓冲的字节。
@@ -780,20 +885,14 @@ class Reader {
     return chunk;
   }
 
-  // 读一行，连同行尾（CRLF 或 LF）一起取走。
+  // 读一行，连同行尾（CRLF 或 LF）一起取走。带 deadline 的用法保持不变，
+  // 两条路都受 kLineLimit 约束：超过上限还见不到换行就是协议错误，直接断开。
   bool readRawLine(unsigned long long deadline, std::string* line) {
-    for (;;) {
-      const size_t found = buffer_.find('\n', scan_);
-      if (found != std::string::npos) {
-        line->assign(buffer_, position_, found + 1 - position_);
-        position_ = found + 1;
-        scan_ = position_;
-        return true;
-      }
-      scan_ = buffer_.size();
-      if (!fill(deadline)) return false;
-    }
+    return readRawLineImpl(deadline, 0, line);
   }
+
+  // 空闲时限版的行读：chunked 的尺寸行与数据块后的 CRLF 走这条。
+  bool readRawLineIdle(int idleMs, std::string* line) { return readRawLineImpl(kNoDeadline, idleMs, line); }
 
   // 读到结束空行为止的报文头（不含空行本身）。
   bool readHead(unsigned long long deadline, std::string* head, bool* tooLarge) {
@@ -818,7 +917,8 @@ class Reader {
           eof_ = true;
           return false;
         }
-        if (!fill(deadline)) return false;
+        // 必须真的等下一批字节：fill 在「缓冲里已有字节」时立刻返回，这里就会空转烧核
+        if (!waitForData(remainingMs(deadline))) return false;
         continue;
       }
       head->assign(buffer_, position_, end - position_);
@@ -828,10 +928,11 @@ class Reader {
     }
   }
 
-  // 正好读 count 个字节并追加到 out。
-  bool readTo(size_t count, unsigned long long deadline, std::string* out) {
+  // 正好读 count 个字节，带空闲时限：手机发正文、插件服务回封面都走这条。
+  // 时限锚在「上一次真有字节到达」，慢但一直在动的下载不会被误杀。
+  bool readToIdle(int idleMs, size_t count, std::string* out) {
     while (count > 0) {
-      if (position_ == buffer_.size() && !fill(deadline)) return false;
+      if (position_ == buffer_.size() && !fillIdle(idleMs)) return false;
       const std::string_view chunk = take(count);
       out->append(chunk.data(), chunk.size());
       count -= chunk.size();
@@ -840,6 +941,27 @@ class Reader {
   }
 
  private:
+  bool readRawLineImpl(unsigned long long deadline, int idleMs, std::string* line) {
+    for (;;) {
+      const size_t found = buffer_.find('\n', scan_);
+      if (found != std::string::npos) {
+        line->assign(buffer_, position_, found + 1 - position_);
+        position_ = found + 1;
+        scan_ = position_;
+        return true;
+      }
+      scan_ = buffer_.size();
+      // 未消费的字节里一直没有换行，累计到 kLineLimit 就判协议错误（eof_ 置真让调用方收尾）
+      if (lineOverLimit(buffer_.size() - position_)) {
+        lineTooLong_ = true;
+        eof_ = true;
+        return false;
+      }
+      // 空等下一批字节，不能用 fill：缓冲里剩一个没换行的字节就会让这里变成原地空转
+      if (idleMs > 0 ? !waitForDataIdle(idleMs) : !waitForData(remainingMs(deadline))) return false;
+    }
+  }
+
   void compact() {
     if (position_ == 0) return;
     buffer_.erase(0, position_);
@@ -849,15 +971,18 @@ class Reader {
 
   SOCKET socket_;
   std::string buffer_;
-  size_t position_ = 0;  // 已消费到的位置
-  size_t scan_ = 0;      // 找行尾 / 报文头结束时已经看过的位置
+  size_t position_ = 0;   // 已消费到的位置
+  size_t scan_ = 0;       // 找行尾 / 报文头结束时已经看过的位置
+  unsigned long long lastProgress_;  // 上一次真有字节到达的时刻，空闲时限以它为锚
+  bool lineTooLong_ = false;         // 最近一次行读是否因超过 kLineLimit 失败
   bool eof_ = false;
 };
 
-// 把 from 上接下来的 size 个字节原样转给 to。
-bool relayExact(Reader* from, SOCKET to, size_t size) {
+// 把 from 上接下来的 size 个字节原样转给 to。idleMs 是「没有任何字节前进」的空闲时限：
+// 每次循环重新从上一次到达的时刻计时，所以慢但一直在动的正文（封面可达数 MiB）不会被误杀。
+bool relayExact(Reader* from, SOCKET to, size_t size, int idleMs) {
   while (size > 0) {
-    if (from->pending().empty() && !from->fill(kNoDeadline)) return false;
+    if (from->pending().empty() && !from->fillIdle(idleMs)) return false;
     const std::string_view chunk = from->take(size);
     if (!sendAll(to, chunk)) return false;
     size -= chunk.size();
@@ -866,46 +991,46 @@ bool relayExact(Reader* from, SOCKET to, size_t size) {
 }
 
 // 把 from 上直到对端关闭的全部字节转给 to。
-void relayUntilClose(Reader* from, SOCKET to) {
+void relayUntilClose(Reader* from, SOCKET to, int idleMs) {
   for (;;) {
-    if (from->pending().empty() && !from->fill(kNoDeadline)) return;
+    if (from->pending().empty() && !from->fillIdle(idleMs)) return;
     const std::string_view chunk = from->take(from->pending().size());
     if (!sendAll(to, chunk)) return;
   }
 }
 
 // chunked 正文原样转给 to（尾块、trailer 与结束空行都照搬）；stripFraming 时只转数据本身。
-bool relayChunked(Reader* from, SOCKET to, bool stripFraming) {
+bool relayChunked(Reader* from, SOCKET to, bool stripFraming, int idleMs) {
   for (;;) {
     std::string raw;
-    if (!from->readRawLine(kNoDeadline, &raw)) return false;
+    if (!from->readRawLineIdle(idleMs, &raw)) return false;
     size_t size = 0;
     if (!parseChunkSize(stripLineEnd(raw), &size)) return false;
     if (!stripFraming && !sendAll(to, raw)) return false;
     if (size == 0) {
       for (;;) {
-        if (!from->readRawLine(kNoDeadline, &raw)) return false;
+        if (!from->readRawLineIdle(idleMs, &raw)) return false;
         if (!stripFraming && !sendAll(to, raw)) return false;
         if (raw == "\r\n" || raw == "\n") return true;
       }
     }
     // 数据块边到边转，不攒完一块
-    if (!relayExact(from, to, size)) return false;
-    if (!from->readRawLine(kNoDeadline, &raw)) return false;  // 数据块后的 CRLF
+    if (!relayExact(from, to, size, idleMs)) return false;
+    if (!from->readRawLineIdle(idleMs, &raw)) return false;  // 数据块后的 CRLF
     if (!stripFraming && !sendAll(to, raw)) return false;
   }
 }
 
 // 解码手机发来的 chunked 正文到 out；累计超过 limit 时置 *tooLarge。
-bool readChunkedRequest(Reader* reader, std::string* out, size_t limit, bool* tooLarge) {
+bool readChunkedRequest(Reader* reader, std::string* out, size_t limit, bool* tooLarge, int idleMs) {
   for (;;) {
     std::string raw;
-    if (!reader->readRawLine(kNoDeadline, &raw)) return false;
+    if (!reader->readRawLineIdle(idleMs, &raw)) return false;
     size_t size = 0;
     if (!parseChunkSize(stripLineEnd(raw), &size)) return false;
     if (size == 0) {
       for (;;) {
-        if (!reader->readRawLine(kNoDeadline, &raw)) return false;
+        if (!reader->readRawLineIdle(idleMs, &raw)) return false;
         if (raw == "\r\n" || raw == "\n") return true;
       }
     }
@@ -913,8 +1038,8 @@ bool readChunkedRequest(Reader* reader, std::string* out, size_t limit, bool* to
       *tooLarge = true;
       return false;
     }
-    if (!reader->readTo(size, kNoDeadline, out)) return false;
-    if (!reader->readRawLine(kNoDeadline, &raw)) return false;  // 数据块后的 CRLF
+    if (!reader->readToIdle(idleMs, size, out)) return false;
+    if (!reader->readRawLineIdle(idleMs, &raw)) return false;  // 数据块后的 CRLF
   }
 }
 
@@ -959,6 +1084,8 @@ bool dial(const Target& target, int timeoutMs, Socket* out, std::string* error) 
     u_long blocking = 0;
     ioctlsocket(socket.get(), FIONBIO, &blocking);
     setNoDelay(socket.get());
+    // 转发阶段的对端失联（插件服务被杀、手机切网）靠保活判定，不靠空闲计时误杀合法的大正文
+    setKeepAlive(socket.get());
     out->adopt(socket.release());
     connected = true;
   }
@@ -1208,16 +1335,26 @@ void handleConnection(BridgeState* state, ConnectionTable* table, SOCKET downstr
 // 进程退出时要唤起所有还阻塞在 recv 上的连接线程：登记每一条在用的套接字（手机的与插件服务的）。
 class ConnectionTable {
  public:
-  void spawn(BridgeState* state, SOCKET client) {
+  // 返回 false 表示连接数已达 kMaxConnections：调用方立刻关掉这条 socket，
+  // 既不建线程也不把它挂在那里等（慢客户端开一堆连接就不能把进程拖死）。
+  // spawn 只在 accept 循环这一个线程上调用，计数不需要更重的同步。
+  bool spawn(BridgeState* state, SOCKET client) {
+    if (active_.load() >= kMaxConnections) {
+      noteRefusal();
+      return false;
+    }
     track(client);
     ++active_;
     try {
       std::thread(&ConnectionTable::serve, this, state, client).detach();
     } catch (...) {
+      // 线程建不出来：这里已经收尾干净，按「已处理」返回，调用方不要再关一次句柄
       untrack(client);
       closesocket(client);
       --active_;
+      return true;
     }
+    return true;
   }
 
   void track(SOCKET socket) {
@@ -1247,6 +1384,21 @@ class ConnectionTable {
   }
 
  private:
+  // 达到上限时最多每 5 秒记一条：正在被垃圾连接刷满时，逐条写日志本身就是一种攻击面。
+  void noteRefusal() {
+    const unsigned long long now = nowMs();
+    bool shouldLog = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++refused_;
+      shouldLog = now - lastRefusalLogMs_ >= 5'000ull;
+      if (shouldLog) lastRefusalLogMs_ = now;
+    }
+    if (shouldLog) {
+      logf("connection limit reached (%d active, %d refused), dropping new connections", active_.load(), refused_);
+    }
+  }
+
   void serve(BridgeState* state, SOCKET client) {
     handleConnection(state, this, client);
     untrack(client);
@@ -1256,6 +1408,8 @@ class ConnectionTable {
   std::mutex mutex_;
   std::set<SOCKET> live_;
   std::atomic<int> active_{0};
+  int refused_ = 0;
+  unsigned long long lastRefusalLogMs_ = 0;
 };
 
 // absolute-form 的请求目标（http://host:port/path）拆出 authority，返回 origin-form 的路径；
@@ -1387,11 +1541,11 @@ bool relayResponse(SOCKET downstream, Reader* upstream, const MessageHead& respo
   if (noBody) return true;
   switch (framing.kind) {
     case BodyKind::length:
-      return relayExact(upstream, downstream, framing.length);
+      return relayExact(upstream, downstream, framing.length, kBodyIdleTimeoutMs);
     case BodyKind::chunked:
-      return relayChunked(upstream, downstream, stripChunking);
+      return relayChunked(upstream, downstream, stripChunking, kBodyIdleTimeoutMs);
     case BodyKind::untilClose:
-      relayUntilClose(upstream, downstream);
+      relayUntilClose(upstream, downstream, kBodyIdleTimeoutMs);
       return true;
     default:
       return true;
@@ -1572,10 +1726,18 @@ void handleConnection(BridgeState* state, ConnectionTable* table, SOCKET downstr
       }
     };
 
+    // Host / Origin 两道门先算出来：转发要用，诊断端点同样要过。
+    // 本函数原先在两道门之前就应答 /__info，只看 TCP 对端是否回环——于是把域名 rebinding 到
+    // 127.0.0.1 的网页发 `GET /__info` + `Host: evil.example` 就能拿到含插件回环端口的诊断信息，
+    // 与文件头和 README 写的「只回应本机的诊断请求」不符。
+    const std::vector<std::string> allowed = state->allowed();
+    const bool hostOk = hostAllowed(hostHeader, allowed);
+    const bool originOk = sameOrigin(request.get("Origin"), hostHeader);
+
     // 诊断端点只认解码后恰好是 /__info 的路径；/__/ 的其它写法（含 /__info/）一律落到下面按 /__ 拒绝
     if (requestPath(forwardTarget) == "/__info") {
-      // 只回应本机的诊断请求，不向局域网暴露插件服务的端口
-      if (isLoopbackPeer(downstream)) {
+      // 本机回环对端、Host 指向本机、同源三项全过才给；其余按「不存在」处理，不透露这里有桥接
+      if (infoAllowed(isLoopbackPeer(downstream), hostOk, originOk)) {
         const std::string body = reportJson(state->snapshot()) + "\n";
         std::string wire = http11 ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.0 200 OK\r\n";
         wire += "Content-Type: ";
@@ -1600,10 +1762,10 @@ void handleConnection(BridgeState* state, ConnectionTable* table, SOCKET downstr
 
     // Host 不对、跨站、/__ 路径：在转发之前拒掉
     bool refused = false;
-    if (!hostAllowed(hostHeader, state->allowed())) {
+    if (!hostOk) {
       answer(403, "Forbidden", "forbidden host\n", kPlainText);
       refused = true;
-    } else if (!sameOrigin(request.get("Origin"), hostHeader)) {
+    } else if (!originOk) {
       answer(403, "Forbidden", "cross-origin request refused\n", kPlainText);
       refused = true;
     } else if (isBridgePath(forwardTarget)) {
@@ -1627,14 +1789,15 @@ void handleConnection(BridgeState* state, ConnectionTable* table, SOCKET downstr
       }
       bool overLimit = false;
       const bool complete = framing.kind == BodyKind::length
-                                ? reader.readTo(framing.length, kNoDeadline, &body)
-                                : readChunkedRequest(&reader, &body, kBodyLimit, &overLimit);
+                                ? reader.readToIdle(kBodyIdleTimeoutMs, framing.length, &body)
+                                : readChunkedRequest(&reader, &body, kBodyLimit, &overLimit, kBodyIdleTimeoutMs);
       if (overLimit) {
         answer(502, "Bad Gateway", "", {});
         return;
       }
       if (!complete) {
-        if (!reader.atEof()) reject(400, "Bad Request", "bad chunked encoding");
+        // 行读超限是明确的协议错误，值得回一句；其余 eof_ 情形是对端提前关断或空闲超时，直接收尾
+        if (!reader.atEof() || reader.lineTooLong()) reject(400, "Bad Request", "bad chunked encoding");
         return;
       }
     }
@@ -1701,15 +1864,24 @@ bool sendReport(const BridgeState* state, std::string* error) {
   return true;
 }
 
-// 首次上报每秒重试直到插件服务应答；之后每 30 秒一次，连续 3 次失败返回 kExitUpstream。
+// 首次上报每秒重试，最多 kFirstReportRetries 次；之后每 30 秒一次，连续 3 次失败返回 kExitUpstream。
 int reportLoop(BridgeState* state, const StopFlag& stop) {
   const std::string what = "POST " + state->target.url + "/__bridge-report";
   bool first = true;
+  int attempts = 0;
   for (;;) {
     state->refreshAddresses();
     std::string error;
     if (sendReport(state, &error)) break;
     if (stop.requested()) return 0;
+    ++attempts;
+    // 首轮也要有尽头：--target 上根本没人应答时（插件服务没起来、宿主没杀掉上一轮进程、
+    // target 串对不上），无限重试会让进程常驻占着端口，面板却显示服务在跑，
+    // 局域网请求全部拿到 502，用户再点启动只会撞到「端口被占用」。
+    if (!firstReportShouldRetry(attempts)) {
+      logf("plugin server never accepted the first report: %s: %s", what.c_str(), error.c_str());
+      return kExitUpstream;
+    }
     if (first) {
       logf("waiting for plugin server: %s: %s", what.c_str(), error.c_str());
       first = false;
@@ -1801,10 +1973,11 @@ int runBridge(const Config& config) {
   state.refreshAddresses();
   {
     std::lock_guard<std::mutex> lock(state.mutex);
-    // 没有任何可用地址时手机无从访问，启动没有意义
+    // 没有任何可用地址时手机无从访问，启动没有意义。
+    // 这不是参数错误：断网、飞行模式、只有虚拟网卡都会走到这里，用独立退出码让面板说清原因。
     if (state.ips.empty()) {
       logf("no usable network interface address");
-      return kExitUsage;
+      return kExitNoAddress;
     }
     logf("listening on %s, proxying to %s, addresses %s", state.listen.c_str(), state.target.url.c_str(),
          formatList(state.ips).c_str());
@@ -1830,7 +2003,12 @@ int runBridge(const Config& config) {
     const SOCKET client = accept(listener.get(), nullptr, nullptr);
     if (client == INVALID_SOCKET) continue;
     setNoDelay(client);
-    table.spawn(&state, client);
+    // 手机锁屏、切网、进电梯时往往不发 FIN/RST，两端都开保活才能把失联的连接线程收回来
+    setKeepAlive(client);
+    if (!table.spawn(&state, client)) {
+      // 连接数已满：立刻关掉，不建线程、不把这条连接挂在那里
+      closesocket(client);
+    }
   }
   listener.close();
   table.interruptAll();

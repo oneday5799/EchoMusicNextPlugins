@@ -314,6 +314,16 @@ test('the page script compiles and carries the EchoMusicNext adaptations', () =>
   assert.match(script, /replace\(\/\\\.\?0\+\$\/, ''\)/);
 });
 
+// 服务未启动时 /api/state 回的是 503 + {ok:false} JSON；refresh 不检查状态码
+// 的话这份 JSON 会被当成播放状态渲染，页面还误判为在线
+test('the page treats a non-2xx /api/state reply as offline', () => {
+  const start = PAGE_HTML.indexOf('function refresh()');
+  assert.notEqual(start, -1);
+  const fn = PAGE_HTML.slice(start, PAGE_HTML.indexOf('function raf(', start));
+  assert.match(fn, /if\s*\(!r\.ok\)\s*throw/);
+  assert.match(fn, /catch\s*\([\s\S]*?setOnline\(false\)/);
+});
+
 // 手机实测（EdgA/159，innerHeight 647.1）：100vh = 771.1，比可见区高 124px，
 // 而 100svh / 100dvh / 100% 都实测等于 647.1。body 拿 100vh 当 flex 居中盒，
 // 655.9px 高的内容被整体下推 57.6px，底部 .foot 落到屏外，overflow:hidden 又让它滚不出来。
@@ -620,7 +630,8 @@ async function fetchInfo(port) {
 
 /**
  * 拉起桥接程序并等 /__info 应答（它不依赖插件服务）。
- * 本机没有物理网卡的 IPv4 地址时桥接程序以 2 退出，用例跳过并返回 null。
+ * 本机没有物理网卡的 IPv4 地址时桥接程序直接退出（现行 exe 是 5，旧 exe 复用参数错误的 2），
+ * 用例跳过并返回 null。
  */
 async function startBridge(t, targetPort, { port = null } = {}) {
   const bridgePort = port ?? (await freePort());
@@ -640,7 +651,7 @@ async function startBridge(t, targetPort, { port = null } = {}) {
   });
   for (;;) {
     if (child.exitCode !== null) {
-      if (child.exitCode === 2) {
+      if (child.exitCode === 2 || child.exitCode === 5) {
         t.skip('no usable network interface address on this machine');
         return null;
       }
@@ -1105,7 +1116,11 @@ function fakeSocket() {
     closed: false,
     send(frame) {
       // 没被宿主接受的帧不会到达客户端
-      if (!socket.accept) return false;
+      const ok =
+        typeof socket.accept === 'function'
+          ? Boolean(socket.accept(frame))
+          : Boolean(socket.accept);
+      if (!ok) return false;
       frames.push(frame);
       return true;
     },
@@ -1242,12 +1257,14 @@ test('commands map onto host operations with clamped arguments', async () => {
   const argsOf = (name) => calls.filter((call) => call[0] === name).map((call) => call.slice(1));
 
   for (const time of [30.4, 999999, 'x', -4]) await command(remote, { action: 'seek', time });
-  assert.deepEqual(argsOf('seek'), [[30400], [86400000], [0], [0]]);
+  // 非法时间（'x'、负数）被拒绝，不会调用宿主，也不会被折算成 0 秒
+  assert.deepEqual(argsOf('seek'), [[30400], [86400000]]);
   // 音量夹进 0..150；非数字沿用当前音量
   for (const volume of [500, -5, 'x', 80]) await command(remote, { action: 'volume', volume });
   assert.deepEqual(argsOf('setVolume'), [[150], [0], [60], [80]]);
   for (const rate of [20, 0, 1.25, 'bad']) await command(remote, { action: 'rate', rate });
-  assert.deepEqual(argsOf('setSpeed'), [[5], [0.1], [1.25], [1]]);
+  // 非法倍速同样拒绝，不再回退成 1x 静默执行
+  assert.deepEqual(argsOf('setSpeed'), [[5], [0.1], [1.25]]);
   await command(remote, { action: 'playMode', mode: 'single' });
   await command(remote, { action: 'playMode', mode: 'bogus' });
   await command(remote, { action: 'playMode' });
@@ -1265,6 +1282,48 @@ test('commands map onto host operations with clamped arguments', async () => {
   assert.equal((await post(remote, '/api/command', 'toggle')).status, 400);
   assert.equal((await bad(new Uint8Array([0xff, 0xfe]).buffer)).status, 400);
   assert.equal((await remote.handleRequest({ method: 'PUT', path: '/api/command' })).status, 404);
+});
+
+test('seek and rate refuse invalid values without touching the host', async () => {
+  const { remote, calls } = serving();
+  const playbackCalls = () => calls.filter((call) => call[0] === 'seek' || call[0] === 'setSpeed');
+  for (const body of [
+    { action: 'seek' },
+    { action: 'seek', time: 'abc' },
+    { action: 'seek', time: -4 },
+    { action: 'seek', time: null },
+    { action: 'seek', time: '' },
+    { action: 'seek', time: false },
+    { action: 'seek', time: [] },
+    { action: 'rate' },
+    { action: 'rate', rate: 'bad' },
+    { action: 'rate', rate: null },
+    { action: 'rate', rate: '' },
+  ]) {
+    const res = await command(remote, body);
+    assert.equal(res.ok, false, JSON.stringify(body));
+    assert.equal(typeof res.error, 'string');
+    assert.notEqual(res.error, '');
+  }
+  assert.deepEqual(playbackCalls(), []);
+  // 合法输入的夹取行为保持逐字节一致
+  assert.deepEqual(await command(remote, { action: 'seek', time: 0 }), { ok: true });
+  assert.deepEqual(await command(remote, { action: 'seek', time: 30.4 }), { ok: true });
+  assert.deepEqual(await command(remote, { action: 'seek', time: 999999 }), { ok: true });
+  assert.deepEqual(await command(remote, { action: 'rate', rate: -3 }), { ok: true });
+  assert.deepEqual(await command(remote, { action: 'rate', rate: 20 }), { ok: true });
+  // 数字字符串按 Number() 语义继续接受：新守卫只挡「折算不出数值」的输入，不缩小改前的宽容面
+  assert.deepEqual(await command(remote, { action: 'seek', time: '35' }), { ok: true });
+  assert.deepEqual(await command(remote, { action: 'rate', rate: '2' }), { ok: true });
+  assert.deepEqual(playbackCalls(), [
+    ['seek', 0],
+    ['seek', 30400],
+    ['seek', 86400000],
+    ['setSpeed', 0.1],
+    ['setSpeed', 5],
+    ['seek', 35000],
+    ['setSpeed', 2],
+  ]);
 });
 
 test('host failures come back as ok:false instead of HTTP 500', async () => {
@@ -1963,6 +2022,25 @@ test('WebSocket: heartbeat every 40 ticks; nothing is pushed while not serving',
   assert.equal(b.frames.length, before);
 });
 
+test('WebSocket: stale is cleared only by a delivered snapshot, not by an accepted ping', () => {
+  const { remote } = serving();
+  const a = fakeSocket();
+  a.socket.accept = false;
+  remote.attachSocket(a.socket, a.hooks);
+  assert.deepEqual(a.frames, []);
+
+  // 只有心跳送达、状态帧全部丢弃：ping 不能被当成「快照已送达」而清掉补发标记
+  a.socket.accept = (frame) => frame === '{"t":"ping"}';
+  for (let i = 0; i < 40; i += 1) remote.tick();
+  assert.deepEqual(a.frames, ['{"t":"ping"}']);
+  a.socket.accept = true;
+  remote.tick();
+  assert.deepEqual(a.types(), ['ping', 'state']);
+  const settled = a.frames.length;
+  for (let i = 0; i < 10; i += 1) remote.tick();
+  assert.equal(a.frames.length, settled, '补发成功后内容未变就不再重发');
+});
+
 // ---------- host.ts：SDK 形状 → RemoteHost ----------
 
 function sdkContext() {
@@ -2244,7 +2322,7 @@ test('createQtHost normalizes kugou search results', async () => {
 
 // ---------- entry.ts：生命周期 ----------
 
-function hostSocket() {
+function hostSocket(sendState = 0) {
   const sent = [];
   const message = signal();
   const closed = signal();
@@ -2254,7 +2332,7 @@ function hostSocket() {
     closed,
     sendText: (text) => {
       sent.push(text);
-      return { state: 0 };
+      return { state: sendState };
     },
     close: () => {
       socket.readyState = 3;
@@ -2588,6 +2666,19 @@ test('HTTP and WebSocket handlers are wired to the service while running, 503 af
   assert.equal(live.socket.message.count(), 1, 'signals are disconnected on cleanup only');
 });
 
+test('a WS frame whose send op ends in Failed or Canceled is treated as dropped', async () => {
+  for (const state of [0, 1, 2, 3, 4]) {
+    const f = await started();
+    const ws = hostSocket(state);
+    f.connections.get('remote-ws')(ws.socket);
+    assert.equal(ws.sent.length, 1, 'attach 立刻补推一帧');
+    ws.sent.length = 0;
+    // 内容没变：只有被判定为「没发出去」的帧才会在下一拍重发
+    f.timers.get('remote-tick')();
+    assert.equal(ws.sent.length, state > 2 ? 1 : 0, `sendText 终态 ${state} 的送达判定`);
+  }
+});
+
 test('a missing bridge is reported without a crash and the local server is released', async () => {
   const g = await started({ launch: () => opReject('missing', 'InvalidArgument') });
   assert.deepEqual(
@@ -2642,6 +2733,7 @@ test('an unexpected bridge exit tears the service down and explains the exit cod
   for (const [exitCode, expected] of [
     [4, /插件本地服务无响应/],
     [2, /桥接程序参数错误/],
+    [5, /没有可用的网卡/],
     [9, /代码 9/],
     [undefined, /代码 未知/],
   ]) {
@@ -2650,6 +2742,14 @@ test('an unexpected bridge exit tears the service down and explains the exit cod
     await drain();
     assert.equal(g.state().running, false);
     assert.match(g.state().message, expected);
+  }
+
+  // 退出码 5 是「本机没有网卡 IPv4」，不是参数错误：把用户引导去重装插件解决不了断网。
+  {
+    const g = await started();
+    g.exited.emit({ id: 'p1', exitCode: 5 });
+    await drain();
+    assert.doesNotMatch(g.state().message, /重新安装/);
   }
 });
 
@@ -2689,6 +2789,49 @@ test('a start that is overtaken by stop terminates the bridge as soon as the use
   assert.deepEqual(f.terminates, ['p7']);
   assert.equal(f.state().running, false);
   assert.equal(f.launches.length, 1);
+});
+
+test('a bridge that exits before the launch op resolves fails the start instead of faking running', async () => {
+  const pending = pendingOp();
+  const f = await started({ launch: () => pending.operation });
+  assert.equal(f.state().busy, true);
+  // 端口被占：桥接进程在 launch 操作回包之前就退了，这条退出不能被吞掉
+  f.exited.emit({ id: 'p1', exitCode: 3 });
+  await drain();
+  pending.resolve({ id: 'p1' });
+  await drain();
+  assert.equal(f.state().running, false, '退出先到时不能照常进入 running');
+  assert.equal(f.state().busy, false);
+  assert.match(f.state().message, /端口 1987 无法监听/);
+  assert.equal(f.timers.has('remote-tick'), false);
+  assert.deepEqual(f.terminates, [], '已退出的进程不再被 terminate');
+  // 生命周期没有卡死：还能从头再启动
+  await f.commands.get('remote.start')();
+  await drain();
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.state().running, true);
+});
+
+test('a failed settings write leaves the running service and the panel untouched', async () => {
+  const f = await started();
+  f.ctx.io.writeValue = () => opReject('disk full');
+  await assert.rejects(f.commands.get('remote.toggle')({ port: 2600 }), /disk full/);
+  assert.equal(f.launches.length, 1, '写失败不该触发新一轮启动');
+  assert.deepEqual(f.terminates, [], '运行中的进程不被误杀');
+  assert.equal(f.closes(), 0, '本地监听没有被误关');
+  assert.equal(f.state().running, true);
+  assert.equal(f.state().port, 1987, '面板保持旧端口');
+
+  // 落盘队列没被一次失败卡死：恢复写入后仍能改端口并重启
+  f.ctx.io.writeValue = () => op(undefined);
+  await f.commands.get('remote.toggle')({ port: 2600 });
+  await drain();
+  assert.equal(f.state().running, false, 'toggle 带着设置时改完端口即停');
+  assert.equal(f.state().port, 2600);
+  await f.commands.get('remote.toggle')();
+  await drain();
+  assert.equal(f.state().running, true);
+  assert.equal(f.launches.length, 2);
 });
 
 test('a listen approved after stop closes the stale port only when no newer run owns one', async () => {
@@ -3011,4 +3154,152 @@ test('handler registration failures stop the start before anything listens', asy
       name,
     );
   }
+});
+
+// ---------- manifest ↔ 实际调用面（R5-06） ----------
+
+const CONTRACT = JSON.parse(
+  readFileSync(new URL('../packages/sdk/host-contract.json', import.meta.url), 'utf8'),
+);
+const declaredManifest = () => JSON.parse(readPlugin('manifest.json'));
+const pluginSources = () =>
+  readdirSync(fileURLToPath(new URL('src/', PLUGIN_ROOT)))
+    .filter((name) => name.endsWith('.ts'))
+    .map((name) => [name, readPlugin(`src/${name}`)]);
+
+/** 每条 capability 的真实调用面；新增声明就得在这里补证据，否则「声明了没人用」不会被发现。 */
+const CAPABILITY_SURFACES = {
+  webServer: [
+    'ctx.webServer.listen',
+    'ctx.webServer.close',
+    'ctx.webServer.onRequest',
+    'ctx.webServer.onUpgrade',
+    'ctx.webServer.onConnection',
+  ],
+  process: ['ctx.process.launch', 'ctx.process.terminate', 'ctx.process.exited'],
+  kugouApi: ['ctx.kugou.request'],
+  // 出网请求点：封面与远端正文都走这里，回环之外的地址由桥接程序转发
+  unrestrictedNetwork: ['ctx.net.request'],
+};
+
+/** ctx.<接口> → 它需要的 feature / capability；`features: []` 即「宿主文档把它列为不受 feature 门控的 Context 成员」。 */
+const CONTEXT_SURFACES = {
+  active: { features: ['lifecycle'], capabilities: [] },
+  onDispose: { features: ['lifecycle'], capabilities: [] },
+  sessionInvalidated: { features: ['events'], capabilities: [] },
+  registerCommand: { features: ['commands'], capabilities: [] },
+  setTimer: { features: ['timers'], capabilities: [] },
+  io: { features: ['storage'], capabilities: [] },
+  net: { features: ['net.request'], capabilities: ['unrestrictedNetwork'] },
+  webServer: { features: ['net.webServer', 'net.webSocket'], capabilities: ['webServer'] },
+  process: { features: ['process.launch'], capabilities: ['process'] },
+  player: { features: ['playback.clock', 'playback.controls'], capabilities: [] },
+  playlist: { features: ['playback.queue', 'playback.queues'], capabilities: [] },
+  lyrics: { features: ['playback.lyrics'], capabilities: [] },
+  kugou: { features: ['kugou.api'], capabilities: ['kugouApi'] },
+  ui: { features: ['ui.settings', 'ui.state'], capabilities: [] },
+  toast: { features: ['ui.toast'], capabilities: [] },
+  clipboard: { features: ['clipboard.write'], capabilities: [] },
+  assets: { features: ['assets.sampleImage'], capabilities: [] },
+  // 豁免：docs/sdk.md 把 accent / dark 列在 Context 只读属性一节，与 active 同组但本插件不读 dark。
+  accent: { features: [], capabilities: [] },
+};
+
+/** 不经 `ctx.` 取用的接口面，逐个给出判据。 */
+const EXTRA_SURFACE_PROOFS = {
+  // awaitOperation(...) 是 echo:plugin-sdk 的助手，落在 feature operations
+  operations: /\bawaitOperation\(/,
+};
+
+test('manifest 的每条 feature 与 capability 都是宿主契约里的名字', () => {
+  const manifest = declaredManifest();
+  const knownFeatures = new Set(CONTRACT.features);
+  const knownCapabilities = new Set(CONTRACT.capabilities);
+  assert.ok(Array.isArray(manifest.requires.features) && manifest.requires.features.length > 0);
+  assert.ok(Array.isArray(manifest.capabilities) && manifest.capabilities.length > 0);
+  assert.deepEqual(
+    manifest.requires.features.filter((name) => !knownFeatures.has(name)),
+    [],
+    '未知 feature：宿主会把整个包判为不兼容',
+  );
+  assert.deepEqual(
+    manifest.capabilities.filter((name) => !knownCapabilities.has(name)),
+    [],
+    '未知 capability：宿主会把整个包判为不兼容',
+  );
+  // 重复项不会报错，只会让清单与真机的比对结果失去意义
+  assert.deepEqual(
+    manifest.requires.features.filter((name, i) => manifest.requires.features.indexOf(name) !== i),
+    [],
+  );
+  assert.deepEqual(
+    manifest.capabilities.filter((name, i) => manifest.capabilities.indexOf(name) !== i),
+    [],
+  );
+});
+
+test('每条 capability 都能回到 src/ 的实际调用面，调用面也不会超出声明', () => {
+  const manifest = declaredManifest();
+  const sources = pluginSources();
+  const callsInterface = (face) =>
+    sources.some(([, text]) => text.includes(face + '(') || text.includes(face + '.'));
+
+  const declared = new Set(manifest.capabilities);
+  for (const capability of declared) {
+    const faces = CAPABILITY_SURFACES[capability];
+    assert.ok(faces, `capability ${capability} 没登记调用面映射，无法证明它不是多报`);
+    assert.ok(
+      faces.some(callsInterface),
+      `capability ${capability} 声明了，但 src/ 里没有 ${faces.join(' / ')} 的任何一处`,
+    );
+  }
+  const missing = Object.entries(CAPABILITY_SURFACES)
+    .filter(([capability, faces]) => faces.some(callsInterface) && !declared.has(capability))
+    .map(([capability]) => capability);
+  assert.deepEqual(missing, [], 'src/ 用了受 capability 门控的接口却没声明，真机直接拒绝该调用');
+});
+
+test('src/*.ts 摸到的每个 ctx.<接口> 都被 manifest 覆盖，且接口映射表没有暗增或留死条目', () => {
+  const manifest = declaredManifest();
+  const features = new Set(manifest.requires.features);
+  const capabilities = new Set(manifest.capabilities);
+  const sources = pluginSources();
+
+  const used = new Set();
+  for (const [, text] of sources)
+    for (const hit of text.matchAll(/\bctx\.([a-z][a-zA-Z0-9_]*)\b/g)) used.add(hit[1]);
+  assert.ok(used.size >= 15, `只扫到 ${used.size} 个 ctx 接口面，抓取口径可能变了`);
+
+  const unmapped = [...used].filter((face) => !(face in CONTEXT_SURFACES));
+  assert.deepEqual(
+    unmapped,
+    [],
+    `新增的接口面 ${unmapped.join(', ')} 要先在这里登记它需要的 feature/capability，否则漏报无人发现`,
+  );
+  const stale = Object.keys(CONTEXT_SURFACES).filter((face) => !used.has(face));
+  assert.deepEqual(stale, [], `映射表里 ${stale.join(', ')} 已无调用点，请一并清掉`);
+
+  const missing = [];
+  const extraFeatures = new Set();
+  for (const face of used) {
+    const requirement = CONTEXT_SURFACES[face];
+    for (const feature of requirement.features) {
+      if (!features.has(feature)) missing.push(`ctx.${face} 需要 feature ${feature}`);
+      extraFeatures.add(feature);
+    }
+    for (const capability of requirement.capabilities)
+      if (!capabilities.has(capability)) missing.push(`ctx.${face} 需要 capability ${capability}`);
+  }
+  assert.deepEqual(missing, [], 'manifest 少报，真机会把对应调用判为无权执行');
+
+  // 反方向：声明了却没有任何调用面支撑的 feature 也是错（授权面虚胖）
+  const justified = new Set([...extraFeatures, 'manifest.platforms']);
+  for (const [feature, proof] of Object.entries(EXTRA_SURFACE_PROOFS))
+    if (sources.some(([, text]) => proof.test(text))) justified.add(feature);
+  if (manifest.requires.platforms?.length) justified.add('manifest.platforms');
+  assert.deepEqual(
+    manifest.requires.features.filter((feature) => !justified.has(feature)),
+    [],
+    '这些 feature 在 src/ 里找不到对应调用面',
+  );
 });

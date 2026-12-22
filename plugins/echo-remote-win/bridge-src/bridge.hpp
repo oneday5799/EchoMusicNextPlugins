@@ -16,17 +16,45 @@ inline constexpr char kVersion[] = "1.0.0";
 inline constexpr size_t kBodyLimit = size_t{1} << 20;
 // 请求头上限，同 Go net/http 的 MaxHeaderBytes 默认值
 inline constexpr size_t kHeadLimit = size_t{1} << 20;
+// 单行上限：chunked 的尺寸行、数据块后的 CRLF、上报读的状态行都走按行读。
+// 8 KiB 覆盖 RFC 9110 建议服务端至少接受的行长（8000），合法报文远用不到；
+// 超限即判协议错误断开，否则一条永不发换行的连接能无界吃内存。
+inline constexpr size_t kLineLimit = size_t{8} << 10;
+
+// 并发连接上限：一条连接固定占一个线程 + Reader 缓冲 + 上下游各一条 socket。
+// 超出后新连接直接关掉，不建线程也不挂在那里等。
+inline constexpr int kMaxConnections = 128;
+// 正文读取与响应转发阶段的空闲时限。语义是「连续这么多毫秒没有任何字节前进」才算超时，
+// 不是整个请求的总时长：封面正文可达数 MiB，慢但一直在动的连接不该被误杀。
+inline constexpr int kBodyIdleTimeoutMs = 30'000;
 
 // 首次上报每秒重试，直到插件服务应答；之后每 30 秒上报一次，
 // 连续 3 次失败（约 90 秒联系不上插件服务）就退出，让出端口。
+// 首轮同样有上限：正常路径 1-2 秒内就被接受，超过 kFirstReportRetries 次还没成功
+// 说明 --target 上根本没人应答，进程不该常驻占着端口。
 inline constexpr int kReportIntervalMs = 30'000;
 inline constexpr int kReportRetryMs = 1'000;
 inline constexpr int kReportFailures = 3;
+inline constexpr int kFirstReportRetries = 30;
+
+// 保活。升级后的 WebSocket 长连接不设空闲超时（插件推送是主通道，静默多久都合法），
+// 对端失联只能靠 TCP 保活判定，所以这里的阈值必须留够余量：
+// 插件每 20 秒（src/service.ts 的 TICK_MS 500 × PING_INTERVAL 40）经桥接向页面发一帧 ping，
+// 手机的 WebSocket 栈收到后回 pong，健康连接的静默不会超过这个周期。
+// kKeepIdleMs 取 60 秒（须明显大于 ping 周期），探测间隔 5 秒，系统默认再探 5 次，
+// 对端失联约 85 秒内判定；Windows 的默认保活空闲是 2 小时量级，等不起。
+inline constexpr int kKeepIdleMs = 60'000;
+inline constexpr int kKeepIntervalMs = 5'000;
+// 上面那条隐藏不变量的来源，bridge_tests.cpp 会断言 kKeepIdleMs > kPluginPingIntervalMs。
+inline constexpr int kPluginPingIntervalMs = 20'000;
 
 // 退出码约定（插件面板按码提示原因）
 inline constexpr int kExitUsage = 2;
 inline constexpr int kExitListen = 3;
 inline constexpr int kExitUpstream = 4;
+// 本机没有可用的网卡 IPv4 地址（断网、飞行模式、只有虚拟网卡）。
+// 这不是参数错误，不能和 kExitUsage 共用一个码，否则面板会引导用户去做无意义的重装。
+inline constexpr int kExitNoAddress = 5;
 
 // 插件服务地址：只可能是 http://<回环 IP>:<端口>
 struct Target {
@@ -121,6 +149,18 @@ BodyFraming responseBodyFraming(const MessageHead& head, bool headRequest);
 
 std::string jsonEscape(std::string_view text);
 
+// ---------- 加固判定（纯函数，单测在此钉死，生产路径同样调它们） ----------
+
+// 按行读时缓冲里尚未消费的字节数是否已越过 kLineLimit。
+bool lineOverLimit(size_t unconsumed);
+// 空闲是否已超时：从 lastProgressMs（上一次真有字节前进的时刻）算起，
+// 到 now 为止一直没有新字节且已超过 idleMs。有字节前进就不该计时。
+bool idleExpired(unsigned long long lastProgressMs, unsigned long long now, int idleMs);
+// 首次上报已尝试 attempts 次，是否还应该继续重试。
+bool firstReportShouldRetry(int attempts);
+// 是否应答 /__info：回环 TCP 对端、Host 合法、Origin 同源三者缺一不可。
+bool infoAllowed(bool loopbackPeer, bool hostOk, bool originOk);
+
 // ---------- 运行 ----------
 
 struct Config {
@@ -132,7 +172,7 @@ struct Config {
 void logf(const char* format, ...);
 
 // 监听并转发，直到控制台发出中断 / 关闭事件，或周期上报判定插件服务失联。
-// 返回进程退出码（0 或 kExitListen / kExitUpstream / kExitUsage）。
+// 返回进程退出码（0 或 kExitListen / kExitUpstream / kExitUsage / kExitNoAddress）。
 int runBridge(const Config& config);
 
 }  // namespace bridge

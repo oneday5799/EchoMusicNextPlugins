@@ -1086,6 +1086,8 @@ function quickRefresh() {
 function refresh() {
   fetch('/api/state', { cache: 'no-store' })
     .then(function (r) {
+      // 非 2xx（如服务未启动的 503）不是可用状态：抛给 catch 走离线分支
+      if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
     })
     .then(function (s) {
@@ -1938,7 +1940,8 @@ function scrollLyricTo(row, smooth) {
 function locateLyric() {
   lFollow = true;
   if (lIndex < 0) {
-    flashHint('当前没有在播放的歌曲', true, lPanel);
+    // 宽屏时歌词挂进 #lyricSide，#lyricPanel 是 display:none，提示要跟着pane的实际宿主
+    flashHint('当前没有在播放的歌曲', true, lPane.parentNode === lPanel ? lPanel : $('lyricSide'));
     return;
   }
   var row = lBody.children[lIndex];

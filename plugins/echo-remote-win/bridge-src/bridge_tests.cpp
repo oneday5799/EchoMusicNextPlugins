@@ -403,6 +403,110 @@ void testJson() {
   CHECK_EQ(bridge::jsonEscape("中文"), "中文");
 }
 
+// ---------- 加固判定 ----------
+
+void testHardeningConstants() {
+  // 每个退出码互不相同：面板按码给文案，撞码就等于把「没有可用地址」说成「参数错误」。
+  CHECK(bridge::kExitUsage != bridge::kExitListen);
+  CHECK(bridge::kExitUsage != bridge::kExitUpstream);
+  CHECK(bridge::kExitListen != bridge::kExitUpstream);
+  CHECK(bridge::kExitNoAddress != bridge::kExitUsage);
+  CHECK(bridge::kExitNoAddress != bridge::kExitListen);
+  CHECK(bridge::kExitNoAddress != bridge::kExitUpstream);
+  // 0 是正常退出，2 / 3 / 4 已被 entry.ts 的 bridgeExitMessage 映射占用；
+  // 新增的「本机没有可用的网卡 IPv4 地址」用 5，面板要为它单独给一句文案。
+  CHECK(bridge::kExitNoAddress == 5);
+}
+
+void testLineLimit() {
+  // RFC 9110 建议服务端至少接受 8000 字节的行长，上限必须覆盖它
+  CHECK(bridge::kLineLimit >= 8000);
+  // 又不能大到让单行吞掉整个请求头 / 正文的预算
+  CHECK(bridge::kLineLimit < bridge::kHeadLimit);
+  CHECK(bridge::kLineLimit < bridge::kBodyLimit);
+  CHECK(!bridge::lineOverLimit(0));
+  CHECK(!bridge::lineOverLimit(2));                // 数据块后的 CRLF
+  CHECK(!bridge::lineOverLimit(64));               // 合法的 chunk 尺寸行
+  CHECK(!bridge::lineOverLimit(8000));             // 建议下限之内
+  CHECK(!bridge::lineOverLimit(bridge::kLineLimit));
+  CHECK(bridge::lineOverLimit(bridge::kLineLimit + 1));
+  CHECK(bridge::lineOverLimit(size_t{1} << 30));   // 永不换行的垃圾流
+}
+
+void testIdleExpired() {
+  const int idle = bridge::kBodyIdleTimeoutMs;
+  const unsigned long long start = 1'000'000ull;
+  // 刚开始计时、以及「有字节前进」的时刻都不算超时
+  CHECK(!bridge::idleExpired(start, start, idle));
+  CHECK(!bridge::idleExpired(start, start + 1'000ull, idle));
+  CHECK(!bridge::idleExpired(start + 999'500ull, start + 1'000'000ull, idle));
+  // 静默累计到 idle 才算超时
+  CHECK(!bridge::idleExpired(start, start + static_cast<unsigned long long>(idle) - 1ull, idle));
+  CHECK(bridge::idleExpired(start, start + static_cast<unsigned long long>(idle), idle));
+  CHECK(bridge::idleExpired(start, start + 10ull * static_cast<unsigned long long>(idle), idle));
+  // 关键语义：只要一直有字节前进就永不超时 —— 慢速下载数 MiB 封面的连接不能被误杀。
+  // 模拟 1 字节 / 秒持续 10 倍 idle 的时间，每一步都必须是「没超时」。
+  unsigned long long last = start;
+  bool timedOut = false;
+  for (unsigned long long at = 1; at <= static_cast<unsigned long long>(idle) * 10ull; at += 1'000ull) {
+    if (bridge::idleExpired(last, start + at, idle)) timedOut = true;
+    last = start + at;  // 收到一个字节，计时起点前移
+  }
+  CHECK(!timedOut);
+  // 对端静默超过 idle 且不再前进：必须判超时（慢客户端占死线程的那条路）
+  unsigned long long stalled = start;
+  bool expired = false;
+  for (unsigned long long at = 1; at <= static_cast<unsigned long long>(idle) * 2ull; at += 1'000ull) {
+    if (bridge::idleExpired(stalled, start + at, idle)) expired = true;
+  }
+  CHECK(expired);
+  // now 回退到 lastProgress 之前时不能把无符号减法绕成巨值判成超时
+  CHECK(!bridge::idleExpired(start + 10'000ull, start, idle));
+}
+
+void testFirstReportRetries() {
+  const int limit = bridge::kFirstReportRetries;
+  CHECK(limit > 0);
+  // 有限次：修复前这里是无限的，进程会常驻占着端口不报错
+  CHECK(limit < 10'000);
+  // 首次上报的重试窗口：够慢启动的插件服务被接受，又不至于无限
+  const long long windowMs = static_cast<long long>(limit) * bridge::kReportRetryMs;
+  CHECK(windowMs >= 20'000);
+  CHECK(windowMs <= 120'000);
+  CHECK(bridge::firstReportShouldRetry(0));
+  CHECK(bridge::firstReportShouldRetry(1));
+  CHECK(bridge::firstReportShouldRetry(limit - 1));
+  CHECK(!bridge::firstReportShouldRetry(limit));
+  CHECK(!bridge::firstReportShouldRetry(limit + 1));
+  CHECK(!bridge::firstReportShouldRetry(1'000'000));
+}
+
+void testInfoAllowed() {
+  // 只有「回环对端 + Host 合法 + Origin 同源」三项全过才应答诊断信息
+  CHECK(bridge::infoAllowed(true, true, true));
+  // 局域网对端无论 Host / Origin 怎样都不给诊断信息
+  CHECK(!bridge::infoAllowed(false, true, true));
+  CHECK(!bridge::infoAllowed(false, true, false));
+  CHECK(!bridge::infoAllowed(false, false, true));
+  CHECK(!bridge::infoAllowed(false, false, false));
+  // 回环对端但 Host 非法 / 跨源：DNS rebinding 到 127.0.0.1 的网页拿不到诊断信息
+  CHECK(!bridge::infoAllowed(true, false, true));
+  CHECK(!bridge::infoAllowed(true, true, false));
+  CHECK(!bridge::infoAllowed(true, false, false));
+}
+
+void testKeepAliveInvariant() {
+  // 隐藏不变量：升级态靠保活判定失联，没有空闲超时。健康 WebSocket 的静默上限是
+  // 插件侧 20 秒一次的 ping（手机回 pong）。保活空闲必须明显大于它，否则误杀长连接。
+  CHECK(bridge::kKeepIdleMs > bridge::kPluginPingIntervalMs * 2);
+  CHECK(bridge::kKeepIntervalMs > 0);
+  CHECK(bridge::kKeepIntervalMs < bridge::kKeepIdleMs);
+  // Windows 默认保活空闲是 2 小时量级，这里必须收紧
+  CHECK(bridge::kKeepIdleMs <= 5'000'000);
+  CHECK(bridge::kMaxConnections > 0);
+  CHECK(bridge::kMaxConnections < 100'000);
+}
+
 }  // namespace
 
 int main() {
@@ -428,6 +532,12 @@ int main() {
       {"tokens and hop-by-hop headers", testTokensAndHeaders},
       {"body framing", testFraming},
       {"JSON escaping", testJson},
+      {"exit codes", testHardeningConstants},
+      {"line length limit", testLineLimit},
+      {"idle timeout semantics", testIdleExpired},
+      {"first report retries", testFirstReportRetries},
+      {"/__info gating", testInfoAllowed},
+      {"keep-alive invariants", testKeepAliveInvariant},
   };
   for (const auto& test : tests) {
     const int before = g_failures;
