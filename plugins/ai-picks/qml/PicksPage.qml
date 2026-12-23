@@ -12,22 +12,20 @@ import EchoMusic.Music
 EchoPluginPage {
     id: root
 
-    // 工具栏三行的高度写成常量而非交给 ColumnLayout.implicitHeight：布局累计的是子项的
-    // implicitHeight，row1 里主导那颗 EchoTextArea 的隐式高是 120（Controls/EchoTextArea.qml:19），
-    // 而排出来的行只有 66，量出来会高一截，第二条吸顶头与列表 topMargin 跟着偏就压住首行。
-    // 宿主 BrowserPage 用 implicitHeight 成立是因为它那行的子项自带正确隐式高
-    // （EchoDetailTabs.qml:69 `implicitHeight: 56`），这里凑不出同样的前提。
-    // 三个数的出处：56 与 44 照宿主页签行（Controls/EchoDetailTabs.qml:69 `implicitHeight: 56`）
-    // 与排序表头行（Music/SongListHeader.qml:19 `implicitHeight: 44`），66 是本页自选 ——
-    // 生成区是 EchoTextArea + 按钮，宿主没有对应行可抄，取的是输入行比页签行高一档的手感值。
+    // 工具栏两行的高度写成常量而非交给 ColumnLayout.implicitHeight：布局累计的是子项的
+    // implicitHeight，而本页要拿这个数当第二条吸顶头的高度与列表 topMargin 的分量，量出来不一致
+    // 就会让吸顶头与列表首行错位压住内容。宿主 BrowserPage 用 implicitHeight 成立是因为它那行的
+    // 子项自带正确隐式高，这里凑不出同样的前提。
+    // 两个数的出处：56 与 44 照宿主页签行（Controls/EchoDetailTabs.qml:69 `implicitHeight: 56`）
+    // 与排序表头行（Music/SongListHeader.qml:19 `implicitHeight: 44`）。生成区那一行的 66 px 常量已随
+    // 它搬进页头 listTools 槽一并退场。
     // 页头高度另有一处随宿主走：pageHeader.height 读 detailHeader.implicitHeight。宿主
     // SongDetailHeader.qml:63 的表达式确实带 wrapActions 分支
     // （implicitHeight = wrapActions ? max(sliverHeight, 56 + collapsed.implicitHeight) : sliverHeight），
-    // 但 :62 的 wrapActions 定义要求 listTools !== null，而本页从不赋 listTools（宿主 :36 的那个槽位
-    // 我们一次都没用）—— 那条分支在本页恒假，implicitHeight 恒等于 :59 的 sliverHeight。
-    // 所以窄窗收起态即使动作行排不下，页头也不会变高，吸顶位移不跟着变大；
-    // 折叠态那颗的槽位是 :33 collapsedActions，消费点 :380-381，不受 listTools 顶替。
-    readonly property int promptRowHeight: 66
+    // 而 :62 的 wrapActions 要求 pinnedActions && listTools !== null 且折叠行那一排挤不下。
+    // 本页**给了** listTools（宿主 :36 那个槽位），所以这条分支不再是恒假：窄窗滚过页头后页头会被抬高
+    // 一行，吸顶位移跟着变大，这是宿主自己的数学，页面不另算。
+    // 折叠态那颗「清空」走的是 :33 collapsedActions（消费点 :380-381 的 Loader），不受 listTools 顶替。
     readonly property int tabsRowHeight: 56
     readonly property int sortRowHeight: 44
 
@@ -39,24 +37,50 @@ EchoPluginPage {
     property var artists: []
     property var totals: null
     property var view: null
-    // 搜索框文字由页面自持，绝不从 ui.state 回填（否则未提交的输入会被刷新吞掉）
+    // 搜索框与生成说法都由页面自持，绝不从 ui.state 回填（否则未提交的输入会被刷新吞掉）。
+    // promptDraft 为什么必须是页面属性而不是 promptField.text，见 root.generate() 上方那段。
     property string keyword: ""
+    property string promptDraft: ""
     property string menuSongId: ""
     readonly property int contentInset: 24
 
     readonly property bool songsTab: !view || view.tab !== "artists"
     readonly property bool hasRows: rows.length > 0
     readonly property bool songHeaderShown: songsTab && hasRows
+    // 恒为主题色封面，不跟首行走（照 local-music BrowserPage.qml:109/770）：宿主这类页头的封面是
+    // 「集合身份」，绑 rows[0].coverUrl 会让它随筛选/排序换图。
+    property string headerCoverUrl: ""
     readonly property string currentTrackId: stripNamespace(
         plugin.player.snapshot && plugin.player.snapshot.hasTrack ? plugin.player.snapshot.track.id : "")
 
     function stripNamespace(trackId) {
         const raw = typeof trackId === "string" ? trackId : "";
-        // 宿主只对「hash 为空」的曲目加 plugin:<插件ID>: 前缀（EchoPluginPlaylist.cpp:122 判空，
-        // :139-142 改写；全仓 grep '"plugin:"' 只此一处）。本插件入队的行 hash 恒为 32 位十六进制，
-        // 走不到那条分支，id 本来就是裸的 kugou:<hash>；留这道剥壳纯是防御——宿主若把前缀推广到
-        // 带 hash 的曲目，高亮与定位不会先坏在这里。
+        // 宿主只给「hash 为空」的曲目加 plugin:<插件ID>: 前缀（EchoPluginPlaylist.cpp:122 判空、:139-142 改写），
+        // 本插件入队的行 hash 恒为 32 位十六进制走不到那条分支；留这道剥壳纯是防御。
         return raw.replace(/^plugin:[^:]+:/, "");
+    }
+
+    /** ui.state 里嵌套的数组到 QML 是宿主引擎的序列对象而非真数组：下标与 JSON.stringify 可用、
+     *  Array.isArray 恒 false（echo-remote-win Settings.qml:21 实测），model 与 artistLinks 都要真数组。 */
+    function toList(value) {
+        if (Array.isArray(value))
+            return value;
+        if (typeof value === "string") {
+            try {
+                const parsed = JSON.parse(value);
+                return Array.isArray(parsed) ? parsed : [];
+            } catch (error) {
+                return [];
+            }
+        }
+        if (value === null || value === undefined || typeof value !== "object")
+            return [];
+        try {
+            const copy = JSON.parse(JSON.stringify(value));
+            return Array.isArray(copy) ? copy : [];
+        } catch (error) {
+            return [];
+        }
     }
 
     function run(command, args) {
@@ -73,12 +97,12 @@ EchoPluginPage {
         root.hasError = Boolean(state.errorText);
         root.totals = state.totals || null;
         root.view = state.view || null;
-        root.artists = Array.isArray(state.artists) ? state.artists : [];
         // 上面几项每帧都重取；下面这段只在「投影结果换了一批」时跑，避免刷新把滚动位置抖没
-        if (state.rowsToken === root.rowsToken && Array.isArray(state.rows) && root.rows.length > 0)
+        if (state.rowsToken === root.rowsToken && root.rows.length > 0)
             return;
         root.rowsToken = String(state.rowsToken || "");
-        const next = Array.isArray(state.rows) ? state.rows : [];
+        const next = root.toList(state.rows);
+        root.artists = root.toList(state.artists);
         // atYEnd 在「内容撑不满视口」时与 atYBeginning 同时为真（Flickable 语义），空列表恒真；
         // 不先看 count > 0 就等于把「一页都放不下」误判成「原本贴底」，换一批投影直接落在最后一行。
         const wasEnd = songList.count > 0 && songList.atYEnd;
@@ -151,34 +175,68 @@ EchoPluginPage {
         root.run("ai.view", { query: value });
     }
 
+    /**
+     * 跑一轮生成。页头那颗「生成歌单」与空态的「重新生成」共用这一个入口，草稿一律取自
+     * root.promptDraft —— 输入框本体在页头 listTools 的内联 Component 里（宿主
+     * SongDetailHeader.qml:64-68 那个 Loader 装载），文件头 pragma ComponentBehavior: Bound 之后
+     * 那块里的 id 只在块内可见，页面别处引用 promptField 拿到的是 undefined。
+     */
+    function generate() {
+        root.run("ai.generate", { prompt: root.promptDraft });
+    }
+
     function clearPicks() {
         // 「清空」复位的是整页，不只列表：模型侧 reset 连 view.query 一起回默认，搜索框里的字若留着，
-        // 就成了「框里有词、列表却是无筛选结果」的假象。生成区那句说法相反要留着，那是下一轮的草稿。
+        // 就成了「框里有词、列表却是无筛选结果」的假象。页头那句说法相反要留着，那是下一轮的草稿。
         root.keyword = "";
         root.run("ai.reset", {});
     }
 
     function openSettings() {
+        // component 是**相对插件包根**的路径，不是相对本页：宿主 PluginPackage::resolve
+        // （services/plugins/PluginPackage.cpp:421-430）把它拼到包根之下，要求 canonical path 落在
+        // 包根内且 isFile()，否则返回空串；EchoPluginUi.cpp:68-78 见空串直接 op->fail。
+        // 包里的正文在 qml/SettingsDialog.qml，所以裸文件名 2026-12-23 在真机上等于点了没反应。
         const operation = plugin.ui.showDialog({
-            component: "SettingsDialog.qml",
+            component: "qml/SettingsDialog.qml",
             width: 640,
             title: "AI 推歌设置"
         });
         if (!operation)
             return;
+        // 失败要回声，而宿主的两条失败路不同时：选项非法/包内解析不到/开满 8 个是在 showDialog
+        // 返回**前**就 fail 完并 emit completed（EchoPluginUi.cpp:41/:76/:84 + EchoPluginOperation.cpp:30-41），
+        // 「先拿返回值后 connect」永远接不到这一枪；正文构造失败才是异步的（EchoPluginDialog.cpp:137）。
+        // 所以具名闭包 connect 之后再补判一次。双弹不可能：finish() 开头 `if (finished()) return;`，
+        // completed 每轮最多一遍。反过来 handler 不许第一句就 disconnect —— 补判那次弹层还在 Running，
+        // 先摘连接就把异步那条路的回声掐死了，故先按 state 早退（`finished()` 不是 Q_INVOKABLE，
+        // EchoPluginOperation.h:55-58，QML 侧只能读 state）。
         const handler = function () {
+            if (operation.state !== 3)
+                return;
             operation.completed.disconnect(handler);
-            if (operation.state === 3)
-                plugin.toast.danger(operation.errorMessage || "无法打开插件设置");
+            plugin.toast.danger(operation.errorMessage || "无法打开插件设置");
         };
         operation.completed.connect(handler);
+        handler();
     }
 
     /** 头部只报「N 首歌曲」这一枚统计：`totals` 缺失时退回 `rows.length`。
      *  页头不再报歌手数与总时长是 2026-12-23 用户定的观感。 */
     readonly property string songCountLabel: (root.totals ? Number(root.totals.total) : root.rows.length) + " 首歌曲"
 
-    Component.onCompleted: syncState()
+    Component.onCompleted: {
+        // 只在装载时铸一次。宿主 createThemedIconCoverUrl 不 authorize（EchoPluginCover.cpp:18-50），
+        // 不声明 cover capability 也调得通；try/catch 是闸门——API 被宿主挪走时未捕获异常会让整页装载失败。
+        if (plugin.cover) {
+            try {
+                root.headerCoverUrl = plugin.cover.createThemedIconCoverUrl({ icon: "sparkles" });
+            } catch (error) {
+                root.headerCoverUrl = "";
+            }
+        }
+        syncState();
+    }
 
     Connections {
         target: root.plugin.ui
@@ -250,7 +308,8 @@ EchoPluginPage {
                     }
                     // 无 key 时的「去设置」直接打开本插件的设置弹层：走 ui.showDialog 而不是宿主的
                     // navigation 路由 —— 弹层用主窗共享层（docs/sdk.md:191），不需要 windows/navigation
-                    // 授权，也不离开当前页；正文是包内的 SettingsDialog.qml。打开失败才回落一句 toast.danger。
+                    // 授权，也不离开当前页。路径口径与失败回声都只在 openSettings() 里写一份，
+                    // 那套宿主契约的完整出处见 README 局限 16。
                     EchoSoftButton {
                         Layout.alignment: Qt.AlignHCenter
                         visible: !root.canGenerate
@@ -259,14 +318,15 @@ EchoPluginPage {
                         onClicked: root.openSettings()
                     }
                     // 失败一轮后列表是空的（generate 发请求前就清屏），这是唯一不用重打
-                    // 说法就能重试的入口，所以 promptField 里的原文一并带回去。
+                    // 说法就能重试的入口，所以页头上那句草稿原样带回去（走 root.generate()，
+                    // 草稿在页面属性上；本块看不到页头 listTools 里那个 promptField）。
                     EchoSoftButton {
                         Layout.alignment: Qt.AlignHCenter
                         visible: root.hasError
                         text: "重新生成"
                         accent: true
                         enabled: !root.thinking && root.canGenerate
-                        onClicked: root.run("ai.generate", { prompt: promptField.text })
+                        onClicked: root.generate()
                     }
                 }
             }
@@ -432,7 +492,8 @@ EchoPluginPage {
                 loading: root.thinking
                 coverComponent: Component {
                     EchoCover {
-                        source: root.rows.length > 0 ? root.rows[0].coverUrl : ""
+                        objectName: "aiPicksHeaderCover"
+                        source: root.headerCoverUrl
                         resourceActive: root.pageActive
                         cornerRadius: Theme.mediaRadius / detailHeader.coverScale
                         placeholderGlyph: "sparkles"
@@ -460,6 +521,63 @@ EchoPluginPage {
                         }
                     }
                 }
+                // 生成入口（提示词 +「生成歌单」）搬进页头动作行（用户 2026-12-23 第三项要求，单行框）。
+                // 宿主 SongDetailHeader.qml:36 声明 listTools，:64-68 的 Loader 按 :58 pinnedActions 在
+                // expandedSlot（动作行 :312-349，排在 additionalActions 之后）与 pinnedSlot（折叠行
+                // :353-386，右锚 + 垂直居中）之间换挂载点；:70-74 的 ToolSlot 按内容的 implicitWidth/
+                // implicitHeight 定尺寸，所以根给 RowLayout。折叠行 56 高（:59 sliverHeight 收到底），
+                // EchoControlSize.qml:13-15 的 Standard 是 36，放得下。范式照宿主自家两页：
+                // ArtistDetailHeader.qml:50-72、FavoritesPage.qml:83-100。两处位置真相已记进 README 局限 9：
+                // 动作行（:312-349）尾随 fillWidth（:346-348）是**左推**的，本槽贴的是「播放 → 清空」
+                // 那排的右端、不是页头右缘，右锚只在折叠行（:356），槽内没有把它推到底的杠杆；
+                // 外层容器 :305/:310-311 带 `enabled: progress <= .4` 与 opacity 淡出，pinnedActions
+                // 要 .72 才翻（:58），所以 176 档滚过 48–86 px（204 档 59–107 px）整排不可见也不可点，
+                // 折叠条 :359 还没出现，逃生门要等完全折叠后才回来。
+                listTools: Component {
+                    RowLayout {
+                        spacing: detailHeader.actionSpacing
+
+                        // 必须是宿主 EchoTextField，不能是裸 TextField：本页 import QtQuick.Controls.Basic，
+                        // Qt 自带样式不画背景、配色还走窗口 palette，真机就是「看不见能打字的地方」
+                        //（上一轮 EchoTextArea 的同款坑）。宿主 Controls/EchoTextField.qml:63-70 挂
+                        // EchoInputBackground、:24 用 colors.text、:36-38 的 placeholder 走 colors.secondaryText。
+                        EchoTextField {
+                            id: promptField
+                            objectName: "aiPicksPromptField"
+                            placeholderText: "比如：通勤路上提神的英文老歌"
+                            enabled: !root.thinking
+                            // 文字归页面自持（root.promptDraft），本块外的组件读不到这个 id，
+                            // 送命令一律走 root.generate()。思考态锁定输入，与那颗按钮同一条件。
+                            text: root.promptDraft
+                            onTextEdited: root.promptDraft = text
+                            onAccepted: root.generate()
+                            // 宽度只读祖先量：宿主 SongDetailHeader.qml:219-221 那段注释写明
+                            // 「溢出预算只能取自已锚定的 header 与内在内容，不得读同层被排布子项的
+                            // 宽度」。分档按 header 宽度取；滚成折叠条后（:58 pinnedActions）退到
+                            // 最低档，免得把 :84 那侧留白的标题挤没。
+                            implicitWidth: detailHeader.pinnedActions
+                                ? 150
+                                : detailHeader.width < 640 ? 150 : detailHeader.width < 900 ? 220 : 320
+                        }
+                        EchoSoftButton {
+                            objectName: "aiPicksGenerateButton"
+                            // IconOnly 时无障碍名靠 text 兜住（宿主 EchoIconButton.qml:70 与
+                            // EchoSoftButton 都是 Accessible.name: text），text 必须有值。
+                            text: root.thinking ? "生成中…" : "生成歌单"
+                            accent: true
+                            // glyph 只认宿主 Controls/icons/*.svg 里存在的名字：sparkles 有，
+                            // wand 没有；不存在的图标宿主不报错，只画一片空白。
+                            glyph: "sparkles"
+                            enabled: !root.thinking && root.canGenerate
+                            // 退让形状同 FavoritesPage.qml:94 那颗与宿主自家 :321/:332：折叠态与窄窗
+                            // 都收成纯图标。tightActions（:45，要求 listTools !== null 且 width < 430）
+                            // 今天对本页是**能命中**的，所以左内边距也照宿主收一寸。
+                            display: detailHeader.pinnedActions || detailHeader.compactExpandedActions ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
+                            leftPadding: detailHeader.tightActions ? 5 : EchoControlSize.buttonPaddingFor(size)
+                            onClicked: root.generate()
+                        }
+                    }
+                }
                 additionalActions: Component {
                     RowLayout {
                         spacing: 8
@@ -472,9 +590,9 @@ EchoPluginPage {
                             // 此时既不在思考态也没有行可清，少了 hasError 这条，错误横幅就成了常驻物。
                             // 筛到 0 行时也要留门：清空是退出这轮筛选最直白的动作，比让人去找搜索框的 × 好。
                             // 窄窗（<560）收成纯图标，形状同宿主 SongDetailHeader.qml:321/:332 那两颗。
-                            // compactExpandedActions 是宿主 :42 的纯 `width < 560` 判定，不像 :45 的
-                            // tightActions 那样要求 listTools !== null —— 本插件从不赋 listTools，
-                            // 读 tightActions 会恒假，读这个才跟得上宿主自己的退让。
+                            // display 读 compactExpandedActions（宿主 :42 的纯 `width < 560`）；:45 的
+                            // tightActions（`listTools !== null && width < 430`）本页窄窗会命中，但收文字
+                            // 只认 :42 这个纯宽度判据，:44 的 actionSpacing 落到 4 是宿主自己的事。
                             display: detailHeader.compactExpandedActions ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
                             enabled: root.thinking || root.rows.length > 0 || root.hasError || root.keyword !== ""
                             onClicked: root.clearPicks()
@@ -510,16 +628,15 @@ EchoPluginPage {
             visible: true
             flowPosition: detailHeader.expandedHeight
             stickyTop: pageHeader.height
-            height: root.promptRowHeight + root.tabsRowHeight
+            height: root.tabsRowHeight
                 + (root.songHeaderShown ? root.sortRowHeight : 0)
 
-            // 页签行与排序表头之间一道发丝线，压在页签行最后一行设备像素上，
-            // 不占布局行 —— 纵向口径同宿主页 `toolbar` 里那条 `EchoDivider`
-            // 用 `y: tabsRow.height - 1` 骑在页签行末行的写法，但式子不同：
-            // 那边 tabsRow 是工具栏第一行（y 就是 0），所以 `tabsRow.height - 1` 成立；
-            // 本页第一行是生成区（promptRow），照抄会把线画进输入行内部。
-            // 坐标系是 header 自己的：EchoPageStickyHeader 是裸 Item，toolbarColumn 又
-            // anchors.fill: parent 且无 margin，故 tabsRow.y 已相对 header 原点。
+            // 页签行与排序表头之间一道发丝线，压在页签行最后一行设备像素上，不占布局行 ——
+            // 纵向口径同宿主页 `toolbar` 里那条 `EchoDivider`：生成区搬进页头之后，本页工具栏的
+            // 第一行就是页签行，宿主那句 `y: tabsRow.height - 1` 的前提在这里同样成立。
+            // 式子仍带上 tabsRow.y 一项（今天恒为 0）是有意的：EchoPageStickyHeader 是裸 Item，
+            // toolbarColumn anchors.fill: parent 且 spacing 0，首行的 y 就是 header 原点；
+            // 留着这一项，将来谁再往上面插一行，线不会跟着画进行内部。
             EchoDivider {
                 objectName: "aiPicksToolbarDivider"
                 anchors.left: parent.left
@@ -537,40 +654,6 @@ EchoPluginPage {
                 spacing: 0
 
                 RowLayout {
-                    objectName: "aiPicksPromptRow"
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: root.promptRowHeight
-                    Layout.maximumWidth: 720
-                    Layout.leftMargin: root.contentInset
-                    Layout.rightMargin: root.contentInset
-                    spacing: 10
-
-                    // 宿主 EchoTextArea 而不是裸 TextArea：本页 import 的是 QtQuick.Controls.Basic，
-                    // Qt 自带样式里 TextArea 的 background 是 `Rectangle { visible: … === Qt.HighContrast }`
-                    // （Basic/TextArea.qml:32-33），普通主题下整层不画，:23-24 的 color 还取
-                    // control.palette.text 而非 Theme.colors —— 真机上这一行就只剩「生成歌单」那颗按钮，
-                    // 输入的地方看不见。宿主自己的多行输入一律走 EchoTextArea，
-                    // 它 :53-55 挂 EchoInputBackground、:26-27 用 colors.text / colors.secondaryText。
-                    EchoTextArea {
-                        id: promptField
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 62
-                        Layout.minimumWidth: 240
-                        placeholderText: "比如：通勤路上提神的英文老歌"
-                        wrapMode: TextEdit.Wrap
-                        enabled: !root.thinking
-                        font: Theme.font(13, Theme.regularWeight)
-                    }
-
-                    EchoSoftButton {
-                        text: root.thinking ? "生成中…" : "生成歌单"
-                        accent: true
-                        enabled: !root.thinking && root.canGenerate
-                        onClicked: root.run("ai.generate", { prompt: promptField.text })
-                    }
-                }
-
-                RowLayout {
                     id: tabsRow
                     objectName: "aiPicksToolbarRow"
                     Layout.fillWidth: true
@@ -580,6 +663,9 @@ EchoPluginPage {
                     spacing: 8
 
                     EchoDetailTabs {
+                        id: detailTabs
+                        // 照宿主给页签条留被压的余地（ArtistDetailPage.qml:259-261），否则窄窗溢出时先被挤掉的是按钮。
+                        Layout.minimumWidth: 0
                         labels: ["歌曲", "歌手"]
                         counts: [root.totals ? Number(root.totals.shown) : 0, root.artists.length]
                         currentIndex: root.songsTab ? 0 : 1
@@ -589,9 +675,11 @@ EchoPluginPage {
                         Layout.fillWidth: true
                     }
                     EchoTextField {
+                        // 常量提示，不读在途几何：R53 那版让位公式回读 tabsRow.width 与兄弟 implicitWidth，
+                        // 布局重排改几何、几何再改提示，真机宿主为此报「RowLayout: Detected recursive rearrange」。
                         Layout.preferredWidth: 160
                         Layout.minimumWidth: 80
-                        placeholderText: "搜索歌名、歌手或专辑"
+                        placeholderText: width < 120 ? "搜索" : "搜索歌名、歌手或专辑"
                         clearable: true
                         text: root.keyword
                         onTextEdited: {
@@ -611,7 +699,12 @@ EchoPluginPage {
                         }
                     }
                     SongLocateButton {
-                        visible: root.songsTab && root.hasRows
+                        id: locateButton
+                        objectName: "aiPicksLocateButton"
+                        Layout.minimumWidth: 36
+                        // 分工照宿主：可见性只管页签（ArtistDetailPage.qml:289），置灰表「没得定位」（SearchSongToolbar.qml:111）；36 防行溢出时压扁。
+                        visible: root.songsTab
+                        enabled: root.hasRows && root.currentTrackId.length > 0
                         onClicked: root.locateCurrent()
                     }
                 }

@@ -93,7 +93,13 @@ export function viewProblem(args: Record<string, JsonValue>): string {
 export function mergeView(current: ViewQuery, patch: Record<string, JsonValue>): ViewQuery {
   const input = (patch || {}) as Record<string, JsonValue>;
   const next: ViewQuery = {
-    tab: input.tab === 'artists' ? 'artists' : current.tab === 'artists' ? 'artists' : 'songs',
+    // 两个合法值都要**显式认**，缺省才保留现值。旧写法只认 'artists'（`input.tab === 'artists' ?
+    // 'artists' : current.tab === 'artists' ? 'artists' : 'songs'`），`{tab:'songs'}` 于是落进
+    // 「保留现值」分支：从歌手页永远切不回来，且 ai.view 的「合出来逐键相同即空转」早返回把它
+    // 当成没改，连一次 publish 都不发 —— 2026-12-23 真机回报「点『歌曲』没反应」就是这条洞。
+    // 也不能写成 `input.tab ?? current.tab`：那会让绕过 `viewProblem` 的直调用把垃圾值写进视图，
+    // 认两个枚举字面量才与命令层闸门（本文件 viewProblem 把 tab 限定为这两个值或 undefined）同口径。
+    tab: input.tab === 'artists' || input.tab === 'songs' ? input.tab : current.tab,
     sortField: typeof input.sortField === 'number' ? input.sortField : current.sortField,
     sortDirection:
       typeof input.sortDirection === 'number' ? input.sortDirection : current.sortDirection,

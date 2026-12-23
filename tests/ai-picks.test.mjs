@@ -29,6 +29,12 @@ const EXPECTED_FEATURES = [
   // 宿主允许清单 PluginPackage.cpp:345）。实测 `EchoPluginUi::showDialog` 自身不查 features，
   // 所以这条声明守的是清单与授权面，不是运行时开关——别指望漏声明会让宿主拦住调用。
   'ui.dialogs',
+  // 页头那颗恒定的主题色封面走 `plugin.cover.createThemedIconCoverUrl`，对应宿主登记的 feature id
+  // `cover.themed`（宿主允许清单 PluginPackage.cpp:242；host-contract.json:179）。它是清单口径的声明：
+  // 宿主该实现自身不 authorize（EchoPluginCover.cpp:18-50 只判作用域与键名），所以**不**新增 capability
+  // ——`cover` 那条授权只挂在 setFallback 上（:51-57）。contract membership 由下面
+  // 'every declared feature exists in the real host contract' 那条遍历自动兜住。
+  'cover.themed',
 ];
 
 test('manifest pins the plan-bound values exactly', () => {
@@ -1780,6 +1786,44 @@ test('mergeView takes only the supplied keys and trims the query', () => {
   assert.equal(DEFAULT_VIEW.tab, 'songs', 'mergeView 不许把入参就地改脏');
 });
 
+/**
+ * 2026-12-23 真机回报「切到歌手页签后点『歌曲』整页毫无动静」的根因层。
+ * 旧写法 `tab: input.tab === 'artists' ? 'artists' : current.tab === 'artists' ? 'artists' : 'songs'`
+ * 只把 'artists' 当输入，`'songs'` 落进「保留现值」分支，于是歌手页永远切不回来；entry.ts 的
+ * ai.view 又按「合出来逐键相同即空转」早返回，连一次 publish 都不发。同一条洞还让「点歌手行 →
+ * 切回歌曲页并填入名字」只改搜索词不切页。三档分开钉：显式合法值 / 缺省 / 非法值。
+ */
+test('mergeView honours an explicit tab and only keeps the current one when absent', () => {
+  const artists = Object.assign({}, DEFAULT_VIEW, { tab: 'artists' });
+  const songs = Object.assign({}, DEFAULT_VIEW, { tab: 'songs' });
+  // ① 显式合法值一律按它切 —— 'songs' 必须能切回，这是本轮修的那条洞
+  assert.equal(mergeView(artists, { tab: 'songs' }).tab, 'songs');
+  assert.equal(mergeView(songs, { tab: 'artists' }).tab, 'artists');
+  assert.equal(mergeView(artists, { tab: 'artists' }).tab, 'artists');
+  assert.equal(mergeView(songs, { tab: 'songs' }).tab, 'songs');
+  // 切页签与改搜索词同时落地时两件事都要生效（点歌手行就是这一档）
+  const both = mergeView(artists, { tab: 'songs', query: 'Beyond' });
+  assert.equal(both.tab, 'songs', '只吃 query 不吃 tab 就是当年那个形状');
+  assert.equal(both.query, 'Beyond');
+  // ② 缺省才保留现值 —— entry.ts 的「逐键相同即空转」早返回靠这一档
+  assert.equal(mergeView(artists, {}).tab, 'artists');
+  assert.equal(mergeView(songs, {}).tab, 'songs');
+  assert.equal(mergeView(artists, { query: 'x' }).tab, 'artists');
+  assert.equal(mergeView(artists, { tab: undefined }).tab, 'artists');
+  // ③ 非法值保留现值：viewProblem（同文件）已把 tab 限定成这两个字面量或 undefined，命令层先挡一次；
+  // mergeView 这里不许替绕过闸门的直调用把垃圾写进视图 —— 所以不能写成 input.tab ?? current.tab。
+  assert.equal(mergeView(artists, { tab: 'albums' }).tab, 'artists');
+  assert.equal(mergeView(songs, { tab: 'albums' }).tab, 'songs');
+  assert.equal(mergeView(songs, { tab: 'SONGS' }).tab, 'songs', '大小写敏感的枚举，不做静默归一');
+  assert.equal(mergeView(songs, { tab: null }).tab, 'songs');
+  assert.equal(mergeView(songs, { tab: 1 }).tab, 'songs');
+  assert.equal(mergeView(songs, { tab: { toString: () => 'songs' } }).tab, 'songs');
+  // 入参仍然不许被就地改脏（上面用的是副本，这里再对 DEFAULT_VIEW 本体走一遍）
+  mergeView(DEFAULT_VIEW, { tab: 'artists', query: '  改一下  ' });
+  assert.equal(DEFAULT_VIEW.tab, 'songs', 'mergeView 不许把入参就地改脏');
+  assert.equal(DEFAULT_VIEW.query, '', 'mergeView 不许把入参就地改脏');
+});
+
 import { enqueue, insertInto, queueTitleFor, toQueueTrack } from '../plugins/ai-picks/src/queue.ts';
 
 const HEX = /^[a-fA-F0-9]{32}$/;
@@ -2885,6 +2929,37 @@ test('the artists tab does not filter rows out of the payload', async () => {
   await state.commands['ai.view']({ tab: 'artists' });
   assert.equal(state.ui.view.tab, 'artists');
   assert.equal(state.ui.rows.length, 3, '切到歌手页不许把行滤掉');
+});
+
+/**
+ * 2026-12-23 真机回报「切到歌手页后回不到歌曲页」的命令层：那条洞在 view.ts 的 mergeView，
+ * 但**症状出在这里** —— 合出来与现值逐键相同就被 entry.ts 的空转早返回吃掉，一次 publish 都不发，
+ * 整页于是毫无动静。所以这一条既断落值，也断「真的重发了」：桩里 setState 每次都换新载荷对象，
+ * `state.ui` 的引用不变就是这一趟没发（同 `a no-op view patch does not republish the whole payload`）。
+ */
+test('an explicit switch back to the songs tab lands and republishes', async () => {
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  const toArtists = await state.commands['ai.view']({ tab: 'artists' });
+  assert.deepEqual(toArtists, { ok: true, error: '' });
+  assert.equal(state.ui.view.tab, 'artists');
+  const artistFrame = state.ui;
+  const back = await state.commands['ai.view']({ tab: 'songs' });
+  assert.deepEqual(back, { ok: true, error: '' }, '切回歌曲页是合法补丁，不许被当成错误');
+  assert.equal(state.ui.view.tab, 'songs', '显式给 songs 必须落值');
+  assert.notEqual(state.ui, artistFrame, '改动视图的补丁必须重发，不能被空转早返回吞掉');
+  // 已经在歌曲页再点一次仍是空转：早返回本身是对的，别为了修上面那条把它一起拆掉。
+  const songsFrame = state.ui;
+  assert.deepEqual(await state.commands['ai.view']({ tab: 'songs' }), { ok: true, error: '' });
+  assert.equal(state.ui, songsFrame, '同页签重复点是空转，不重发整包 setState');
+  // 「点歌手行 = 切回歌曲页并填入那位名字」是同一条通路的另一半：两件事必须一起落地。
+  await state.commands['ai.view']({ tab: 'artists' });
+  const rowFrame = state.ui;
+  await state.commands['ai.view']({ tab: 'songs', query: 'Beyond' });
+  assert.equal(state.ui.view.tab, 'songs', '点歌手行只改了搜索词没切页，就是当年那个形状');
+  assert.equal(state.ui.view.query, 'Beyond');
+  assert.equal(state.ui.rows.length, 3, 'Beyond 命中这一单的全部三行');
+  assert.notEqual(state.ui, rowFrame, '切页 + 带词也要真的重发');
 });
 
 test('a query-only view patch still bumps rowsToken', async () => {

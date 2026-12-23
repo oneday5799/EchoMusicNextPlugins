@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { readFile } from 'node:fs/promises';
@@ -112,7 +112,25 @@ test('page uses the host page contract and no implicit sizing', async () => {
   // 根上设隐式尺寸会撑出空白）。读别人的 implicitHeight 是合法且必需的：宿主
   // `pageHeader.height: detailHeader.implicitHeight` 就是这个形状（BrowserPage.qml 的 `pageHeader`，
   // SongDetailHeader.qml:63 定义了它），所以闸门只拦「行首的属性声明位」。
-  assert.doesNotMatch(source, /^\s*implicit(?:Width|Height)\s*:/m);
+  // 唯一的例外是页头 listTools 槽里那颗 EchoTextField：宿主自家 ArtistDetailHeader.qml:50-72 就往
+  // 槽位控件上写 implicitWidth（SongDetailHeader.qml:70-74 的 ToolSlot 按 implicitWidth/Height 定
+  // 尺寸，槽内控件不给宽度就量不出来）。所以闸门从「全文禁止」收窄成「全文只准这一处、且必须落在
+  // 那个窗口里」—— 把 implicitWidth 挪到页根或列表上，本条照样红。
+  const slotStart = source.indexOf('listTools: Component {');
+  const slotEnd = source.indexOf('additionalActions: Component {', slotStart);
+  assert.ok(slotStart > 0 && slotEnd > slotStart, 'the header listTools slot anchors are gone');
+  const implicitDecls = [...source.matchAll(/^[ \t]*implicit(?:Width|Height)\s*:/gm)];
+  assert.equal(
+    implicitDecls.length,
+    1,
+    `implicit sizing is declared ${implicitDecls.length} times; exactly the one slot field is allowed`,
+  );
+  for (const hit of implicitDecls) {
+    assert.ok(
+      hit.index >= slotStart && hit.index < slotEnd,
+      `implicit sizing is declared outside the header listTools slot (offset ${hit.index})`,
+    );
+  }
   const rootHead = source.slice(
     source.indexOf('EchoPluginPage {'),
     source.indexOf('EchoPluginPage {') + 700,
@@ -288,7 +306,10 @@ test('the comment stripper cannot eat real code', async () => {
     assert.ok(stripped.includes(anchor), `structural anchor lost from codeOf output: ${anchor}`);
   }
   // 体积下限：未锚的写法曾在页尾含 `*/` 时把源码削到只剩约 40%（实测 628 行 → 249 行），
-  // 这条下限就是那类事故的兜底 —— 锚定版本当前实测约 85%，留足余量又拦得住塌方。
+  // 这条下限就是那类事故的兜底。原注释写的「锚定版本实测约 85%」是**按行数**算的旧值，按字符算
+  // 基线 1bf7a0a 是 77.7%（21355/27484）；2026-12-23 生成区搬进页头、宿主源码出处按用户要求逐条
+  // 写进页面注释后复量 70.7%（21775/30796）—— 掉的是注释占比，不是代码被吃。下限仍留 0.7：
+  // 页面再涨注释会先撞这条，届时请**删冗余注释**而不是调低阈值（塌方在 40%，余量本就很大）。
   assert.ok(
     stripped.length > raw.length * 0.7,
     `codeOf dropped ${100 - ((stripped.length / raw.length) * 100).toFixed(0)}% of the page; ` +
@@ -453,6 +474,203 @@ test('syncState only keeps the bottom anchor when the list actually had rows', a
 });
 
 /**
+ * 行为锁的抽取器（口径同 tests/miaomiao-tools.test.mjs:44-88）：QML 既不编译也没有运行时，把写在页面里的
+ * 决策函数搬进 Node 真跑一遍，拿到的才是「换掉实现就红」的行为锁，而不是正则文本锁。
+ */
+
+/** 从 from 起按大括号配平截出一段源码（含首尾）。 */
+function braced(source, from) {
+  const open = source.indexOf('{', from);
+  assert.notEqual(open, -1, `从 ${from} 起找不到 "{"`);
+  let depth = 0;
+  for (let index = open; index < source.length; index += 1) {
+    if (source[index] === '{') depth += 1;
+    else if (source[index] === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(from, index + 1);
+    }
+  }
+  return assert.fail('大括号未配平');
+}
+
+/** 抽出 QML 里的函数源码，顺手去掉类型标注，使其能作为合法 JS 执行。 */
+function qmlFunction(source, name) {
+  const match = new RegExp(`(^|\\n)\\s*function\\s+${name}\\s*\\(`).exec(source);
+  assert.ok(match, `QML 里找不到函数 ${name}`);
+  const text = braced(source, match.index + match[0].indexOf('function'));
+  const brace = text.indexOf('{');
+  const signature = text.slice(0, brace);
+  const params = signature
+    .slice(signature.indexOf('(') + 1, signature.lastIndexOf(')'))
+    .split(',')
+    .map((part) => part.split(':')[0].trim())
+    .filter(Boolean)
+    .join(', ');
+  return `function ${name}(${params}) ${text.slice(brace)}`;
+}
+
+/**
+ * 宿主 ui.state 里嵌套数组到 QML 后的可观察形状：QML 侧不是真数组（Array.isArray 恒 false）、
+ * 下标可用、JSON.stringify 出数组 JSON。出处见 plugins/echo-remote-win/qml/Settings.qml:21-23
+ * 那条真机结论；用 toJSON 而不是 Proxy 建模，因为 Proxy 会把 Array.isArray 也一起变成 true，
+ * 而返回的是数组本身（返回 JSON 字符串会被 stringify 再包一层引号，桩就不是数组形状了）。
+ * 逐层递归是必要的：宿主把每一层 QVariantList 都包成序列对象，只把最外层做成非数组的话，
+ * 「按下标抄一层」的浅归一化能蒙过嵌套断言。
+ * 残余风险：宿主序列对象并没有 toJSON，它只是让 JSON.stringify 吐出数组 JSON 的脚手架。实现若改成
+ * 直接调 value.toJSON()，这两条在 Node 里照样全绿、真机仍然空列表 —— 那一层只能靠真机验收兜住。
+ */
+function sequenceOf(items) {
+  const box = { length: items.length };
+  items.forEach((item, index) => {
+    box[index] = shaped(item);
+  });
+  box.toJSON = () => items;
+  return box;
+}
+
+function shaped(value) {
+  if (Array.isArray(value)) return sequenceOf(value);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = shaped(value[key]);
+    return out;
+  }
+  return value;
+}
+
+/** 真机回归（2026-12-24）：页头说「找到 30 首」、歌曲页签 30、歌手页签 0、列表区仍是空态。 */
+test('toList 把宿主序列对象归一成真数组，深到嵌套层', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  const toList = new Function(qmlFunction(source, 'toList') + '\nreturn toList;')();
+  const rows = [
+    { resourceId: 'kugou:aaa', artistLinks: [{ name: 'Queen', id: '1' }] },
+    { resourceId: 'kugou:bbb', artistLinks: [{ name: 'ABBA', id: '2' }] },
+  ];
+  const seq = sequenceOf(rows);
+  // 测试桩自己必须先是「非数组」，否则这条锁不住任何缺陷。
+  assert.equal(Array.isArray(seq), false, '桩不是序列对象形状，用例失去意义');
+  assert.equal(seq[0].resourceId, 'kugou:aaa', '桩要能按下标取');
+  assert.equal(
+    Array.isArray(seq[0].artistLinks),
+    false,
+    '嵌套层也得是序列对象，否则浅归一化能蒙过去',
+  );
+
+  const copy = toList(seq);
+  assert.ok(Array.isArray(copy), '序列对象没被归一成真数组 —— Repeater/ListView 会拿到空模型');
+  assert.deepEqual(
+    copy.map((row) => row.resourceId),
+    ['kugou:aaa', 'kugou:bbb'],
+  );
+  // delegate 的 required artistLinks 也在嵌套层里，浅拷贝（按下标抄一层）过不了这条。
+  assert.ok(Array.isArray(copy[0].artistLinks), '嵌套数组没被归一');
+
+  const real = [{ resourceId: 'kugou:ccc' }];
+  assert.equal(toList(real), real, '真数组该原样返回，别为测试桩做无谓拷贝');
+  assert.deepEqual(toList('[]'), []);
+  assert.deepEqual(toList('[{"a":1}]'), [{ a: 1 }]);
+  assert.deepEqual(toList('{"a":1}'), [], '解析出来不是数组也要交空数组');
+  assert.deepEqual(toList('not json'), []);
+  for (const junk of [null, undefined, 0, '', { a: 1 }, 'x']) {
+    assert.deepEqual(
+      toList(junk),
+      [],
+      `非法输入 ${String(junk)} 要归一到 []，不能让 .length 炸页面`,
+    );
+  }
+});
+
+/**
+ * 同一缺陷的读侧锁：syncState 里那两个 Array.isArray(state.rows) / Array.isArray(state.artists)
+ * 守的就是这条路径 —— 宿主把数组键送成序列对象，Array.isArray 恒 false，rows 与 artists 被静默
+ * 换成空数组，而 totals / statusText 这类普通对象与标量照旧到达，于是「页头有数、列表空态」。
+ */
+test('syncState 收到序列对象状态时要真的填出 30 行', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  const factory = new Function(
+    'root',
+    'songList',
+    'Qt',
+    qmlFunction(source, 'syncState') + '\nreturn syncState;',
+  );
+  const root = {
+    rows: [],
+    artists: [],
+    totals: null,
+    view: null,
+    thinking: false,
+    canGenerate: false,
+    hasError: false,
+    rowsToken: '',
+    plugin: null,
+    toList: new Function(qmlFunction(source, 'toList') + '\nreturn toList;')(),
+  };
+  const moves = [];
+  const songList = {
+    count: 0,
+    atYEnd: false,
+    positionViewAtBeginning: () => moves.push('begin'),
+    positionViewAtEnd: () => moves.push('end'),
+  };
+  const syncState = factory(root, songList, { callLater: (fn) => fn() });
+
+  const rows = Array.from({ length: 30 }, (_, index) => ({
+    resourceId: 'kugou:' + index,
+    artistLinks: [{ name: 'Queen' + index }],
+  }));
+  const artists = Array.from({ length: 5 }, (_, index) => ({
+    name: 'Artist' + index,
+    count: index + 1,
+  }));
+  root.plugin = {
+    ui: {
+      state: {
+        loading: false,
+        hasKey: true,
+        errorText: '',
+        statusText: '按「Queen」找到 30 首 · 英语',
+        totals: { shown: 30, total: 30 },
+        view: { tab: 'songs' },
+        rowsToken: '7|songs|score|desc|',
+        rows: sequenceOf(rows),
+        artists: sequenceOf(artists),
+      },
+    },
+  };
+
+  syncState();
+  assert.ok(Array.isArray(root.rows), 'rows 仍是序列对象/空值，列表模型拿不到行');
+  assert.equal(root.rows.length, 30, '宿主给了 30 行，页面却读成空 —— 就是那条空态');
+  assert.equal(root.artists.length, 5, 'artists 同一条 Array.isArray 陷阱，歌手页签会永远显示 0');
+  assert.ok(Array.isArray(root.rows[29].artistLinks));
+  // 下面两条是防过界闸，不是缺陷锁（改前的 Array.isArray 版本同样绿）：toList 只该管数组键，
+  // 不该顺手把普通对象也 JSON 往返一遍；首批投影一律回到顶部。
+  assert.deepEqual(root.totals, { shown: 30, total: 30 }, '普通对象键该照常到达');
+  assert.deepEqual(moves, ['begin'], '首批投影回到顶部');
+
+  // 同 token 再刷一次（生成过程中的 statusText/loading 发布就是这种）：提前返回生效，
+  // 两个模型引用都不动 —— 否则滚动位置每次 stateChange 被抖掉、歌手列表还白重投一份。
+  const first = root.rows;
+  const firstArtists = root.artists;
+  syncState();
+  assert.equal(root.rows, first, 'rowsToken 没换就不该重投模型');
+  assert.equal(root.artists, firstArtists, 'rowsToken 没换就不该重投歌手模型');
+
+  // 换一批投影：新 token 要吃到新行，并且仍是真数组；歌手模型跟着重取（同一批投影的嵌套数组）。
+  root.plugin.ui.state = {
+    ...root.plugin.ui.state,
+    rowsToken: '7|songs|score|desc|queen',
+    rows: sequenceOf(rows.slice(0, 3)),
+  };
+  songList.count = 30;
+  syncState();
+  assert.equal(root.rows.length, 3, '筛选后的投影没进来');
+  assert.ok(Array.isArray(root.rows));
+  assert.notEqual(root.artists, firstArtists, '换批次后歌手模型仍挂着旧引用');
+  assert.ok(Array.isArray(root.artists));
+});
+
+/**
  * 页面确实做了「剥掉命名空间」这一步：本用例钉的是**形状**，不是宿主行为。
  * 按宿主 `a1da91b2` 核过：`EchoPluginPlaylist.cpp:122` 判的是 `track.hash.isEmpty()`，
  * `plugin:<插件ID>:` 前缀只在那个空 hash 分支里加（:139-142，仓库里 `grep -rn '"plugin:"' modules/`
@@ -559,7 +777,7 @@ test('the page keeps the reset escape hatch clickable in both header states', as
   }
   // 两颗「清空」共用一颗 clearPicks：先把搜索框复位，再发 ai.reset。少这一步，清空后框里还留着词、
   // 列表却是「无筛选」的结果 —— 模型侧 reset 把 view 整个换回 DEFAULT_VIEW（含 view.query），
-  // 页面里的 root.keyword 不从 state 回填，只有这里能对齐。生成区的说法是另一回事，它必须留着当草稿。
+  // 页面里的 root.keyword 不从 state 回填，只有这里能对齐。页头输入框里那句说法是另一回事，它必须留着当草稿。
   const clearBlock = slice(
     source,
     'function clearPicks()',
@@ -642,7 +860,8 @@ test('the header slots and the context menu carry their host-0.1.17 concessions'
  */
 test('the footer carries the four empty states and the header carries the totals', async () => {
   const source = codeOf(await readFile(PAGE, 'utf8'));
-  // 实测 3189 → 预算 3700（「去设置」改成直开弹层后那行 toast 文案退场，量的是 codeOf 之后的源码）
+  // 实测 3151 → 预算 3700（「去设置」改成直开弹层后那行 toast 文案退场，2026-12-23 生成区搬走后
+  // 从 3189 再缩到 3151；量的是 codeOf 之后的源码）
   const footer = slice(source, 'id: listFooter', 'footer: emptyFooter', 'list footer', 3700);
   assert.match(footer, /readonly property bool empty: !root\.thinking && root\.rows\.length === 0/);
   assert.match(footer, /还没有 API Key，去「设置 → 插件 → AI 推歌」填一个。/);
@@ -655,7 +874,9 @@ test('the footer carries the four empty states and the header carries the totals
   assert.doesNotMatch(footer, /toast\.info\("在「设置/);
   assert.match(footer, /text: "重新生成"/);
   assert.match(footer, /enabled: !root\.thinking && root\.canGenerate/);
-  assert.match(footer, /onClicked: root\.run\("ai\.generate", \{ prompt: promptField\.text \}\)/);
+  // 「重新生成」走 root.generate()：草稿在页面属性上，页脚读不到页头 listTools 里的 promptField
+  //（文件头 pragma ComponentBehavior: Bound）。旧写法 `prompt: promptField.text` 现在是跨块取值。
+  assert.match(footer, /onClicked: root\.generate\(\)/);
   // 失败一轮后列表是空的，重打说法成本高：这条重试入口必须在筛出空表时也让位给错误文案。
   // 比的是两条 `if` 分支本身的位置 —— 早先写成裸 indexOf('root.hasError')，会被上面
   // `name: root.hasError ? …` 那行图标抢先命中，断言就变成恒真的假闸。
@@ -668,9 +889,13 @@ test('the footer carries the four empty states and the header carries the totals
   const header = slice(
     source,
     'SongDetailHeader {',
-    'additionalActions: Component {',
+    // 2026-12-23 生成区搬进页头后右锚从 `additionalActions: Component {` 前移到
+    // `listTools: Component {`：本用例断言的属性（typeLabel/heading/cover/secondaryDetails/统计）
+    // 全在这一段里，生成区那一块由下面的 'header listTools slot' 窗口单独负责。窗口不扩容，
+    // 「顶包门」就不因为一次搬运被撑开（右锚若留在 additionalActions，窗口从 2255 涨到 3781）。
+    'listTools: Component {',
     'detail header',
-    // 实测 2255 → 预算 2800（页头统计只剩「N 首歌曲」一枚后 Repeater 整块退场，窗口从 3015 缩到这里）
+    // 实测 2255 → 2282（R53 封面解耦只加了 objectName 与换了 source 绑定）→ 预算 2800
     2800,
   );
   assert.match(header, /typeLabel: "AI"/);
@@ -681,6 +906,16 @@ test('the footer carries the four empty states and the header carries the totals
   assert.match(header, /resourceActive: root\.pageActive/);
   assert.match(header, /coverComponent: Component \{/);
   assert.match(header, /placeholderGlyph: "sparkles"/);
+  // R53：页头封面与列表解耦，恒为 `createThemedIconCoverUrl` 铸出的主题色封面。绑的是页面属性，
+  // objectName 供真机对账；反向钉拦住「改回首行图」——首行图会让封面随筛选/排序换图，宿主这类
+  // 页头的封面是集合身份而不是缩略图。铸封面那条通路的守卫形态由下一条用例单独钉。
+  assert.match(header, /source: root\.headerCoverUrl/);
+  assert.match(header, /objectName: "aiPicksHeaderCover"/);
+  assert.doesNotMatch(
+    header,
+    /source:[^\n]*rows\[0\]/,
+    '页头封面又 coupled 回首行：筛选/排序会连封面一起换掉',
+  );
   // 统计标签走 secondaryDetailsComponent 的 Flow，Flow 子项必须自己给出宽高才量得出行
   assert.match(header, /objectName: "aiPicksMetadata"/);
   assert.match(header, /objectName: "aiPicksSongCount"/);
@@ -705,6 +940,34 @@ test('the footer carries the four empty states and the header carries the totals
 });
 
 /**
+ * R53：主题色封面只在装载时铸一次，形态必须是「if (plugin.cover) 守卫 + try/catch + 失败落空串」。
+ * 少任何一件都不是防御：宿主动作域失效时该 API 返回空串，被挪走或改名时是 TypeError —— 本页任何
+ * 未捕获异常都让整页装载失败（宿主把 QML 加载告警直接判失败，症状就是空白页）。空串落回
+ * `placeholderGlyph: "sparkles"`，是可见的降级而不是坏页。
+ */
+test('the header cover is minted behind a guard and a try/catch', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  // 实测 298 → 预算 400（量的是 codeOf 之后的源码，页面注释不进这个数）
+  const block = slice(source, 'Component.onCompleted: {', 'Connections {', 'onCompleted body', 400);
+  assert.match(block, /if \(plugin\.cover\) \{/);
+  // 赋值必须是 try 的**第一条**语句：把它提到 try 之外（哪怕原地留一个空 try 壳）等于没有守卫，
+  // 而裸调正是这条用例存在的理由——R53 复审变异 i1 实测旧的两条分钉拦不住那种挪法。
+  assert.match(
+    block,
+    /try \{\s*\n\s*root\.headerCoverUrl = plugin\.cover\.createThemedIconCoverUrl\(\{ icon: "sparkles" \}\);/,
+  );
+  assert.match(block, /catch \(error\) \{\s*\n\s*root\.headerCoverUrl = "";/);
+  // syncState 仍要在同一次装载里跑：把它挪去别处等于首屏拿不到状态。
+  assert.match(block, /syncState\(\);/);
+  // 反向钉「无守卫裸调」：删掉 try/catch 后赋值行会紧贴 `}` 与 syncState()，本条当场红。
+  assert.doesNotMatch(
+    block,
+    /createThemedIconCoverUrl\([^)]*\)\s*;?\s*\n\s*(syncState\(\)|\}\s*\n\s*syncState\(\))/,
+    'unguarded mint call is back: one exception here fails the whole page load',
+  );
+});
+
+/**
  * 「去设置」这条通路的两端：页面侧发起 ui.showDialog 并兜住失败，壳侧补上宿主正文区欠的滚动
  * 与正文自报的纵向隐式高。钉的是「少一半就看不见设置页」的形状：showDialog 的选项写错宿主直接
  * 判失败（state 3），壳里少了 Flickable 就把设置页截断（docs/sdk.md:191「正文自备自然高度和必要
@@ -720,16 +983,24 @@ test('the settings entry opens the in-package dialog shell instead of a toast', 
     'function openSettings() {',
     'readonly property string songCountLabel',
     'openSettings body',
-    // 实测 507 → 预算 600
+    // 实测 550 → 预算 600（2026-12-23 补 `qml/` 前缀、`handler();` 补判与 state 早退后复量）
     600,
   );
-  // 三个选项各有独立的失败形状：component 写成别的文件名 → 宿主解析不到包内路径，弹层永远起不来；
+  // 三个选项各有独立的失败形状：component 解析不到包内路径 → 宿主直接判失败，弹层永远起不来；
   // width 缺省落回 400（EchoPluginUi.cpp:65）会把设置页挤窄；title 缺省是插件名（:89），
   // 少了它窗口就叫「AI 推歌」，和侧栏页签分不出彼此。
   assert.match(openBlock, /plugin\.ui\.showDialog\(\{/);
-  assert.match(openBlock, /component:\s*"SettingsDialog\.qml"/);
+  // 2026-12-23 修正：这条原写作 /component:\\s\*"SettingsDialog\\.qml"/ —— 它钉的正是**坏掉的那个值**。
+  // 宿主的 component 相对**包根**解析，本插件的正文在 qml/ 下，裸文件名解析成空串（真机「点了没反应」）。
+  // 这里退一步只钉「送的是某个以 SettingsDialog.qml 结尾的字面量」，把「相对包根且磁盘上真实存在」
+  // 整条交给下一条用例：同一个洞钉两处，删掉 `qml/` 会同时红两条，不利于按条定位。
+  assert.match(openBlock, /component:\s*"[^"]*SettingsDialog\.qml"/);
   assert.match(openBlock, /width:\s*640/);
   assert.match(openBlock, /title:\s*"AI 推歌设置"/);
+  // 空返回闸门。宿主今天每条路都返回新建的 op（EchoPluginContext.cpp:135-139 从不返回 null），
+  // 所以它是纯防御、与 local-music BrowserPage.qml:153-154 同形；但少了它，一旦宿主某条路改判空，
+  // handler 里第一句 `operation.state` 就是 TypeError。删掉那两行本条必红（2026-12-23 探针验证）。
+  assert.match(openBlock, /if \(!operation\)\s*\n\s*return;/);
   // 反向钉：`height` 与 `loading*` 这两个选项各自要额外的 feature 声明（host-contract.json:283-284），
   // 本页没声明就没资格用。实测宿主 `EchoPluginUi::showDialog` 自己不查 features（该文件里没有
   // `features` 字样，`ui.dialogs` 只登记在 PluginPackage.cpp:345 的允许清单里），所以现在写进去
@@ -738,16 +1009,55 @@ test('the settings entry opens the in-package dialog shell instead of a toast', 
   assert.doesNotMatch(openBlock, /(^|[\s{])loading[A-Za-z]*\s*:/);
   // 失败兜底：宿主在选项键非法、包内路径或尺寸不合法、已开满 8 个弹层时第 9 次请求都是 state 3 +
   // errorMessage（EchoPluginUi.cpp:41 / :76 / :83-84）。不接住就等于点了没回声 —— 与 local-music 同口径。
-  assert.match(openBlock, /operation\.state === 3/);
+  // 失败判定口径只有宿主 State::Failed = 3，且整段只判一次（都在 handler 里）。基线原本钉字面
+  // `state === 3`，2026-12-23 把 handler 改成早退式 `state !== 3` 后那串字面就成了假闸，这里改成
+  // 数口径：出现第二次行内判定 = 有人把兜底又抄了一遍。字面形状由下面那条 regex 独占。
+  assert.equal(
+    (openBlock.match(/operation\.state\s*[!=]==?\s*3/g) || []).length,
+    1,
+    'the state-3 failure caliber must be judged exactly once in openSettings',
+  );
   assert.match(
     openBlock,
     /plugin\.toast\.danger\(operation\.errorMessage \|\| "无法打开插件设置"\)/,
   );
-  // completed 每轮只发一次（宿主 EchoPluginOperation::finish 有 finished() 早退），所以这句
-  // disconnect 不改变可见行为；它把 handler 与自己那轮 operation 解绑，免得闭包跟着对象活到析构。
-  // 这条钉的是写法形状：local-music 同款，后人当冗余删掉就得在这里被拦住。
+  // completed 每轮只发一次（宿主 EchoPluginOperation::finish 有 finished() 早退 :32-33），所以这句
+  // disconnect 不改变可见行为；它只在**失败**那支解绑。成功那次连接会留到 operation 自身析构 ——
+  // op 挂在插件上下文上（EchoPluginContext.cpp:137 `new EchoPluginOperation(this, &m_engine)`），
+  // 弹层关掉并不删它（EchoPluginDialog 析构删的是正文项 m_owner，见 :23 与 :62 setParent），
+  // 于是每开一次设置就多一个不会再触发的惰性闭包。local-music（BrowserPage.qml:155-159）是无条件
+  // 解绑，本页为了异步回声必须先按 state 早退，这是它付的代价；有界（一次成功=一个闭包、
+  // completed 不再发），故 2026-12-23 复审记为 nit 而非缺陷，改与不改都要动下面那条 state 钉。
+  // 这条钉的是写法形状：后人当冗余删掉就得在这里被拦住。
   assert.match(openBlock, /operation\.completed\.disconnect\(handler\)/);
   assert.match(openBlock, /operation\.completed\.connect\(handler\)/);
+  // 但 disconnect 不许是 handler 的第一句（2026-12-23 复审时发现的自伤）：下面那次补判发生在弹层
+  // 还在 Running 的时候，先摘连接就把「正文构造失败」那条异步回声掐死了（宿主
+  // EchoPluginDialog.cpp:137 → m_opening->fail → completed）。所以 handler 必须先按 state 早退。
+  // 把这两行删掉（=改回「进来先 disconnect」）本条必红。
+  assert.match(
+    openBlock,
+    /const handler = function \(\) \{\s*if \(operation\.state !== 3\)\s*return;\s*operation\.completed\.disconnect\(handler\);/,
+    'handler disconnects before judging the state, which silences the async ComponentError echo',
+  );
+  // 2026-12-23 真机回报「点『去设置』没反应」的第二半：宿主的失败是**同步**落地的 ——
+  // EchoPluginUi.cpp:68-78 在 showDialog 返回之前就 `op->fail(...)` 并 `return op`，而
+  // EchoPluginOperation.cpp:30-41 的 `finish()` 里 `emit changed(); emit completed();` 已经跑完。
+  // 本函数是「先拿返回值、后 connect」，这一枪永远接不到（`EchoPluginOperation.h:55-58` 的
+  // `finished()` 不是 Q_INVOKABLE，QML 侧也读不到，只能按 state 判）。所以 connect 之后必须立刻
+  // 按同一口径再补判一次 —— 只连信号等于没兜。删掉 `handler();` 这一行本条必红。
+  assert.match(
+    openBlock,
+    /operation\.completed\.connect\(handler\);\s*handler\(\);/,
+    'a synchronously failed dialog operation is never echoed, because connect happens after the shot was fired',
+  );
+  // 补判不许写成「把失败处理再抄一遍」：整段里 toast.danger 只能出现一次，否则真机同步失败会连弹
+  // 两遍。一次性来自宿主：terminal 之后 finish() 有 finished() 早退，completed 不会发第二次。
+  assert.equal(
+    (openBlock.match(/toast\.danger\(/g) || []).length,
+    1,
+    'the synchronous backstop duplicates the danger toast instead of reusing the one handler',
+  );
   // 壳侧两个 required 属性是宿主契约（PluginDialogOptions 注释「required properties: plugin, dialog」）：
   // 漏任一个宿主构造正文就失败，页面侧只剩一句 toast，根因看不出来。
   assert.match(dialogSource, /objectName:\s*"aiPicksSettingsDialog"/);
@@ -783,41 +1093,243 @@ test('the settings entry opens the in-package dialog shell instead of a toast', 
 });
 
 /**
- * 工具栏三行：生成区、页签+搜索+定位、排序表头。
+ * 「去设置」那条 `component` 必须按宿主 `PluginPackage::resolve` 的口径**在包根下真实存在**。
+ * 宿主 services/plugins/PluginPackage.cpp:421-430：空串、`QDir::isAbsolutePath`、含 `\\` 一律直接
+ * 返回空串；`QDir::cleanPath` 后 `..`/`../` 开头也拒；剩下取
+ * `QFileInfo(QDir(root).filePath(clean)).canonicalFilePath()`，**必须 isFile() 且落在包根之下**才回。
+ * 也就是说 `component` 是**相对包根**的路径，不是相对调用页 —— 本插件的包里没有根级
+ * `SettingsDialog.qml`（`unzip -l dist/ai-picks-1.0.0.echomod` 只有 `qml/SettingsDialog.qml`），
+ * 裸文件名解析成空串 → EchoPluginUi.cpp:59 拿到空 path → :68-78 `op->fail("InvalidArgument",
+ * "Invalid package component or dialog dimensions")` → 同步 state 3。2026-12-23 真机回报
+ * 「点『去设置』没有反应」就是这条：路径少 `qml/` 前缀 → resolve 返回空 → 同步 state 3，
+ * 而页面当时只连信号不补判（补判那条钉在上一条用例里），于是连一句 toast 都没有。
+ * 对照 `local-music`：它把 `SettingsDialog.qml` 放在**包根**，同款代码在它那儿是通的 ——
+ * 这条差异就是它没坏而本插件坏了的原因。
+ * 为什么不能再靠一条子串正则：既有断言 `/component:\s*"SettingsDialog\.qml"/` 对「加了 `qml/`
+ * 前缀」与「没加」两种写法都绿（前者含后者作子串），分不清。所以这里把字面量**抓出来**，
+ * 再照宿主的判定顺序逐条跑一遍，最后落到磁盘上验存在。
+ */
+test('the settings dialog component resolves against the package root', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  const openBlock = slice(
+    source,
+    'function openSettings() {',
+    'readonly property string songCountLabel',
+    'openSettings body',
+    // 与上一条用例同一窗口、同一预算（实测 550）
+    600,
+  );
+  const hit = openBlock.match(/component:\s*"([^"]*)"/);
+  assert.ok(hit, 'openSettings no longer passes a quoted string literal as `component:`');
+  const component = hit[1];
+  assert.ok(
+    component.length > 0,
+    '宿主 resolve 的第一条判据就是 relative.isEmpty()，空串直接返回空',
+  );
+  // 下面四条按宿主源码的顺序拒绝：绝对路径（POSIX `/`、Windows 盘符与 UNC 都由 QDir::isAbsolutePath
+  // 覆盖，这里按形状拦前三种）、反斜杠、跳出包根。写脏任何一条真机都是 state 3。
+  assert.ok(!component.startsWith('/'), `an absolute path is rejected by the host: ${component}`);
+  assert.ok(!component.startsWith('\\'), `a backslash lead is rejected by the host: ${component}`);
+  assert.ok(!/^[A-Za-z]:/.test(component), `a drive-qualified path is rejected: ${component}`);
+  assert.ok(
+    !component.includes('\\'),
+    `宿主 resolve 见 contains('\\\\') 直接返回空串: ${component}`,
+  );
+  const clean = component.replace(/^\.\//, '');
+  // 只拦「cleanPath 之后仍以 `..` 打头」这一种，与宿主 :425-427 一字不差。中间的 `..` 合法：
+  // `qml/../qml/SettingsDialog.qml` 经 QDir::cleanPath 变成 `qml/SettingsDialog.qml`，宿主照样解析得到
+  // （本轮拿它做过变异反例，配对套件确实全绿 —— 那是正确行为，不是漏钉，别顺手改成 includes('..')）。
+  assert.ok(
+    !clean.startsWith('../') && clean !== '..',
+    `escaping the package root is rejected by the host: ${component}`,
+  );
+  // 最后这条才是抓得住 2026-12-23 那轮事故的那条：包根之下真的有这个文件。
+  const target = fileURLToPath(new URL(`../plugins/ai-picks/${clean}`, import.meta.url));
+  assert.ok(
+    existsSync(target),
+    `宿主 resolve("${component}") 会返回空串 → showDialog 同步 state 3 → 点了没反应；` +
+      `包根下没有这个文件：${target}`,
+  );
+  assert.ok(statSync(target).isFile(), `resolve 还要求 QFileInfo::isFile()：${target}`);
+  // 顺手钉住包根下那份**根级**同名文件仍然不存在：本插件的正文在 qml/ 下，
+  // 「把文件挪到包根去迁就裸文件名」同样能过上面几条，但那会改掉包内布局，得显式过这里。
+  assert.ok(
+    !existsSync(fileURLToPath(new URL('../plugins/ai-picks/SettingsDialog.qml', import.meta.url))),
+    'a root-level SettingsDialog.qml reappeared, so the bare filename would resolve again',
+  );
+  // 上面几条看的是源码树，宿主 resolve 的是**包根**，两者等价还差一步：路径的顶级段必须在
+  // `plugin.config.json` 的 `assets` 里。打包器只收声明过的资产
+  // （packages/tools/packages.mjs:363 `for (const asset of config.assets) await copy(...)`），
+  // 所以把正文挪进源码树另一个角落（另建一个 `ui/` 之类）照样能过 existsSync，却静默进不了包，
+  // 真机表现与 2026-12-23 那次一模一样：resolve 空串 → 同步 state 3 → 点了没反应。
+  const packConfig = JSON.parse(
+    await readFile(
+      fileURLToPath(new URL('../plugins/ai-picks/plugin.config.json', import.meta.url)),
+      'utf8',
+    ),
+  );
+  const assetRoots = packConfig.assets.map((asset) => String(asset).replace(/\/+$/, ''));
+  const topSegment = clean.split('/')[0];
+  assert.ok(
+    assetRoots.includes(topSegment),
+    `component 的顶级段 "${topSegment}" 不在 plugin.config.json 的 assets ${JSON.stringify(
+      assetRoots,
+    )} 里 —— 源码树有这个文件也不会被打进包: ${component}`,
+  );
+});
+
+/**
+ * 生成入口（提示词框 +「生成歌单」）挂在页头动作行的 `listTools` 槽 —— 用户 2026-12-23 的第三项要求：
+ * 「把输入框移到页头右边的空白区域内，不要放在下面」，形态定为**单行框、滚动折叠后仍可输入**。
+ * 位置口径要说准：宿主动作行（:312-349）左推、末尾一块 fillWidth 空白，所以本槽落在「播放 → 清空」
+ * 之后、空白之前，贴的是那排按钮的右端；右锚只发生在折叠行（:353-386）。
+ * 宿主可用面逐行核过 modules/EchoMusic/Music/SongDetailHeader.qml（0.1.17 基线，只读）：
+ *  - :36 `property Component listTools`；消费点 :64-68 那个 Loader 按 `pinnedActions` 在
+ *    pinnedSlot / expandedSlot 之间换 parent —— 展开态落在动作行 :312-349 的 expandedSlot
+ *    （行序 [播放][批量][additionalActions][expandedSlot][filler]），滚过页头（:58 的
+ *    `pinnedActions: progress >= .72`）后重挂到折叠行 :353-386 的右锚 + 垂直居中，
+ *    挤不下时 :62 的 wrapActions 会把页头抬高一行。
+ *  - ToolSlot :70-74 按 `tools.implicitWidth/implicitHeight` 定尺寸，所以槽内根必须是能自报
+ *    隐式尺寸的 RowLayout。范式照宿主自家两页：ArtistDetailHeader.qml:50-72、FavoritesPage.qml:83-100。
+ *  - 折叠行 56 高（:59 sliverHeight 收到底），EchoControlSize.qml:13-15 的 Standard 是 36 —— 放得下。
+ * 关键前提：**必须用 EchoTextField，不许裸 TextField**（宿主 Controls/EchoTextField.qml:63-70 挂
+ * EchoInputBackground、:24 `color: colors.text`、:36-38 placeholder 走 colors.secondaryText）。
+ * 本页 import 的是 QtQuick.Controls.Basic，裸控件不画背景 —— 上一轮真机「看不见输入的地方」的同款坑。
+ */
+test('the generate entry lives in the header listTools slot', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  const tools = slice(
+    source,
+    'listTools: Component {',
+    'additionalActions: Component {',
+    'header listTools slot',
+    // 实测 1526 → 预算 1750（约 15% 余量；再宽就会把 additionalActions 那颗按钮组圈进来顶包）
+    1750,
+  );
+  // 槽位挂在页头类型上，不是工具栏里
+  const headerBlock = slice(source, 'SongDetailHeader {', 'onPlayRequested:', 'detail header');
+  assert.ok(
+    headerBlock.indexOf('listTools: Component {') > 0,
+    'listTools is not declared on the SongDetailHeader',
+  );
+  // 根是 RowLayout，间距随宿主 actionSpacing 走（:44 在 tightActions 或 width<380 时落到 4）
+  assert.match(
+    tools,
+    /^listTools: Component \{\s*RowLayout \{\s*spacing: detailHeader\.actionSpacing/,
+  );
+  // 单行框：正向钉宿主封装件，反向钉裸控件与多行件
+  assert.match(tools, /EchoTextField\s*\{/);
+  assert.doesNotMatch(tools, /(?<!Echo)TextField\s*\{/);
+  assert.doesNotMatch(tools, /(?<!Echo)TextArea\s*\{/);
+  // 用户第三项要求的形态是「滚动折叠后仍可输入」，README 也照这个承诺写。槽位里出现任何 `visible:`
+  // 都可能把入口整块藏掉（最典型的就是照抄宿主 additionalActions 那块 `visible: !pinnedActions`，
+  // 一写就等于滚过页头后再也打不了字）；宿主 ToolSlot 还会在 implicitWidth 归零时自己隐藏整块
+  //（SongDetailHeader.qml:71），所以这一排不许被绑成零宽。注释里没有 `visible:` 打头的行，
+  // 且本窗口取自 codeOf()，看到的只有真代码。
+  assert.doesNotMatch(tools, /^\s*visible:/m);
+  // 输入框本体的子窗口：`enabled` 必须钉在**框**上，不能靠按钮那行 `!root.thinking && root.canGenerate`
+  // 的前缀命中 —— 整窗匹配时删掉框自己的 enabled 套件照样全绿（上一轮复审实测），那就是假钉。
+  const field = slice(tools, 'EchoTextField {', 'EchoSoftButton {', 'prompt field', 900);
+  assert.match(field, /enabled: !root\.thinking\s*$/m);
+  assert.match(tools, /id: promptField/);
+  assert.match(tools, /objectName: "aiPicksPromptField"/);
+  assert.match(tools, /placeholderText: "比如：通勤路上提神的英文老歌"/);
+  // 草稿归页面自持，且只能由这一处写、由 generate() 读 —— 与搜索框 keyword 同一口径。
+  assert.match(tools, /text: root\.promptDraft/);
+  assert.match(tools, /onTextEdited: root\.promptDraft = text/);
+  assert.match(tools, /onAccepted: root\.generate\(\)/);
+  // 宽度分档（输入框在那一排右端能占多少，按页头宽度收）：150/220/320，折叠态取同一式的低档值。
+  assert.match(
+    tools,
+    /implicitWidth: detailHeader\.pinnedActions\s*\?\s*150\s*:\s*detailHeader\.width < 640 \? 150 : detailHeader\.width < 900 \? 220 : 320/,
+  );
+  // 溢出预算只许取自已锚定的祖先与内在内容，不得读同层被排布子项的尺寸
+  //（宿主 SongDetailHeader.qml:219-221 那段注释的口径，它禁的是 width 与 visibility 两类）。
+  // 逐条扫尺寸读取，只放行 detailHeader：`\.width\b` 单条会漏掉 `promptField.implicitWidth`
+  // 这种同层写法，所以把 implicitWidth 一起圈进来。
+  for (const hit of tools.matchAll(/([A-Za-z_][\w.]*)\.(?:implicit)?[wW]idth\b/g)) {
+    assert.equal(hit[1], 'detailHeader', `the slot reads a non-ancestor width: ${hit[0]}`);
+  }
+  // 「生成歌单」那颗：文案/禁用/图标/无障碍名四条都在，退让形状照宿主 :320-321 与 FavoritesPage:94。
+  assert.match(tools, /objectName: "aiPicksGenerateButton"/);
+  assert.match(tools, /text: root\.thinking \? "生成中…" : "生成歌单"/);
+  assert.match(tools, /accent: true/);
+  assert.match(tools, /glyph: "sparkles"/);
+  assert.match(tools, /enabled: !root\.thinking && root\.canGenerate/);
+  assert.match(tools, /onClicked: root\.generate\(\)/);
+  assert.match(
+    tools,
+    /display:\s*detailHeader\.pinnedActions \|\| detailHeader\.compactExpandedActions\s*\?\s*AbstractButton\.IconOnly\s*:\s*AbstractButton\.TextBesideIcon/,
+  );
+  assert.match(
+    tools,
+    /leftPadding:\s*detailHeader\.tightActions \? 5 : EchoControlSize\.buttonPaddingFor\(size\)/,
+  );
+  // 页面上的另外两半：草稿属性 + 那个把两处的点击都收拢到一页的函数。
+  assert.match(source, /property string promptDraft: ""/);
+  assert.match(
+    source,
+    /function generate\(\) \{\s*root\.run\("ai\.generate", \{ prompt: root\.promptDraft \}\);/,
+  );
+  // 页脚那颗「重新生成」也走同一条函数：内联 Component 的 id 跨不出去（ComponentBehavior: Bound），
+  // 留着 `promptField.text` 就是拿到 undefined 再拼成 "undefined" 发给模型。
+  const footer = slice(source, 'id: listFooter', 'footer: emptyFooter', 'list footer', 3700);
+  assert.doesNotMatch(footer, /promptField/, 'the footer reaches into the header slot for a value');
+  assert.match(footer, /onClicked: root\.generate\(\)/);
+});
+
+/**
+ * 工具栏两行：页签 + 搜索 + 定位、排序表头。生成入口 2026-12-23 从这里的**第一行**搬进页头动作行的
+ * `listTools` 槽（见上一条用例），所以本用例同时钉「该在的在」与「搬走的没留下残渣」。
  * 第二条吸顶工具栏靠 stickyTop 骑在页头下沿，flowPosition 用展开高
  *（BrowserPage.qml 的 `toolbar` 上那两行 `flowPosition: detailHeader.expandedHeight`、`stickyTop: pageHeader.height`）。
  */
-test('the second sticky header carries generate, tabs, search and the sort row', async () => {
+test('the second sticky header carries tabs, search and the sort row', async () => {
   const source = codeOf(await readFile(PAGE, 'utf8'));
-  // 实测 4671 → 预算 5400（宿主 0.1.17 退让那轮之后复量，生成区换成 EchoTextArea 后 2026-12-23 再复量一次；
-  // 量的是 codeOf 之后的源码，注释不进这个数；工具栏是本页最大的一块）
-  const toolbar = slice(source, 'id: toolbar', 'EchoMenu {', 'toolbar block', 5400);
+  // 实测 3469 → 预算 4000（生成区 2026-12-23 从工具栏搬进页头 listTools 后复量，那一行连同
+  // promptRowHeight 一起退场，窗口从 4671 缩到这里）；R53 定位钮常驻 + 让位公式进了这一段，复量
+  // 3874，预算没抬。量的是 codeOf 之后的源码，注释不进这个数，工具栏仍是本页最大的一块
+  const toolbar = slice(source, 'id: toolbar', 'EchoMenu {', 'toolbar block', 4000);
   assert.match(source, /stickyTop:\s*pageHeader\.height/);
   assert.match(source, /flowPosition:\s*detailHeader\.expandedHeight/);
-  // 发丝线落在页签行下沿：本页工具栏第一行是生成区，tabsRow 不在 header 原点，
-  // 所以必须带 tabsRow.y 这一项。宿主页 BrowserPage.qml 的 `toolbar` 里那条 `EchoDivider` 写成
-  // `y: tabsRow.height - 1` 成立是因为那边的 `tabsRow` 就是工具栏第一行 —— 抄公式要抄前提。
-  // 写错成少 y 的式子，线会画进输入行内部（55 px 处），页签与排序表头之间反倒没有分隔。
+  // 发丝线落在页签行下沿。生成区 2026-12-23 搬进页头之后，本页工具栏的第一行就是页签行，
+  // 与宿主同形（BrowserPage.qml 的 `toolbar` 里那条 `EchoDivider` 写 `y: tabsRow.height - 1`），
+  // `tabsRow.y` 恒为 0（ColumnLayout spacing 0 + 首行）。式子仍带上那一项是有意的：它今天无害，
+  // 而谁再往上面插一行，线不会像原来那样画进行内部。写错成整条挪走或缺 `- 1`，本条红。
   assert.match(toolbar, /EchoDivider\s*\{[\s\S]{0,400}?y:\s*tabsRow\.y \+ tabsRow\.height - 1/);
   assert.doesNotMatch(toolbar, /y:\s*tabsRow\.height - 1\s*\n\s*height:/);
   assert.match(toolbar, /lineColor:\s*Theme\.subtleBorder/);
-  assert.match(toolbar, /objectName: "aiPicksPromptRow"/);
   assert.match(toolbar, /objectName: "aiPicksToolbarRow"/);
   assert.match(toolbar, /id: tabsRow/);
-  // 生成区那颗必须是宿主 EchoTextArea，不能是裸 TextArea：本页 import 的是 QtQuick.Controls.Basic，
-  // 而 Qt 自带样式里 TextArea 的 background 是 `visible: contrastPreference === Qt.HighContrast`
-  // （Basic/TextArea.qml:32-33）—— 普通主题下整层不画，:23-24 的配色还走窗口 palette 而非 Theme.colors，
-  // 真机上就是「按钮在，左边看不见能打字的地方」（宿主自己的多行输入一律用 EchoTextArea，
-  // 它 :53-55 挂 EchoInputBackground 那层圆角底、:26-27 用 colors.text / colors.secondaryText）。
+  // 工具栏的高度只剩两行（页签 56 + 有行时的排序表头 44）：生成区那 66 px 连同常量一起退场，
+  // 三个列表的 topMargin 都跟着 toolbar.height 走，少改一处就是首行被吸顶条压住或空出一截。
+  assert.match(
+    toolbar,
+    /height:\s*root\.tabsRowHeight\s*\+\s*\(root\.songHeaderShown \? root\.sortRowHeight : 0\)/,
+  );
+  assert.doesNotMatch(
+    source,
+    /promptRowHeight/,
+    'the 66 px prompt row is back in the toolbar math',
+  );
+  assert.doesNotMatch(source, /objectName: "aiPicksPromptRow"/);
+  // 生成入口整块搬走之后，页面上不许留下任何一处「从别的块读那个输入框」的写法：
+  // promptField 的 id 只在页头 listTools 那块内可见（文件头 pragma ComponentBehavior: Bound），
+  // 页脚引用它拿到的是 undefined，「重新生成」就变成送 "undefined" 出去。
+  assert.doesNotMatch(source, /promptField\.text/, 'another block still reads the header field');
+  // 反向钉按整页（不只工具栏）：本页任何位置再冒出裸 Basic 输入控件都是同一类缺陷 ——
+  // QtQuick.Controls.Basic 的 TextArea 背景是 `visible: contrastPreference === Qt.HighContrast`
+  // （Basic/TextArea.qml:32-33），普通主题下整层不画，配色还走窗口 palette 而非 Theme.colors，
+  // 真机上就是「看不见能打字的地方」。`Echo` 前缀要排除掉（宿主封装件已在本页多处使用）。
   // 旧断言写 /TextArea\s*\{/ 抓不住这件事：`EchoTextArea {` 里也含 "TextArea {"，改前改后都绿。
-  assert.match(toolbar, /EchoTextArea\s*\{[\s\S]{0,400}?id: promptField/);
-  // 反向钉按整页（不只工具栏）：本页任何位置再冒出裸 Basic 输入控件都是同一类缺陷，
-  // 而 `Echo` 前缀要排除掉 —— 宿主封装的 `EchoTextField {` 在本页已有两处（搜索框 :593）。
   assert.doesNotMatch(source, /(?<!Echo)(TextArea|TextField)\s*\{/);
-  assert.match(toolbar, /placeholderText: "比如：通勤路上提神的英文老歌"/);
-  assert.match(toolbar, /text: root\.thinking \? "生成中…" : "生成歌单"/);
-  assert.match(toolbar, /accent: true/);
-  assert.match(toolbar, /onClicked: root\.run\("ai\.generate", \{ prompt: promptField\.text \}\)/);
+  // EchoTextArea 一并退场：本轮形态是**单行框**（用户 2026-12-23 定的「单行框、滚动折叠后仍可输入」），
+  // Standard 的 36 px 才塞得进 56 px 的折叠条，多行框会把页头动作行顶高。
+  assert.doesNotMatch(
+    source,
+    /EchoTextArea/,
+    'the multi-line field came back into the header slot',
+  );
   assert.match(toolbar, /EchoDetailTabs\s*\{/);
   assert.match(toolbar, /labels: \["歌曲", "歌手"\]/);
   // 页签计数的两个分量都得钉住：歌曲那格读的是**筛选后**条数 totals.shown（view.ts:246 的
@@ -836,7 +1348,9 @@ test('the second sticky header carries generate, tabs, search and the sort row',
     toolbar,
     /onPicked: index => root\.run\("ai\.view", \{ tab: index === 1 \? "artists" : "songs" \}\)/,
   );
-  assert.match(toolbar, /placeholderText: "搜索歌名、歌手或专辑"/);
+  // 窄窗短文案按宿主那条自判定（ArtistDetailPage.qml:281 的 `|| width < 120`；本页没有 compactToolbar
+  // 概念，只留宽度那一半）。整串钉住即可：改词或短文案没接上都会红，无需再钉裸字串。
+  assert.match(toolbar, /placeholderText: width < 120 \? "搜索" : "搜索歌名、歌手或专辑"/);
   assert.match(toolbar, /clearable: true/);
   assert.match(toolbar, /text: root\.keyword/);
   assert.match(toolbar, /searchDebounce\.restart\(\)/);
@@ -857,11 +1371,47 @@ test('the second sticky header carries generate, tabs, search and the sort row',
     /onCleared: \{[\s\S]{0,80}?searchDebounce\.stop\(\);[\s\S]{0,80}?root\.keyword = "";[\s\S]{0,80}?root\.sendQuery\(""\);/,
     'onCleared stops the debounce, clears keyword, then pushes the empty query',
   );
+  // R53 定位钮的分工（用户裁定「常驻 + 置灰」）：可见性只按页签，「没得定位」用 enabled 表达。
+  // 两段各钉一处：SearchSongToolbar.qml:111 走置灰、ArtistDetailPage.qml:289 只按页签，
+  // 本页取并集。反向钉拦住旧形态「没歌就整颗消失」——那是用户报的那件事。
   assert.match(
     toolbar,
-    /SongLocateButton\s*\{[\s\S]{0,120}?visible: root\.songsTab && root\.hasRows/,
+    /SongLocateButton\s*\{[\s\S]{0,240}?visible: root\.songsTab\s*\n\s*enabled: root\.hasRows && root\.currentTrackId\.length > 0/,
+  );
+  assert.doesNotMatch(
+    toolbar,
+    /visible: root\.songsTab && root\.hasRows/,
+    '定位钮退回「没歌就消失」：常驻是 R53 用户定的形态',
   );
   assert.match(toolbar, /onClicked: root\.locateCurrent\(\)/);
+  // R54 起框宽改成常量提示（改因见页面那段注释：R53 的让位公式让子项回读父布局与兄弟几何，
+  // 宿主真机日志为此报「RowLayout: Detected recursive rearrange」）。让位成立的前提仍是**页签条可被压**：
+  // 宿主 ArtistDetailPage.qml:259-261 给了 fillWidth / preferredWidth 0 / minimumWidth 0，本页只需
+  // detailTabs 的 minimumWidth 0（上面那枚 fillWidth 撑块已在吃多余空间），缺它则窄窗溢出时先被挤
+  // 出去的是行尾的定位钮。按钮那 36 px 只是把宿主组件自带的 implicitWidth: 36 写成显式契约。
+  assert.match(toolbar, /id: detailTabs\s*\n\s*Layout\.minimumWidth: 0/);
+  assert.match(toolbar, /id: locateButton/);
+  assert.match(toolbar, /objectName: "aiPicksLocateButton"/);
+  assert.match(toolbar, /Layout\.minimumWidth: 36/);
+  assert.match(toolbar, /Layout\.preferredWidth: 160\n\s*Layout\.minimumWidth: 80/);
+  // 常量提示这一形也钉住：让位公式换个写法（三元、Math.min(parent.width …)）从正面漏进来时，
+  // 上面那条读几何的反向钉抓不到「不读兄弟、只读父项」的新变体，这条按「值不是数字」拦。
+  assert.doesNotMatch(
+    toolbar,
+    /Layout\.preferredWidth:\s*[A-Za-z(]/,
+    '工具栏里又出现表达式写的 preferredWidth',
+  );
+  // 反向钉「又开始读在途几何」：这是 R53 的写法，正向钉换了形也拦不住它回来。
+  assert.doesNotMatch(
+    toolbar,
+    /tabsRow\.width|tabsRow\.spacing|detailTabs\.implicitWidth|locateButton\.implicitWidth/,
+    '搜索框宽度重新回读父布局与兄弟几何 —— Qt Quick Layouts 会自激重排（真机告警）',
+  );
+  // 撑块删掉布局照样合法（只是搜索框贴到页签右边），但 README「功能」第 2 条靠它解释搜索框落点，
+  // 所以按「Item → EchoTextField」的相邻形态钉住 —— R53 复审变异 c4/j1 实测旧用例集整个漏掉这块。
+  assert.match(toolbar, /Item \{\s*\n\s*Layout\.fillWidth: true\s*\n\s*\}\s*\n\s*EchoTextField \{/);
+  // 两条反向钉的真实分工：合并 visible、把框顶回定宽这类回归**正向钉先红**，轮不到它们发言；它们兜的是
+  // 旧串以别的形态溜回同一段（复审变异 k1/k2 实测只有反向钉红）。别因为「反正会红」就删掉。
   assert.match(toolbar, /SongListHeader\s*\{/);
   assert.match(toolbar, /sortField: root\.view \? root\.view\.sortField : 1/);
   // 同列再点才翻向，换列一律回落升序（BrowserPage.qml 的 changeSort）
