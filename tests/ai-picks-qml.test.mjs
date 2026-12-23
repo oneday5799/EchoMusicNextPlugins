@@ -10,6 +10,7 @@ import { findQmllint } from './helpers/qt-toolchain.mjs';
 
 const PAGE = new URL('../plugins/ai-picks/qml/PicksPage.qml', import.meta.url);
 const SETTINGS = new URL('../plugins/ai-picks/qml/Settings.qml', import.meta.url);
+const SETTINGS_DIALOG = new URL('../plugins/ai-picks/qml/SettingsDialog.qml', import.meta.url);
 const ENTRY = new URL('../plugins/ai-picks/src/entry.ts', import.meta.url);
 
 // 与 tests/helpers/qml-lint.mjs:16 同一口径：只有这两类是宿主直接判加载失败的必炸项。
@@ -61,7 +62,7 @@ function slice(source, left, right, label, max) {
 /**
  * 剥注释后再抓结构。两步缺一不可：
  *  1. 先整段删块注释（`/*` 开、星斜杠闭，含 `/**` 文档串）。页面确实用块注释
- *     （PicksPage.qml 的 sourceIndex 与三个标签各一段），只做整行过滤的话：
+ *     （PicksPage.qml 的 sourceIndex 与头部统计各一段），只做整行过滤的话：
  *     往页面加 `/** ListModel { } *\/` 会让 `ListModel` 的 doesNotMatch 假红；
  *     把一处 `footer: emptyFooter` 包进块注释，正向 match 会吃注释残骸假绿。
  *     开口必须是成对的 `/*` —— 少一个斜杠就不算注释，正则里那个 `/` 是字面量的一部分。
@@ -151,8 +152,9 @@ test('the page is built from the host detail-page component tree', async () => {
   // SongSkeletonRow / SongLocateButton；本页用到的其余宿主件全在 EchoMusic.Controls
   // （EchoPageScrollContainer / EchoPageStickyHeader / EchoPageScrollBar / EchoEnter /
   // EchoDivider / EchoDetailTabs / EchoSoftButton / EchoIconButton / EchoTextField /
-  // EchoTextTagRow / EchoButtonContent / EchoCover / EchoIcon / EchoMenu / EchoMenuEntry /
+  // EchoButtonContent / EchoCover / EchoIcon / EchoMenu / EchoMenuEntry /
   // EchoViewPoolGuard / EchoListPositioning），EchoPluginPage 在 EchoMusic.PluginSdk。
+  // EchoScrollBar 只在 qml/SettingsDialog.qml 那层壳里用，不在本页，所以不列进这份清单。
   // EchoMusic.Shell 一个都没用到 —— 宿主自己的 EchoPluginPage.qml 才需要 Shell
   // （它的根类型与 required property RouteContext context 在那边），本页不沾，
   // 留着只会让 qmllint 报 Info: Unused import。
@@ -561,14 +563,16 @@ test('the page keeps the reset escape hatch clickable in both header states', as
   const clearBlock = slice(
     source,
     'function clearPicks()',
-    'readonly property string songCountLabel',
+    'function openSettings()',
     'clearPicks body',
-    // 实测 101 → 预算 240
+    // 实测 96 → 预算 240（右锚原本停在 songCountLabel，openSettings 插到中间会把它吞进窗口，
+    // 所以改成贴着下一个函数名；宽度与换锚前同量级，预算按原样留着）
     240,
   );
   assert.match(clearBlock, /root\.keyword = "";\s*root\.run\("ai\.reset", \{\}\);/);
   assert.doesNotMatch(clearBlock, /promptField/);
-  // 头部动作区只放「清空」一颗：设置页宿主自带入口，页内再开弹窗要新增组件并吃两条宿主约束。
+  // 头部动作区只放「清空」一颗：设置入口在页脚那颗「去设置」上（点它开包内弹层），
+  // 宿主页头那侧本来就有自己的设置按钮，这里再放一颗就是两个入口做同一件事。
   assert.doesNotMatch(expanded, /设置/);
   assert.doesNotMatch(collapsed, /settings/);
   // 第三条不能是死条件：hasError 必须在 syncState 里从活的 state 取，且排在 rowsToken 的提前返回之前。
@@ -633,19 +637,22 @@ test('the header slots and the context menu carry their host-0.1.17 concessions'
 });
 
 /**
- * 空态与头部统计：四条文案各有触发条件，「去设置」只 toast 不跳转（宿主有 settings 路由，
- * 但要扩 navigation 授权且不保证落在本插件那栏，代价大于收益）。
+ * 空态与头部统计：四条文案各有触发条件；「去设置」直开包内设置弹层（`ui.showDialog`），
+ * 不再是一句只指路的 toast。页头统计只剩「N 首歌曲」一枚。
  */
 test('the footer carries the four empty states and the header carries the totals', async () => {
   const source = codeOf(await readFile(PAGE, 'utf8'));
-  // 实测 3225 → 预算 3800（基线 575d993，量的是 codeOf 之后的源码）
-  const footer = slice(source, 'id: listFooter', 'footer: emptyFooter', 'list footer', 3800);
+  // 实测 3189 → 预算 3700（「去设置」改成直开弹层后那行 toast 文案退场，量的是 codeOf 之后的源码）
+  const footer = slice(source, 'id: listFooter', 'footer: emptyFooter', 'list footer', 3700);
   assert.match(footer, /readonly property bool empty: !root\.thinking && root\.rows\.length === 0/);
   assert.match(footer, /还没有 API Key，去「设置 → 插件 → AI 推歌」填一个。/);
   assert.match(footer, /没有匹配「/);
   assert.match(footer, /说一句想听什么，比如「加班时提神的美式老摇滚」。/);
   assert.match(footer, /text: "去设置"/);
-  assert.match(footer, /plugin\.toast\.info\("在「设置 → 插件 → AI 推歌」里填 API Key。"\)/);
+  // 「去设置」直开包内设置弹层：正向钉调用点，反向钉旧的指路 toast 不许悄悄回来
+  // （旧文案回来 = 点完只剩一句话、设置页还得自己找，正是用户报的那件事）。
+  assert.match(footer, /onClicked: root\.openSettings\(\)/);
+  assert.doesNotMatch(footer, /toast\.info\("在「设置/);
   assert.match(footer, /text: "重新生成"/);
   assert.match(footer, /enabled: !root\.thinking && root\.canGenerate/);
   assert.match(footer, /onClicked: root\.run\("ai\.generate", \{ prompt: promptField\.text \}\)/);
@@ -663,8 +670,8 @@ test('the footer carries the four empty states and the header carries the totals
     'SongDetailHeader {',
     'additionalActions: Component {',
     'detail header',
-    // 实测 3015 → 预算 3600
-    3600,
+    // 实测 2255 → 预算 2800（页头统计只剩「N 首歌曲」一枚后 Repeater 整块退场，窗口从 3015 缩到这里）
+    2800,
   );
   assert.match(header, /typeLabel: "AI"/);
   assert.match(header, /heading: "AI 推歌"/);
@@ -677,22 +684,102 @@ test('the footer carries the four empty states and the header carries the totals
   // 统计标签走 secondaryDetailsComponent 的 Flow，Flow 子项必须自己给出宽高才量得出行
   assert.match(header, /objectName: "aiPicksMetadata"/);
   assert.match(header, /objectName: "aiPicksSongCount"/);
-  assert.match(header, /objectName: "aiPicksMetadataField"/);
+  // 页头只剩「N 首歌曲」一枚是 2026-12-23 用户定的观感：多标签那颗 `EchoTextTagRow` 连同
+  // 它的 objectName 一起退场，留着这条反向钉是为了「顺手加回一枚标签」必须显式改这里。
+  assert.doesNotMatch(source, /objectName: "aiPicksMetadataField"/);
   assert.match(header, /width: Math\.min\(parent\.width, implicitWidth \+ 4\)/);
-  assert.match(header, /\.filter\(value => value\.length > 0\)/);
-  // 三条标签在页面根部算好（totals 缺失即空串），头部只负责摆；两头都要钉住才抓得住
-  // 「把 totals 的键名写错」和「头部忘了渲染某条」两类回归。
+  // 同一个观感下的另一半：filter 是为「空串就不渲染」服务的，标签只剩一枚且永远有文本，
+  // Repeater 与它一起退场 —— 2026-12-23 用户定的口径，加回 Repeater 就得改这条。
+  assert.doesNotMatch(source, /\.filter\(value => value\.length > 0\)/);
+  // 歌曲数那一枚在页面根部算好（totals 缺失即退回 rows.length），头部只负责摆；两头都要钉住
+  // 才抓得住「把 totals 的键名写错」和「头部忘了渲染」两类回归。
   assert.match(header, /text: root\.songCountLabel/);
   assert.match(
     source,
     /readonly property string songCountLabel: \(root\.totals \? Number\(root\.totals\.total\) : root\.rows\.length\) \+ " 首歌曲"/,
   );
-  assert.match(source, /"共 " \+ root\.totals\.artistCount \+ " 位歌手"/);
-  assert.match(source, /"总时长 " \+ root\.totals\.durationText/);
-  assert.match(
-    header,
-    /model: \[root\.artistCountLabel, root\.durationLabel\]\.filter\(value => value\.length > 0\)/,
+  // 页头不再报歌手数与总时长（2026-12-23 用户定的观感）：两个标签属性与那两串文案都不许回到
+  // 页面里。模型载荷仍下发 artistCount / durationText —— ui.state 是宿主界面检查器要原样导出的
+  // 诊断面，删字段要连动 view.ts 的 deepEqual 断言与发布清单，代价与观感无关。
+  assert.doesNotMatch(source, /artistCountLabel|durationLabel|位歌手|总时长/);
+});
+
+/**
+ * 「去设置」这条通路的两端：页面侧发起 ui.showDialog 并兜住失败，壳侧补上宿主正文区欠的滚动
+ * 与正文自报的纵向隐式高。钉的是「少一半就看不见设置页」的形状：showDialog 的选项写错宿主直接
+ * 判失败（state 3），壳里少了 Flickable 就把设置页截断（docs/sdk.md:191「正文自备自然高度和必要
+ * 滚动」），少了 implicitHeight 宿主根本不知道该给弹层多高（EchoAsyncContent.qml:27 → EchoDialog.qml:204）。
+ */
+test('the settings entry opens the in-package dialog shell instead of a toast', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  const dialogSource = codeOf(await readFile(SETTINGS_DIALOG, 'utf8'));
+  // 发起端走窗口，不用整页正则 —— 本文件上面 slice() 的头注说得很清楚：整页正则会重新打开
+  // 「别处出现同名串就能顶包」的门。窗口从函数名贴到下一段属性声明，正好包住 showDialog 的选项。
+  const openBlock = slice(
+    source,
+    'function openSettings() {',
+    'readonly property string songCountLabel',
+    'openSettings body',
+    // 实测 507 → 预算 600
+    600,
   );
+  // 三个选项各有独立的失败形状：component 写成别的文件名 → 宿主解析不到包内路径，弹层永远起不来；
+  // width 缺省落回 400（EchoPluginUi.cpp:65）会把设置页挤窄；title 缺省是插件名（:89），
+  // 少了它窗口就叫「AI 推歌」，和侧栏页签分不出彼此。
+  assert.match(openBlock, /plugin\.ui\.showDialog\(\{/);
+  assert.match(openBlock, /component:\s*"SettingsDialog\.qml"/);
+  assert.match(openBlock, /width:\s*640/);
+  assert.match(openBlock, /title:\s*"AI 推歌设置"/);
+  // 反向钉：`height` 与 `loading*` 这两个选项各自要额外的 feature 声明（host-contract.json:283-284），
+  // 本页没声明就没资格用。实测宿主 `EchoPluginUi::showDialog` 自己不查 features（该文件里没有
+  // `features` 字样，`ui.dialogs` 只登记在 PluginPackage.cpp:345 的允许清单里），所以现在写进去
+  // 不会立刻炸；但这条路一旦铺开，将来宿主补上门禁就是真机上多一个 state 3 的哑弹。
+  assert.doesNotMatch(openBlock, /(^|[\s{])height\s*:/);
+  assert.doesNotMatch(openBlock, /(^|[\s{])loading[A-Za-z]*\s*:/);
+  // 失败兜底：宿主在选项键非法、包内路径或尺寸不合法、已开满 8 个弹层时第 9 次请求都是 state 3 +
+  // errorMessage（EchoPluginUi.cpp:41 / :76 / :83-84）。不接住就等于点了没回声 —— 与 local-music 同口径。
+  assert.match(openBlock, /operation\.state === 3/);
+  assert.match(
+    openBlock,
+    /plugin\.toast\.danger\(operation\.errorMessage \|\| "无法打开插件设置"\)/,
+  );
+  // completed 每轮只发一次（宿主 EchoPluginOperation::finish 有 finished() 早退），所以这句
+  // disconnect 不改变可见行为；它把 handler 与自己那轮 operation 解绑，免得闭包跟着对象活到析构。
+  // 这条钉的是写法形状：local-music 同款，后人当冗余删掉就得在这里被拦住。
+  assert.match(openBlock, /operation\.completed\.disconnect\(handler\)/);
+  assert.match(openBlock, /operation\.completed\.connect\(handler\)/);
+  // 壳侧两个 required 属性是宿主契约（PluginDialogOptions 注释「required properties: plugin, dialog」）：
+  // 漏任一个宿主构造正文就失败，页面侧只剩一句 toast，根因看不出来。
+  assert.match(dialogSource, /objectName:\s*"aiPicksSettingsDialog"/);
+  assert.match(dialogSource, /required property EchoPluginContext plugin/);
+  assert.match(dialogSource, /required property EchoPluginDialog dialog/);
+  // 滚动必须由壳提供（正文本身是按「registerSettings 面板自带滚动」写的裸 ColumnLayout）：
+  // 少了 Flickable 或把 contentHeight 写死成常量，弹层里的高设置页就被截断且拖不动。
+  assert.match(dialogSource, /Flickable\s*\{/);
+  assert.match(dialogSource, /contentHeight:\s*body\.implicitHeight/);
+  assert.match(dialogSource, /ScrollBar\.vertical:\s*EchoScrollBar/);
+  assert.match(dialogSource, /interactive:\s*body\.implicitHeight > height/);
+  // 壳必须把 plugin 递给正文：漏了就是 Settings.qml 的 required property 拿不到值，正文整块空白。
+  assert.match(dialogSource, /Settings\s*\{/);
+  assert.match(dialogSource, /plugin:\s*dialogRoot\.plugin/);
+  // 正文自报的隐式高是宿主唯一的纵向真值：`EchoAsyncContent.qml:27` 取正文 item 的
+  // `implicitHeight` 当自己的隐式高，`EchoDialog.qml:204` 再拿它算 `Layout.preferredHeight`。
+  // 这行被删掉就没人补，弹层变成「打得开、看不见内容」——而它是本轮最容易犯的形状，所以必须钉。
+  // 控制方与复审各测一次：手删 `implicitHeight: Math.min(…)` 后配对套件 177/177 全绿、qmllint 也
+  // exit 0，此前这一整条线是零覆盖。
+  assert.match(
+    dialogSource,
+    /implicitHeight:\s*Math\.min\(body\.implicitHeight,\s*maxBodyHeight\)/,
+  );
+  // 上界的两个出口都钉住：有窗口时跟随窗口高并留 160 边距，取不到窗口时退回 680；下界 320 保证
+  // 小窗不把正文压扁。写成常量或把下界挪掉都会让上面那条 implicitHeight 绑定跟着失真。
+  assert.match(
+    dialogSource,
+    /readonly property real maxBodyHeight: Window\.window \? Math\.max\(320, Window\.window\.height - 160\) : 680/,
+  );
+  // 保存通路只在 Settings.qml：壳自己发命令就绕过设置页那套输入校验（README「配置」一节的口径），
+  // 会出现「弹层里改了、命令层没走校验」的第二真值来源。
+  assert.doesNotMatch(dialogSource, /executeCommand\(|root\.run\(/);
 });
 
 /**
@@ -816,7 +903,7 @@ test('every qml command name is registered in entry.ts COMMANDS', async () => {
 
   const used = new Map();
   const perFile = new Map();
-  for (const file of [PAGE, SETTINGS]) {
+  for (const file of [PAGE, SETTINGS, SETTINGS_DIALOG]) {
     const where = path.basename(fileURLToPath(file));
     const source = await readFile(file, 'utf8');
     const names = new Set();
@@ -847,8 +934,8 @@ test('every qml command name is registered in entry.ts COMMANDS', async () => {
   }
 });
 
-test('qmllint accepts both QML files', { skip: !toolchainReady }, async () => {
-  for (const file of [PAGE, SETTINGS]) {
+test('qmllint accepts the three page QML files', { skip: !toolchainReady }, async () => {
+  for (const file of [PAGE, SETTINGS, SETTINGS_DIALOG]) {
     const run = spawnSync(qmllint, ['-I', hostQmlDir, fileURLToPath(file)], { encoding: 'utf8' });
     const noise = String(run.stdout || '') + String(run.stderr || '');
     // 告警不拦（delegate 里的 unqualified model、未用到的 import 都是噪音，宿主不在意）；

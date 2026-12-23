@@ -26,7 +26,8 @@
       "ui.pages",
       "ui.settings",
       "ui.toast",
-      "ui.state"
+      "ui.state",
+      "ui.dialogs"
     ]
   },
   "capabilities": ["kugouApi", "unrestrictedNetwork"],

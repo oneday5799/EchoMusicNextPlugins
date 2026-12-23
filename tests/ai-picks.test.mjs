@@ -25,6 +25,10 @@ const EXPECTED_FEATURES = [
   'ui.settings',
   'ui.toast',
   'ui.state',
+  // 「去设置」直开包内设置弹层，对应宿主登记的 feature id `ui.dialogs`（host-contract.json:282，
+  // 宿主允许清单 PluginPackage.cpp:345）。实测 `EchoPluginUi::showDialog` 自身不查 features，
+  // 所以这条声明守的是清单与授权面，不是运行时开关——别指望漏声明会让宿主拦住调用。
+  'ui.dialogs',
 ];
 
 test('manifest pins the plan-bound values exactly', () => {
@@ -1208,7 +1212,8 @@ test('collectCandidates keeps artist work inside the concurrency bound and in pl
 });
 
 /**
- * README 功能节与局限 2/6 把「每位最多留 5 条」写成了对用户的承诺（也直接决定填 100 为何凑不满），
+ * README 功能节的「生成流程」一条与「已知局限」里「歌手只按名字认人」「结果经常凑不满」两条
+ * （现编号 2/11）把「每位最多留 5 条」写成了对用户的承诺（也直接决定填 100 为何凑不满），
  * 但这条上限此前没有任何用例钉着 —— 终审 S-7 只把它具名成 `PER_ARTIST_KEEP` 还不够，
  * 改成 6 或 50 都能让 README 变假话。两条路径都要过这个闸：匹配上的与「整位都没匹配上」的兜底。
  */

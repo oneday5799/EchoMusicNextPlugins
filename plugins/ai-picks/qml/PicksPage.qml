@@ -158,14 +158,25 @@ EchoPluginPage {
         root.run("ai.reset", {});
     }
 
-    /** 头部统计标签：`totals` 缺失时给空串，Flow 里的 Repeater 靠 filter 直接不渲染。 */
+    function openSettings() {
+        const operation = plugin.ui.showDialog({
+            component: "SettingsDialog.qml",
+            width: 640,
+            title: "AI 推歌设置"
+        });
+        if (!operation)
+            return;
+        const handler = function () {
+            operation.completed.disconnect(handler);
+            if (operation.state === 3)
+                plugin.toast.danger(operation.errorMessage || "无法打开插件设置");
+        };
+        operation.completed.connect(handler);
+    }
+
+    /** 头部只报「N 首歌曲」这一枚统计：`totals` 缺失时退回 `rows.length`。
+     *  页头不再报歌手数与总时长是 2026-12-23 用户定的观感。 */
     readonly property string songCountLabel: (root.totals ? Number(root.totals.total) : root.rows.length) + " 首歌曲"
-    readonly property string artistCountLabel: root.totals && Number(root.totals.artistCount) > 0
-        ? "共 " + root.totals.artistCount + " 位歌手"
-        : ""
-    readonly property string durationLabel: root.totals && root.totals.durationText
-        ? "总时长 " + root.totals.durationText
-        : ""
 
     Component.onCompleted: syncState()
 
@@ -237,15 +248,15 @@ EchoPluginPage {
                             return "说一句想听什么，比如「加班时提神的美式老摇滚」。";
                         }
                     }
-                    // 无 key 时的「去设置」只说明位置，不做真跳转：宿主确有 settings 路由
-                    // （EchoPluginNavigation.cpp:12-17），但要额外声明 navigation 能力并触发授权，
-                    // 且落到的是宿主设置页、不保证停在本插件那一栏。为一颗按钮扩授权面不值。
+                    // 无 key 时的「去设置」直接打开本插件的设置弹层：走 ui.showDialog 而不是宿主的
+                    // navigation 路由 —— 弹层用主窗共享层（docs/sdk.md:191），不需要 windows/navigation
+                    // 授权，也不离开当前页；正文是包内的 SettingsDialog.qml。打开失败才回落一句 toast.danger。
                     EchoSoftButton {
                         Layout.alignment: Qt.AlignHCenter
                         visible: !root.canGenerate
                         text: "去设置"
                         glyph: "settings"
-                        onClicked: root.plugin.toast.info("在「设置 → 插件 → AI 推歌」里填 API Key。")
+                        onClicked: root.openSettings()
                     }
                     // 失败一轮后列表是空的（generate 发请求前就清屏），这是唯一不用重打
                     // 说法就能重试的入口，所以 promptField 里的原文一并带回去。
@@ -446,19 +457,6 @@ EchoPluginPage {
                             text: root.songCountLabel
                             font: Theme.font(11, Theme.semiboldWeight)
                             color: Theme.secondaryText
-                        }
-                        Repeater {
-                            model: [root.artistCountLabel, root.durationLabel].filter(value => value.length > 0)
-                            delegate: EchoTextTagRow {
-                                required property string modelData
-                                objectName: "aiPicksMetadataField"
-                                width: Math.min(parent.width, implicitWidth + 4)
-                                height: implicitHeight
-                                text: modelData
-                                lineHeight: 16.5
-                                font: Theme.font(11, Theme.semiboldWeight)
-                                color: Theme.secondaryText
-                            }
                         }
                     }
                 }
