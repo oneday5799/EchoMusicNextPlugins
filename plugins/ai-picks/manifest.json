@@ -1,0 +1,44 @@
+{
+  "format": "echomod",
+  "schemaVersion": 1,
+  "id": "ai-picks",
+  "name": "AI 推歌",
+  "version": "1.0.0",
+  "description": "今天想听什么心情的歌呢？一句话描述，AI帮你推荐哦~",
+  "author": "Oneday5799",
+  "license": "MIT",
+  "icon": "icon.svg",
+  "kind": "qml-js",
+  "entry": "entry.mjs",
+  "requires": {
+    "hostVersion": ">=0.1.17",
+    "sdkVersion": ">=1.0.0 <2.0.0",
+    "features": [
+      "lifecycle",
+      "operations",
+      "commands",
+      "storage",
+      "net.request",
+      "kugou.api",
+      "playback.queues",
+      "playback.controls",
+      "ui.sidebar",
+      "ui.pages",
+      "ui.settings",
+      "ui.toast",
+      "ui.state",
+      "ui.dialogs",
+      "timers",
+      "playback.currentTrack",
+      "cover.themed",
+      "ui.navigation"
+    ]
+  },
+  "capabilities": ["kugouApi", "navigation", "unrestrictedNetwork"],
+  "contexts": ["main"],
+  "tags": ["AI", "歌单", "playlist"],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/ai-picks-v1.0.0/ai-picks-1.0.0.echomod",
+    "sha256": "9f5ea8436030ceb8f05c730fb6bbcad19e7b30482d04edfd1527a78db8c5e13e"
+  }
+}
