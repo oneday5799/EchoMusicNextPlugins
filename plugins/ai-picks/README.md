@@ -25,7 +25,7 @@
 
 宿主「设置 → 插件」的管理面板里装：宿主内置的默认官方源指向上游 `hoowhoami/EchoMusicNextPlugins`（宿主源码里写死的常量，不是本 fork），本插件登记在 fork 这边，所以要先**把 `oneday5799/EchoMusicNextPlugins` 添加为自定义源**再安装。`echo-plugins.json` 已登记 `ai-picks`（`repo` 指向 oneday5799/EchoMusicNextPlugins，`path` 为 `plugins/ai-picks`），安装时先取作者 manifest，再按 manifest 里的 Release 地址下载 `.echomod`（版本、包地址与 SHA-256 都从 `distribution` 读，见仓库 README）。
 
-1.0.0 还没发布，正式包地址要等发布时由 `publish-manifest` 写进 manifest，这里不预填。本地自测直接构建后装载：
+1.0.0 已于 2026-12-25 发布：`manifest.json` 的 `distribution.artifact` 指向 Release `ai-picks-v1.0.0` 的附件，`distribution.sha256` 与实际包逐字节核对一致（`9f5ea843…c5e13e`，45280 B）。安装源读的是默认分支，所以要确认 `main` 上已有 `plugins/ai-picks/manifest.json` 与 `echo-plugins.json` 的登记，否则线上按 HEAD 解析清单会 404。本地自测直接构建后装载：
 
 ```sh
 npx echo-plugin build plugins/ai-picks --out dist

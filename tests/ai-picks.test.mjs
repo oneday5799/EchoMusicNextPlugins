@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { loadContract } from '../packages/tools/contract.mjs';
@@ -61,8 +63,21 @@ test('manifest pins the plan-bound values exactly', () => {
   assert.equal(MANIFEST.entry, 'entry.mjs');
   assert.equal(MANIFEST.requires.hostVersion, '>=0.1.17');
   assert.equal(MANIFEST.requires.sdkVersion, '>=1.0.0 <2.0.0');
-  // 未发布版本不得带 distribution（AGENTS.md）
-  assert.equal(MANIFEST.distribution, undefined);
+  // 1.0.0 已发布（AGENTS.md：已发布版本带 distribution，未发布的不写该字段）。
+  // 这里钉的是「发布后清单自洽」：URL 沿用 <id>-v<version> 命名、哈希是 64 位小写十六进制，
+  // 且本地存在构建包时逐字节核对 —— 包不进版本库，所以那条只能在本地跑通，缺失即跳过。
+  const expectedArtifact = `https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/${MANIFEST.id}-v${MANIFEST.version}/${MANIFEST.id}-${MANIFEST.version}.echomod`;
+  assert.equal(
+    MANIFEST.distribution.artifact,
+    expectedArtifact,
+    'Release URL 必须沿用 <id>-v<version> 命名',
+  );
+  assert.match(MANIFEST.distribution.sha256, /^[0-9a-f]{64}$/, 'sha256 必须是 64 位小写十六进制');
+  const pack = new URL(`../dist/${MANIFEST.id}-${MANIFEST.version}.echomod`, import.meta.url);
+  if (existsSync(pack)) {
+    const digest = createHash('sha256').update(readFileSync(pack)).digest('hex');
+    assert.equal(digest, MANIFEST.distribution.sha256, '清单哈希必须与实际包一致');
+  }
   assert.deepEqual(MANIFEST.capabilities, ['kugouApi', 'navigation', 'unrestrictedNetwork']);
   assert.deepEqual(MANIFEST.contexts, ['main']);
   assert.deepEqual(MANIFEST.tags, ['AI', '歌单', 'playlist']);
