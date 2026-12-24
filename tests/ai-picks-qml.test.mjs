@@ -14,7 +14,8 @@ const SETTINGS_DIALOG = new URL('../plugins/ai-picks/qml/SettingsDialog.qml', im
 const ENTRY = new URL('../plugins/ai-picks/src/entry.ts', import.meta.url);
 const ICON = new URL('../plugins/ai-picks/icon.svg', import.meta.url);
 
-// 与 tests/helpers/qml-lint.mjs:16 同一口径：只有这两类是宿主直接判加载失败的必炸项。
+// 与 tests/helpers/qml-lint.mjs 的 `FATAL` 常量同一口径（那边的行号会随上游注释漂，认符号别认行号）：
+// 只有这两类是宿主直接判加载失败的必炸项。
 const FATAL = [/Could not find property/, /Syntax error/i, /Expected token/];
 
 /**
@@ -36,25 +37,59 @@ const qmllint = findQmllint();
 const hostQmlDir = resolveHostQml();
 const toolchainReady = Boolean(qmllint && hostQmlDir);
 
+/** 字面锚转正则（锚点里有 `.`/`(`/`{` 这类字符，不能当模式用）。 */
+function escapeRe(literal) {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 找锚点命中位置。**带词边界**：锚点以字面字符结尾时才加 —— `id: toolbar` 不许命中
+ * `id: toolbarColumn`（R67 I-3 实测页面里就有这一对，无边界判定时左锚会悄悄挪到别人身上，
+ * 右锚同理）。锚点以 `(`、`{`、`:` 这类非字面字符结尾时**不加**：`function sourceIndex(` 后面
+ * 必然紧跟参数名，加了边界就一处也找不到。
+ */
+function anchorHits(source, literal) {
+  const tail = /[_A-Za-z0-9]$/.test(literal) ? '(?![A-Za-z0-9_])' : '';
+  const re = new RegExp(escapeRe(literal) + tail, 'g');
+  const out = [];
+  for (const hit of source.matchAll(re)) out.push(hit.index);
+  return out;
+}
+
 /**
  * 取页面里的一段：`left` 与 `right` 都是字面锚，缺一个或顺序颠倒就是断言失效而不是悄悄放过，
  * 所以直接抛。用整体切片代替 `[\s\S]{0,N}` 的窗口正则，是为了让「把违例写法塞到块的更后面」
  * 这类变异也能被抓到（窗口正则漏得很随意）。
- * 第 5 参 `max` 是字符预算：右锚走 `indexOf(right, start)`，也就是**从左锚之后**找 —— 一旦锚点
- * 漂移让右锚本来出现在左锚之前（或左锚那一行被删到只剩后一处同名串），窗口会静默命中更靠后的
- * 同名锚、被撑大到圈进别的块，别的块的写法就能顶包，闸退化成恒真。预算把窗口宽度本身钉成断言：
- * 各调用点的取值 = 基线实测长度 + 一点余量（余量留给页面里的行内改动），实测值写在调用点注释里。
+ * 第 5 参 `max` 是字符预算：右锚走「左锚之后的第一个命中」—— 一旦锚点漂移让右锚本来出现在左锚之前
+ * （或左锚那一行被删到只剩后一处同名串），窗口会静默命中更靠后的同名锚、被撑大到圈进别的块，
+ * 别的块的写法就能顶包，闸退化成恒真。预算把窗口宽度本身钉成断言：各调用点的取值 = 基线实测长度
+ * + 一点余量（余量留给页面里的行内改动），实测值写在调用点注释里。**每个调用点都必须给 `max`**
+ * （R67 I-3：漏了一个就等于那条的宽度承诺不存在）。
+ * 左锚还要求**全文恰好一处命中**（R67 I-3）：`indexOf` 永远返回第一处，页面里合法地多出一块同名
+ * 锚（工具栏拆两排、加第二个 ListView）就会让整个窗口静默挪位 —— 正向 match 读错块、反向
+ * doesNotMatch 漏掉真违例，而 `max` 只在新块更大时才发现。撞上时按现有惯例**把锚点写长**
+ * （带上下一行），而不是放宽这条判定。右锚只报命中数不判唯一（同一页多处同名右锚是合法形状），
+ * 但把数写进错误信息，「收口收在第一处」这件事失败时可诊断。
  */
 function slice(source, left, right, label, max) {
-  const start = source.indexOf(left);
-  if (start < 0) throw new Error(`${label}: anchor not found: ${left}`);
-  const end = source.indexOf(right, start);
-  if (end < 0) throw new Error(`${label}: closing anchor not found: ${right}`);
-  if (max && end - start > max) {
+  const starts = anchorHits(source, left);
+  if (starts.length !== 1) {
+    throw new Error(
+      `${label}: left anchor ${JSON.stringify(left)} hits ${starts.length} times (want exactly 1) ` +
+        '— lengthen the anchor instead of widening the window',
+    );
+  }
+  const start = starts[0];
+  if (!max) throw new Error(`${label}: this slice has no budget, so its width is not asserted`);
+  const ends = anchorHits(source, right).filter((offset) => offset > start);
+  if (!ends.length) throw new Error(`${label}: closing anchor not found: ${right}`);
+  const end = ends[0];
+  if (end - start > max) {
     throw new Error(
       `${label}: window over budget — ${end - start} chars between anchors ${JSON.stringify(
         left,
-      )} and ${JSON.stringify(right)} (budget ${max}); the window swallowed another block`,
+      )} and ${JSON.stringify(right)} (budget ${max}; ${ends.length} candidate right anchors); ` +
+        'the window swallowed another block',
     );
   }
   return source.slice(start, end);
@@ -104,6 +139,32 @@ function trailingCommentLines(source) {
     if (bare.includes('//')) hits.push(offset + 1);
   });
   return hits;
+}
+
+/**
+ * 把某一类型的**每一个**实例块取出来（R67 I-1）：`TypeName {` 命中后按大括号配对收口。
+ * 用它替掉「四个 id 逐个点名」的写法 —— 后者是闭集，第五个输入位只要不叫那四个名字就完全
+ * 不受约束（不给 `Layout.fillWidth` 也全绿），而用例头注写的「逐个钉」会让人以为它管得住新增。
+ * 已知残余：字符串字面量里出现裸 `{`/`}` 会把配对数错（页面里没有这种串，且本函数只服务
+ * 「块内含某属性」这一种判定，数错一格最多让内含判定早收或晚收，不会假绿成恒真 —— 调用点
+ * 各自还钉着块数下限，空集进不来）。
+ */
+function blocksOf(source, typeName) {
+  const open = typeName + ' {';
+  const out = [];
+  for (const start of anchorHits(source, open)) {
+    let depth = 0;
+    let i = start + open.length - 1;
+    for (; i < source.length; i += 1) {
+      if (source[i] === '{') depth += 1;
+      else if (source[i] === '}') {
+        depth -= 1;
+        if (!depth) break;
+      }
+    }
+    out.push(source.slice(start, i + 1));
+  }
+  return out;
 }
 
 test('page uses the host page contract and no implicit sizing', async () => {
@@ -296,6 +357,9 @@ test('the comment stripper cannot eat real code', async () => {
   assert.ok(kept.includes('z: a * b') && kept.includes('c: d * e'), 'code lines vanished');
   // 真页面哨兵：这些片段在 PicksPage.qml 的代码本体里确实存在（写死前逐一 grep 过），
   // 未锚写法曾在「页尾含 `*/`」的版本上让 delegate 直接消失，哨兵必须当场抓到。
+  // R67 I-3 顺手把「还在」升级成「还在且只有一处」：`id: toolbar` 在页面里有 2 处子串命中
+  // （另一处是 `id: toolbarColumn` 的前缀），复制锚点或调整布局让同名锚多出一处时，本条先红，
+  // 免得各条窗口断言在无人读过的地方静默挪位。计数走 `anchorHits`，与 `slice()` 同一把尺子。
   const raw = await readFile(PAGE, 'utf8');
   const stripped = codeOf(raw);
   for (const anchor of [
@@ -304,13 +368,18 @@ test('the comment stripper cannot eat real code', async () => {
     'function syncState()',
     'onActivateRequested: id => root.playRow(id)',
   ]) {
-    assert.ok(stripped.includes(anchor), `structural anchor lost from codeOf output: ${anchor}`);
+    assert.equal(
+      anchorHits(stripped, anchor).length,
+      1,
+      `structural anchor lost or duplicated in codeOf output: ${anchor}`,
+    );
   }
   // 体积下限：未锚的写法曾在页尾含 `*/` 时把源码削到只剩约 40%（实测 628 行 → 249 行），
   // 这条下限就是那类事故的兜底。按字符算的历史：基线 1bf7a0a 77.7%（21355/27484）→ 2026-12-23
-  // 70.7%（21775/30796）→ 四条动作打通后复量 **71.0%（25521/35924）**，距 0.7 地板只剩约
-  // **534 字符**的新注释空间。掉的是注释占比，不是代码被吃；下限仍留 0.7，撞到就**删冗余注释**
-  // 而不是调低阈值（塌方在 40%，这条只为塌方而设）。
+  // 70.7%（21775/30796）→ 四条动作打通后复量 71.0%（25521/35924）→ R66（两颗隐藏钮补 `enabled`，
+  // 见 README 局限 27）复量 **70.2%（25420/36211）**。新注释空间从 534 字符掉到约 **103 字符**
+  // —— 那一轮涨的是代码行不是注释，但同一份余量。掉的是注释占比，不是代码被吃；下限仍留 0.7，
+  // 撞到就**删等量冗余注释**而不是调低阈值（塌方在 40%，这条只为塌方而设）。
   assert.ok(
     stripped.length > raw.length * 0.7,
     `codeOf dropped ${100 - ((stripped.length / raw.length) * 100).toFixed(0)}% of the page; ` +
@@ -460,6 +529,12 @@ test('the row delegate satisfies the host SongRow contract', async () => {
   assert.match(rowBlock, /onFavoriteRequested:\s*id => root\.toggleFavorite\(id\)/);
   assert.match(rowBlock, /onAlbumRequested:\s*id => root\.openDetail\("album-detail", id\)/);
   assert.match(rowBlock, /onArtistRequested:\s*id => root\.openDetail\("artist-detail", id\)/);
+  // R67 F7：MV 那条也钉「有接」，但要说清它钉不到什么。宿主那颗钮的可见判据在宿主手里
+  // （SongRow.qml:439 `visible: Number(row.resourceId) > 0`），本插件行键是 `'kugou:<hash>'` ⇒
+  // `Number()` 恒 NaN ⇒ 今天按不到，所以这条不是「功能可达」的证据，是「信号不许无人认领」的证据：
+  // 宿主哪天改了可见判据、或有人把行键换成纯数字，按下去要有回声而不是空转。真放 MV 需要
+  // `songMv` + `mv-detail` 一条完整链路，SDK 无 openMv 面，超出加固批范围（台账 R67 裁定）。
+  assert.match(rowBlock, /onMvRequested\s*:/);
   assert.doesNotMatch(
     rowBlock,
     /toast\.info\("AI /,
@@ -844,7 +919,7 @@ test('toggleFavorite sends the generated index and refuses to send a lost row', 
  * 页面确实做了「剥掉命名空间」这一步：本用例钉的是**形状**，不是宿主行为。
  * 按宿主 `a1da91b2` 核过：`EchoPluginPlaylist.cpp:122` 判的是 `track.hash.isEmpty()`，
  * `plugin:<插件ID>:` 前缀只在那个空 hash 分支里加（:139-142，仓库里 `grep -rn '"plugin:"' modules/`
- * 只此一处）。候选出片前过 `picker.ts:124` 的 `isKugouHash`（pattern 在 `:26`），`queue.ts` 送的是
+ * 只此一处）。候选出片前过 `picker.ts` 的 `isKugouHash`（函数在 `:44`，pattern `HASH` 在 `:40`），`queue.ts` 送的是
  * `id: 'kugou:' + hash`，所以入队行的 hash 恒为 32 位十六进制、走不到那条分支，id 今天就是裸的
  * `kugou:<hash>` —— 剥壳对要紧的行是恒等变换，留着纯是防御：宿主若把前缀推广到带 hash 的曲目，
  * 高亮与定位不会先坏在这一页。
@@ -1142,7 +1217,10 @@ test('the footer carries the four empty states and the header carries the totals
   assert.match(footer, /onClicked: root\.openSettings\(\)/);
   assert.doesNotMatch(footer, /toast\.info\("在「设置/);
   assert.match(footer, /text: "重新生成"/);
-  assert.match(footer, /enabled: !root\.thinking && root\.canGenerate/);
+  // 可见判据必须并进 enabled：`visible: false` 不交出 activeFocus，而 Controls 的 Button 默认
+  // `activeFocusOnPress`，隐身那两颗仍会被空格激活（页脚因此会偷偷再开一层弹层 / 再发一轮生成）。
+  // 这条从前的写法只钉 `!root.thinking && root.canGenerate`，把 `root.hasError` 摘掉也照样绿。
+  assert.match(footer, /enabled: root\.hasError && !root\.thinking && root\.canGenerate/);
   // 「重新生成」走 root.generate()：草稿在页面属性上，页脚读不到页头 listTools 里的 promptField
   //（文件头 pragma ComponentBehavior: Bound）。旧写法 `prompt: promptField.text` 现在是跨块取值。
   assert.match(footer, /onClicked: root\.generate\(\)/);
@@ -1503,8 +1581,17 @@ test('the generate entry lives in the header listTools slot', async () => {
     // 实测 1526 → 预算 1750（约 15% 余量；再宽就会把 additionalActions 那颗按钮组圈进来顶包）
     1750,
   );
-  // 槽位挂在页头类型上，不是工具栏里
-  const headerBlock = slice(source, 'SongDetailHeader {', 'onPlayRequested:', 'detail header');
+  // 槽位挂在页头类型上，不是工具栏里。右锚原先是 `onPlayRequested:`（页面里两处命中，本窗口实测
+  // 4942 且没有预算 —— R67 I-3：不给 `max` 就等于这条的宽度承诺不存在）。换成 `additionalActions:`
+  // 收口：它是同一个页头对象上的下一个槽位，实测 3814，窗口窄了 1100 多字符，圈进别块的空间更小。
+  const headerBlock = slice(
+    source,
+    'SongDetailHeader {',
+    'additionalActions: Component {',
+    'detail header',
+    // 实测 3814 → 预算 4200（约 10% 余量；再宽就会把 additionalActions 那颗按钮组圈进来顶包）
+    4200,
+  );
   assert.ok(
     headerBlock.indexOf('listTools: Component {') > 0,
     'listTools is not declared on the SongDetailHeader',
@@ -1730,6 +1817,16 @@ test('settings page never reads or writes the key through ui.state', async () =>
   assert.doesNotMatch(source, /keyField\.text = settings/);
   // 复审点名的真凶写法：seed 里的局部 state、以及 settingsRoot.s 这条缓存别名，一律拦住
   assert.doesNotMatch(source, /\b(?:s|state)\.apiKey\b/);
+  // 上一条只拦点号取法（R66 第 4 路 I-4）：`state["apiKey"]`、`const { apiKey } = state`、
+  // `Object.assign({}, state).apiKey` 行为一模一样却全放过。改成「整页只许出现一次这个词，
+  // 且必须是写侧那一笔」——形状堵不完，把面收干。
+  const keyHits = source.match(/\bapiKey\b/g) || [];
+  assert.equal(
+    keyHits.length,
+    1,
+    `设置页出现 ${keyHits.length} 处 apiKey 引用：唯一的写侧出口之外一律不许碰 key`,
+  );
+  assert.match(source, /args\.apiKey = keyField\.text;/);
   // F1 同型：seed() 读活动态
   assert.match(source, /var state = settingsRoot\.plugin\.ui\.state;/);
   assert.doesNotMatch(source, /var state = settingsRoot\.s;/);
@@ -1740,9 +1837,11 @@ test('settings page never reads or writes the key through ui.state', async () =>
 });
 
 /**
- * R64（用户真机截图）：宿主把本页装进 `PluginSettingsDialog` —— 弹窗 `preferredWidth: 640`、
- * `padding: 24` 且 `rightPadding: 0`、`flushBody: true`（宿主 `PluginSettingsDialog.qml:16-19` +
- * `EchoDialog.qml:73/203`），正文 Loader 再减 24 → 可用约 592；Loader 显式设了 `width`，按 Qt 的
+ * R64（用户真机截图）：宿主把本页装进 `PluginSettingsDialog` —— 弹窗 `preferredWidth: 640`
+ * （`PluginSettingsDialog.qml:16`）、`flushBody: true`（:19），`EchoDialog` 那侧 `padding: 24` 且
+ * `rightPadding: 0`（`EchoDialog.qml:96/:97`），正文 Loader 再减 24（`PluginSettingsDialog.qml:49`）
+ * → 可用约 592；窄宿主窗口时还要按 `EchoDialog.qml:73` 的 `placementItem.width / uiScale - 32` 再收。
+ * Loader 显式设了 `width`，按 Qt 的
  * Loader 定尺规则（"the loaded item will be resized to the size of the Loader"）本页就是那个宽度。
  * 早先两处 `Layout.maximumWidth: 460` 于是白留了右侧 132px 空白。这条钉的是「别再往回加宽度上限」，
  * 不钉具体数值 —— 宿主哪天改了 preferredWidth，吃满仍然是对的。
@@ -1759,14 +1858,56 @@ test('settings page fills the host dialog and speaks the floating palette', asyn
     /Layout\.preferredWidth:\s*\d{3,}/,
     '设置页把某个字段钉成 ≥100 的定宽 —— 短控件该占住自己那一列，由列宽决定',
   );
-  // 四个输入位逐个钉「吃满整列 + 弹窗配色」：漏一个就是一条不跟着窗口走的窄栏
-  for (const id of ['baseField', 'modelField', 'keyField', 'countField']) {
-    assert.match(
-      source,
-      new RegExp(
-        `id: ${id}\\s*\\n\\s*Layout\\.fillWidth: true\\s*\\n\\s*colors: Theme\\.floating\\b`,
-      ),
-      `${id} 不再吃满整列，或配色退回页面态`,
+  // 四个输入位「吃满整列 + 弹窗配色」：原先是一条 `id: X` / `Layout.fillWidth` / `colors` 三行
+  // **逐行相邻**的正则白名单（闭集 + 邻接锁），R67 I-1 换成按类型扫每一个块。
+  // ① 闭集：将来加第五个输入位（温度、语种、并发数 —— README「配置」一节明说温度只欠一个设置项），
+  //    只要它不叫那四个 id，就不受本条约束，右侧重新空出来而没人拦。
+  // ② 邻接锁：往 `baseField` 上插一行真属性（比如 `placeholderText` 换成绑定）就当场红，
+  //    而宽度与配色一个字没变 —— 这条闸要的是「块里有」，不是「写在第 2、3 行」。
+  // 反向的 id 名单保留，但只当**下限**用：它防的是「把 id 改名让扫描变成空集」这种绕过。
+  const fields = blocksOf(source, 'EchoTextField');
+  assert.ok(fields.length >= 4, '设置页扫不到输入位了：类型名或块结构被改，本条已退化成恒真');
+  for (const block of fields) {
+    assert.match(block, /Layout\.fillWidth:\s*true/, '有一个输入位不吃满自己那一列了');
+    assert.match(block, /colors:\s*Theme\.floating\b/, '有一个输入位的配色退回页面态');
+  }
+  const knownIds = ['baseField', 'modelField', 'keyField', 'countField'];
+  for (const id of knownIds) {
+    assert.ok(
+      fields.some((block) => new RegExp(`id:\\s*${id}\\b`).test(block)),
+      `${id} 不再是 EchoTextField 的实例，或有人改了类型名`,
+    );
+  }
+  // 按钮走同一把尺，但只钉配色：这颗是右对齐的定宽芯片，`Layout.fillWidth` 会把页脚那行挤变形。
+  const buttons = blocksOf(source, 'EchoSoftButton');
+  assert.ok(buttons.length >= 1, '设置页扫不到按钮块了');
+  for (const block of buttons) {
+    assert.match(block, /colors:\s*Theme\.floating\b/, '有一个按钮的配色退回页面态');
+  }
+  // 根上的钉（R67 I-1 第 2 洞）：上面四条断言的都是「控件吃满自己那一列」，没有任何一条断言根
+  // 真的拿到宿主 Loader 那个宽度 —— 今天成立是因为宿主 Loader 显式设了 width 且 Qt 会把载入项
+  // 拉到自身尺寸，那是宿主的决定。宿主哪天给 Loader 补 `Layout.maximumWidth` 或改用
+  // `anchors.centerIn`，本页仍全绿而右侧重新空出来。所以这里反向钉住：根（到第一个子对象为止）
+  // 一条尺寸都不能写，宽度只能来自外部给的约束。
+  const rootOpen = anchorHits(source, 'ColumnLayout {');
+  assert.equal(
+    rootOpen[0],
+    source.indexOf('{') - 'ColumnLayout '.length,
+    '根不再是文件第一个对象，根窗口锚点要跟着改',
+  );
+  const rootHead = source.slice(rootOpen[0], source.indexOf('Connections {', rootOpen[0]));
+  assert.ok(rootHead.length > 40, '根窗口是空的，本条已退化成恒真');
+  for (const shape of [
+    /^\s*width\s*:/m,
+    /^\s*height\s*:/m,
+    /^\s*implicit(?:Width|Height)\s*:/m,
+    /Layout\.(?:preferredWidth|maximumWidth|minimumWidth)\s*:/,
+    /^\s*anchors\.(?:fill|centerIn|horizontalCenter)\s*:/m,
+  ]) {
+    assert.doesNotMatch(
+      rootHead,
+      shape,
+      '设置页根上写了尺寸/锚 —— 根宽度必须完全来自宿主 Loader，自己定尺就会重新留白',
     );
   }
   // 这个弹窗的底是 Theme.floating.elevated，而裸 Text 的默认色是纯黑 —— 深色主题下混进页面态
@@ -1844,8 +1985,20 @@ test('package icon is a full-bleed plate with the star inside the note head', as
   );
   const gid = (grad[0].match(/\bid="([^"]+)"/u) || [])[1];
   assert.ok(gid, '渐变没有 id，四段墨色挂不上去');
-  const stops = [...grad[1].matchAll(/<stop\b[^>]*>/g)].map((hit) => attrs(hit[0])['stop-color']);
-  assert.ok(stops.length >= 3, `渐变至少三个色标，实测 ${stops.length}`);
+  // 色标按 offset 排序取两端，不按文档顺序：只把三个 stop 的 offset 对调，渲染就变成「符头紫、
+  // 符尾蓝」，而 DOM 顺序与色值一字未动（R66 第 4 路 C-2 点名的假绿形状）。
+  const ramps = [...grad[1].matchAll(/<stop\b[^>]*>/g)]
+    .map((hit) => {
+      const a = attrs(hit[0]);
+      return { at: Number(a.offset), color: a['stop-color'] };
+    })
+    .sort((a, b) => a.at - b.at);
+  assert.ok(ramps.length >= 3, `渐变至少三个色标，实测 ${ramps.length}`);
+  assert.equal(ramps[0].at, 0, '最小 offset 不是 0：渐变起段落一个纯色');
+  assert.equal(ramps[ramps.length - 1].at, 1, '最大 offset 不是 1：渐变尾段落一个纯色');
+  for (let i = 1; i < ramps.length; i += 1) {
+    assert.ok(ramps[i].at > ramps[i - 1].at, '色标 offset 不是严格升序：渐变会出现回头段');
+  }
   const hue = (hex) => {
     assert.match(hex, /^#[0-9a-f]{6}$/u, '渐变色标必须是六位小写 hex');
     const [r, g, b] = [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16) / 255);
@@ -1856,10 +2009,27 @@ test('package icon is a full-bleed plate with the star inside the note head', as
     const raw = max === r ? (g - b) / d : max === g ? 2 + (b - r) / d : 4 + (r - g) / d;
     return (((raw * 60) % 360) + 360) % 360;
   };
-  const headHue = hue(stops[0]);
-  const tailHue = hue(stops[stops.length - 1]);
-  assert.ok(headHue >= 190 && headHue <= 250, `渐变起色不是蓝：色相 ${headHue.toFixed(0)}`);
-  assert.ok(tailHue >= 255 && tailHue <= 300, `渐变止色不是紫：色相 ${tailHue.toFixed(0)}`);
+
+  // 向量要真的能被画出来：零长度在 Qt 的 SVG handler 下不报错、直接落一个纯色；端点出了
+  // viewBox 也只剩中间那一段色。两种都是「用例报绿、图标退回单色」的形状。
+  const gradAttrs = attrs(grad[0]);
+  const from = [Number(gradAttrs.x1), Number(gradAttrs.y1)];
+  const to = [Number(gradAttrs.x2), Number(gradAttrs.y2)];
+  assert.ok(
+    from.every(Number.isFinite) && to.every(Number.isFinite),
+    '渐变端点缺坐标：userSpaceOnUse 下取不到可用的默认值',
+  );
+  assert.ok(from[0] !== to[0] || from[1] !== to[1], '渐变向量退化成一个点：整颗音符落一个纯色');
+  for (const n of [...from, ...to]) {
+    assert.ok(n >= 0 && n <= size, `渐变端点 ${n} 出了 viewBox：那一头的色在画面上取不到`);
+  }
+  // 把「蓝→紫」钉到几何位置上：离符头圆心近的那一头必须是蓝 —— 与真机验收那句「符头偏蓝」同判据。
+  const headSideIsStart =
+    Math.hypot(from[0] - cx, from[1] - cy) <= Math.hypot(to[0] - cx, to[1] - cy);
+  const headHue = hue(headSideIsStart ? ramps[0].color : ramps[ramps.length - 1].color);
+  const tailHue = hue(headSideIsStart ? ramps[ramps.length - 1].color : ramps[0].color);
+  assert.ok(headHue >= 190 && headHue <= 250, `渐变靠符头那一头不是蓝：色相 ${headHue.toFixed(0)}`);
+  assert.ok(tailHue >= 255 && tailHue <= 300, `渐变靠符尾那一头不是紫：色相 ${tailHue.toFixed(0)}`);
 
   const glyphs = [head[0], ...[...svg.matchAll(/<path\b[^>]*>/g)].map((hit) => hit[0])];
   assert.equal(glyphs.length, 4, '音符应当由符头 + 符杆 + 符尾 + 星星四段墨色组成');
@@ -1927,5 +2097,71 @@ test('qmllint accepts the three page QML files', { skip: !toolchainReady }, asyn
       String(file) + '\n' + noise,
     );
     assert.equal(run.status, 0, String(file) + '\n' + noise);
+  }
+});
+
+/**
+ * R66 第 3 路 F2：`visible: false` 不交出 activeFocus，而 Controls 的 Button 默认
+ * `activeFocusOnPress`（宿主 EchoActionButton.qml:7 就是 `Button`，EchoSoftButton 从它继承）——
+ * 一颗「刚被点过、随后被隐藏」的按钮仍会被空格激活。页脚两颗此前的 enabled 与可见判据脱钩，
+ * 于是无 key 时点了「去设置」、存好 key 后敲空格会再弹一层设置弹层。这条把「隐藏即禁用」钉成
+ * 全页面规则：凡带 `visible` 绑定的按钮块，必须同时带 `enabled`，且可见判据要么并进 enabled，
+ * 要么由它调用的函数自己在开头挡（下方那道 locateCurrent 的闸就是第二种）。
+ */
+test('every button the page hides is also disabled while hidden', async () => {
+  // 写法约定，不是行为测试：`visible: false` 不交出 activeFocus，而 Button 默认 activeFocusOnPress，
+  // 所以「点过之后才隐身」的那颗仍吃空格（完整推演见 README 局限 27）。要钉的是别把这条配对写丢：
+  // 凡带 visible 绑定的按钮声明，必须同块带 enabled，或把判据放进具名处理器开头的可见性守卫。
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  const opener = /^[ \t]*([A-Z][A-Za-z0-9]*Button)\s*\{/gm;
+  const hidden = [];
+  for (let hit = opener.exec(source); hit; hit = opener.exec(source)) {
+    let depth = 0;
+    let i = hit.index + hit[0].length - 1;
+    for (; i < source.length; i += 1) {
+      if (source[i] === '{') depth += 1;
+      else if (source[i] === '}') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    const body = source.slice(hit.index, i + 1);
+    const vis = body.match(/\bvisible:\s*([^\n]*)/);
+    if (vis) hidden.push({ name: hit[1], visible: vis[1].trim(), body });
+  }
+  // 覆盖面本身也要钉死：抓取规则一旦与页面写法脱钩（改名、换行、挪进别的类型），
+  // 循环空转就是全绿，而这条闸的全部内容都在循环里。
+  assert.ok(
+    hidden.length >= 3,
+    `只抓到 ${hidden.length} 颗带 visible 的按钮，抓取规则或页面写法变了`,
+  );
+  for (const item of hidden) {
+    const en = item.body.match(/\benabled:\s*([^\n]*)/);
+    assert.ok(
+      en,
+      `${item.name} 有 visible 绑定却没有 enabled —— 隐身时它仍持焦、仍吃空格：${item.visible}`,
+    );
+    const clauses = item.visible
+      .split(/&&|\|\|/)
+      .map((clause) => clause.trim())
+      .filter(Boolean);
+    const carried = clauses.filter((clause) => en[1].includes(clause));
+    if (carried.length !== clauses.length) {
+      // 判据没并进 enabled 的那一颗，必须能在自己的处理器开头找到同一道闸，否则就是漏防。
+      const handler = item.body.match(/onClicked:\s*root\.(\w+)\(\)/);
+      assert.ok(
+        handler,
+        `${item.name} 既不把可见判据「${clauses.join('/')}」并进 enabled，也不是走带守卫的具名函数`,
+      );
+      const fn = new RegExp(`function ${handler[1]}\\(\\)\\s*\\{([\\s\\S]*?)\\n    \\}`).exec(
+        source,
+      );
+      assert.ok(fn, `找不到 ${handler[1]} 的函数体，无法核对那道可见性守卫`);
+      assert.match(
+        fn[1].slice(0, 200),
+        /if \(!songList\.visible/,
+        `${handler[1]}() 开头没有可见性守卫，隐藏的按钮能真的跑起来`,
+      );
+    }
   }
 });

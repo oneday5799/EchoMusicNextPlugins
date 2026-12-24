@@ -6,8 +6,10 @@ import EchoMusic.Controls
 import EchoMusic.PluginSdk
 import EchoMusic.Theme
 
-// 宿主把本页装进 PluginSettingsDialog：弹窗 preferredWidth 640、左内边距 24 且右内边距 0
-// （EchoDialog.qml:73/203），正文 Loader 再减 24 → 可用宽度约 592。Loader 显式设了 width，
+// 宿主把本页装进 PluginSettingsDialog：弹窗 preferredWidth 640（PluginSettingsDialog.qml:16）、
+// flushBody（:19），`EchoDialog` 那边左内边距 24 且右内边距 0（EchoDialog.qml:96/:97），
+// 正文 Loader 再减 24（PluginSettingsDialog.qml:49）→ 可用宽度约 592。窄宿主窗口时还要再收：
+// 弹窗宽度受 `placementItem.width / uiScale - 32` 限（EchoDialog.qml:73）。Loader 显式设了 width，
 // 按 Qt 的 Loader 定尺规则本页会被拉成那个宽度，所以正文一律 Layout.fillWidth 吃满，
 // 不再给 maximumWidth 上限 —— 早先那两处 460 的上限就是右侧大片空白的成因。
 // 配色走弹窗那套（Theme.floating*）：宿主这个弹窗的底是 Theme.floating.elevated，
@@ -39,7 +41,8 @@ ColumnLayout {
             model: modelField.text,
             size: Number(countField.text)
         };
-        // 已存的 key 不回显，留空或只打空格都不改；显式清除请走卸载。
+        // 已存的 key 不回显，留空或只打空格都不改 —— 界面上**没有**清除入口（trim 门不发空串）。
+        // 真要清掉：卸载插件时勾「同时删除插件私有数据」；命令层的口径见 config.ts 的 rawInputProblem 头注。
         if (keyField.text.trim().length > 0)
             args.apiKey = keyField.text;
         settingsRoot.plugin.executeCommand("ai.config.save", args);

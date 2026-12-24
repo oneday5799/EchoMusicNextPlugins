@@ -46,6 +46,7 @@ import {
   type SongRow,
   type ViewQuery,
 } from './view.ts';
+import { clipPoints } from './text.ts';
 
 export const PHASES = { idle: 'idle', thinking: 'thinking', ready: 'ready', error: 'error' };
 
@@ -107,6 +108,19 @@ export interface Controller {
   repairStoredQueue(): Promise<QueueRepairReport>;
 }
 
+/**
+ * ctx → controller 的模块级登记，只为 `activate` 的防重存在。**这不是全局单例**：键是宿主给的
+ * 那个上下文对象，条目在 `onDispose` 里删掉，所以它既不会把旧上下文带进下一次装载（那正是
+ * `activate` 头注禁止的事），也不让两个 ctx 共享任何状态。
+ * 它拦的是这三件具体的坏：同一个 ctx 上重复装载若新建第二份 controller，那一份是全新空状态，
+ * 各自 publish 同一个 `ui.state` → 已恢复的名单被一帧空表顶掉；各自 `watchdog.watch` 起表却共用
+ * 同一个 `WATCH_ID` 定时器名 → 看门狗重复出声；`favorites` 索引（`:147`）与 `repairing` 单飞
+ * （`:157`）各一份 → 收藏分成两本账、旧队列修复被整单重写两遍。
+ * 宿主今天每次装载递的是新 ctx，所以这张表今天不拦任何东西；「卸载后重装」也照旧各走一遍全流程
+ * —— 那是宿主的生命周期语义，不是本插件的缺陷。
+ */
+const ACTIVATED = new WeakMap<EchoPluginContext, Controller>();
+
 export function createController(ctx: EchoPluginContext): Controller {
   let settings: AiSettings = { ...DEFAULT_SETTINGS };
   let candidates: Candidate[] = [];
@@ -145,11 +159,55 @@ export function createController(ctx: EchoPluginContext): Controller {
    * 读失败的复位点是「下次生成」与「下次点心形」，两处都走 `loadFavorites` 的单飞。
    */
   const favorites = createFavoriteIndex();
-  /** 宿主回收过这个 scope 就置真：在途的预读 / 收藏写落地后那一帧不再往外发（见 activate 的 onDispose）。 */
+  /**
+   * 宿主回收过这个 scope 就置真。它管两件事：**不再发帧**（`publish` 首句）与**不再出声**
+   * （`say` 首句，含 `cacheWarn` 那一声 warning）。回收后仍可能跑完的在途回路（生成落地、收藏写、
+   * 跳转被拒、补号往返）从此只有 epoch 守卫之外的这一道闸挡着 —— 加 `say` 之前这些点各自只有
+   * epoch 守卫，而 `onDispose` 不 bump epoch，所以「插件已经停用/卸载了，屏上还弹一句『已为您新
+   * 推荐 N 首歌曲』」是可能发生的（`docs/sdk.md:86` 只承诺失效桥接不崩，没承诺宿主吞掉 toast）。
+   * 反过来 `reset()` 与回收都**不**取消在途请求：`awaitOperation` 的取消语义是「await 它」，
+   * 本装配层从不持有 operation 句柄，所以我们只做拒收、不做掐断，别把 epoch 守卫读成 abort。
+   */
   let disposed = false;
+  /**
+   * 唯一的发声口：四条 `ctx.toast.*` 一律走这里，为的是让 `disposed` 那一闸真的覆盖到「出声」。
+   * 散着写 `ctx.toast.danger(...)` 时，每加一条 await 之后的回声都要记得自己补守卫 —— 这一批
+   * 曾经漏掉六处（R66 审查 A-2）。
+   */
+  const say = (kind: 'info' | 'success' | 'warning' | 'danger', line: string): void => {
+    if (disposed) return;
+    ctx.toast[kind](line);
+  };
+  // 成功落盘过几次的单调计数（R67 D-08）。它唯一的用途是让「磁盘上那份没删掉」这句警告有资格说话：
+  // 删除回执是异步的，而备份快照期宿主在入队**之前**就同步判 Busy，于是「删除失败」与「随后那份
+  // 写成」可能反着落地。计数变过 = 磁盘上现在是更新的一份，旧名单既没留在盘上也不会「回来」，
+  // 那句警告就成了假话（误报的失败比静默的失败更消耗信任）。只加不减，不做时间戳 —— 要的是
+  // 「这期间有没有写成过」，不是「哪一刻写成」。
+  let storedRounds = 0;
   // 装载期修复的在途 promise（R57）。单飞的理由不是省一次函数调用，是省一次「整单重写」：
   // `replace(..., -1)` 会让宿主队列 revision 再翻一次，跑两遍就是同一份内容重投两遍。
   let repairing: Promise<QueueRepairReport> | null = null;
+  /**
+   * 同一行的补号在途复用表（R67 D-09）。「点播」与「开评论区」两条惰性路都只管自己那一行，
+   * 都不判「这一行是不是已经在问了」，所以连点同一行会按点击次数发同样几趟 `songPrivileges` ——
+   * 白跑的那几趟正顶在用户等的毫秒上（`kugou.ts` 给批量补号定批大小用的是同一条理由）。
+   * 只去重**在途**那一趟：登记在回包落地前就撤销，所以「生成那轮酷狗没启动、用户随后启动酷狗
+   * 再点一次」这条路仍然通 —— 会话级负缓存会把它永久挡掉，那是 R67 明确判过的（见本批账本）。
+   * 键取候选对象本身而不是 hash：`fillSongId` 是把号写回**它自己那一个**对象，两行同 hash 时
+   * 共用一趟会让后一行拿不到写入；WeakMap 则在行随 `setList` 换代后自己清空。
+   */
+  const filling = new WeakMap<Candidate, Promise<boolean>>();
+  const fillOnce = (item: Candidate): Promise<boolean> => {
+    const live = filling.get(item);
+    if (live) return live;
+    const task = fillSongId(ctx, item).then((filled) => {
+      // 撤销登记挂在这条链的最前面，两个调用方的续体都注册在它后面，所以回包之后再点击必走新往返。
+      filling.delete(item);
+      return filled;
+    });
+    filling.set(item, task);
+    return task;
+  };
   // 「点了却一直转」的兜底看门狗（R57 第三件）。它不改播放链路，只在插件确知自己欠了歌曲号、
   // 而宿主 15 秒后仍停在同一行加载时说一句实话；措辞与三条自律见 `player.ts`。
   const watchdog = createStuckWatchdog({
@@ -165,7 +223,7 @@ export function createController(ctx: EchoPluginContext): Controller {
     },
     setTimer: (delayMs, callback) => ctx.setTimer(WATCH_ID, delayMs, false, callback),
     // 只出声一句 danger：这是承认失败，不该伪装成成功提示（success/info 都会降低它的分量）。
-    speak: (text) => ctx.toast.danger(text),
+    speak: (text) => say('danger', text),
   });
 
   // bump 的口径是「列表内容变了」，不是请求时序：页面拿 rowsToken（内含 generation）决定要不要整表
@@ -185,7 +243,7 @@ export function createController(ctx: EchoPluginContext): Controller {
   /** 文案前缀：只点名歌曲的计划 artists 是空的，不能渲染成「按「」…」，退到 prompt 片段。 */
   const planHead = (box: AiPlan, prompt: string): string => {
     const artists = box && box.artists ? box.artists.slice(0, 3).join(' / ') : '';
-    const head = artists || prompt.slice(0, 16);
+    const head = artists || clipPoints(prompt, 16);
     return head ? '按「' + head + '」' : '';
   };
 
@@ -194,9 +252,23 @@ export function createController(ctx: EchoPluginContext): Controller {
    * 用户看到错误横幅就会以为整页空了，然后去做他没打算做的动作（去翻设置、重开软件）。
    * 由 `fail()` 自己拼，不在调用点手工加：R62 裁定①要的是**任何**一条失败路径都说明旧名单还在，
    * 手工拼接必然漏（旧实现只给了「没搜到歌」两支，漏了最高频的 AI 网络错与 45 秒超时那一支）。
+   * R67 补了第二半：数字光说「内存里有几首」不够，带搜索词时屏上可能一行都没有，那句「12 首还在」
+   * 就成了与画面相反的话 —— 正是上面那句理由想防的东西。所以有搜索词且它确实筛掉了行时，尾巴同时
+   * 报屏上看得见的行数并说清另外那些去哪了。可见行数走投影层同一个 `applyView`（与载荷里的
+   * `totals.shown` 同源），不在这里另写一套「匹配」逻辑；无筛选时文案与旧版逐字相同。
    */
-  const keepHint = (): string =>
-    candidates.length ? '（上一份 ' + candidates.length + ' 首还在）' : '';
+  const keepHint = (): string => {
+    const total = candidates.length;
+    if (!total) return '';
+    const head = '（上一份 ' + total + ' 首还在';
+    const needle = typeof view.query === 'string' ? view.query.trim() : '';
+    if (!needle) return head + '）';
+    const shown = applyView(rows, view).length;
+    if (shown >= total) return head + '）';
+    return shown
+      ? head + '，这个搜索词下屏上只有 ' + shown + ' 行，清掉搜索词才看得全）'
+      : head + '，都被这个搜索词筛掉了，清掉搜索词就能看到）';
+  };
 
   /**
    * 收藏投影（`{id, on, shown}`）。**刻意不并进 `rows`**：那 13 个键是宿主 `SongRow` 认的列，
@@ -275,15 +347,14 @@ export function createController(ctx: EchoPluginContext): Controller {
 
   /**
    * 顶部那一行的主语（用户 2026-12-25 把副标题固定成「为您推荐「提示词」N首。」）。
-   * 优先用户原话、裁到 16 字（与 `planHead` 的 prompt 片段同一把尺子，页头副标题只有一行）；
-   * 原话是空的退化到 AI 挑的第一位歌手，两者都拿不出就不带引号 —— 宁可少个定语，
-   * 也不能渲染出「为您推荐「」12首。」那种空壳。
+   * 优先用户原话，原话是空的退化到 AI 挑的第一位歌手，两者都拿不出就不带引号 —— 宁可少个定语，
+   * 也不能渲染出「为您推荐「」12首。」那种空壳。裁到 16 字这一把尺子按**码点**量，`planHead` 里
+   * 那句 `prompt` 片段现在也是同一把（R67 D-10 把 `text.ts` 那把码点尺接到了所有文本出口，
+   * 此前它是 UTF-16 码元，说法里带表情时失败文案末尾会劈开一个代理对）。
    */
   const picksSubject = (box: AiPlan, prompt: string): string => {
     const raw = (prompt || '').trim() || (box && box.artists ? box.artists[0] || '' : '');
-    // 按码点切，不按 UTF-16 码元：`slice(0, 16)` 会从代理对中间劈开，副标题末尾留一个孤立高代理，
-    // QML 那边渲染成豆腐块或吞掉后一个字。
-    return Array.from(raw.trim()).slice(0, 16).join('');
+    return clipPoints(raw.trim(), 16);
   };
 
   const picksLine = (subject: string, count: number): string =>
@@ -311,15 +382,14 @@ export function createController(ctx: EchoPluginContext): Controller {
    * 宿主对同文案有合并（`ToastService.cpp:60-79`），连点不刷屏。不做重试与墓碑 —— 见 README 局限 4。
    */
   const cacheWarn = (line: string): void => {
-    if (disposed) return;
-    ctx.toast.warning(line);
+    say('warning', line);
   };
 
   const generate = async (args: Record<string, JsonValue>): Promise<void> => {
     const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
     if (busy) {
       // 静默吞掉的话，用户连点「生成」只能看着转圈。这里只多说话，不加超时看门狗。
-      ctx.toast.info('上一次还在跑，等它出结果。');
+      say('info', '上一次还在跑，等它出结果。');
       return;
     }
     if (!prompt) {
@@ -374,10 +444,11 @@ export function createController(ctx: EchoPluginContext): Controller {
       publish();
       // 一句回执（用户 2026-12-24 要求）：新名单落地必须说清「新推荐了几首」，
       // 因为这一帧之前屏上一直是上一份，用户分不清哪一份是这一轮出来的。
-      ctx.toast.success('已为您新推荐 ' + tracks.length + ' 首歌曲');
+      say('success', '已为您新推荐 ' + tracks.length + ' 首歌曲');
       // 落盘不 await：一次成功的生成不该被 `Busy`（宿主备份快照期）拖住。写不成的代价只是「下次
       // 重启恢复不了这一份」——这件事用户在这一刻看不见，所以补一声，而不是只留一行日志。
-      // `buildCacheBox` 回 null 是「没有一行干净的可存」，那不是失败，不该对用户说话。
+      // `buildCacheBox` 回 null 有两种：没有一行干净的可存、裁到一行仍超预算。两者都不对用户出声
+      // （前者本来就不是失败，后者在 `cache.ts` 里留了 `console.warn`），界面这一帧仍然照常落地。
       const box = buildCacheBox({
         prompt: prompt,
         plan: next,
@@ -386,7 +457,8 @@ export function createController(ctx: EchoPluginContext): Controller {
       });
       if (box)
         void writeCache(ctx, box).then((stored) => {
-          if (!stored) cacheWarn('这一份没存进磁盘，重启后恢复不了它。');
+          if (stored) storedRounds += 1;
+          else cacheWarn('这一份没存进磁盘，重启后恢复不了它。');
         });
       // 心形得有账本才敢画：单子一成就把「我喜欢的音乐」读回来（整表上限与宿主同一条 50 页 × 300）。
       // 不 await —— 一次生成不该被收藏表的往返挡住。`publish` 挂两处：`onPage` 让在途命中的行逐页亮
@@ -417,7 +489,7 @@ export function createController(ctx: EchoPluginContext): Controller {
    */
   const play = async (index: number): Promise<{ ok: boolean; error: string; code: string }> => {
     if (!tracks.length) {
-      ctx.toast.danger('歌单是空的，先生成一份。');
+      say('danger', '歌单是空的，先生成一份。');
       return { ok: false, error: '歌单是空的，先生成一份。', code: '' };
     }
     // 取号排在 await 之前、空列表那句拒绝之后：播放不作废别的在途轮，它自己只是这一代状态的
@@ -432,7 +504,7 @@ export function createController(ctx: EchoPluginContext): Controller {
     // 发出去的载荷直接带洞。末尾那道闸（:377 之后）兜不住这件事，它在写数组与发载荷的后面。
     if (candidates[index]) {
       const item = candidates[index];
-      const filled = await fillSongId(ctx, item);
+      const filled = await fillOnce(item);
       if (run !== epoch) return { ok: false, error: '这一轮已经作废。', code: '' };
       // 补不到也照常入队：漏号只是那一行可能转圈，拒绝入队则是整单放不出来（见 fillSongId 头注）。
       // 宿主对「与当前在播同键」的行本来就会静默跳过（`PlaybackQueueModel::append`，
@@ -481,11 +553,11 @@ export function createController(ctx: EchoPluginContext): Controller {
     // 守卫顺序、空列表与越界那两句都与 ai.playOne / ai.queue.insert 逐字同形：
     // 同一个状态在三条命令里必须说同一句话（见那两处的注）。
     if (!tracks.length) {
-      ctx.toast.danger('歌单是空的，先生成一份。');
+      say('danger', '歌单是空的，先生成一份。');
       return { ok: false, error: '歌单是空的，先生成一份。' };
     }
     if (index < 0 || index >= tracks.length) {
-      ctx.toast.danger('这一行不在当前歌单里。');
+      say('danger', '这一行不在当前歌单里。');
       return { ok: false, error: '这一行不在当前歌单里。' };
     }
     const item = candidates[index];
@@ -494,12 +566,12 @@ export function createController(ctx: EchoPluginContext): Controller {
     const run = epoch;
     // 没有可用歌曲号的行先补一次（点播那条惰性补号路，只问被点这一行）：评论页把资源号
     // 折成 `toULongLong`，没号就是拿 0 去问（SongDetailContext.cpp:598-602），开出来一页空评论。
-    if (!canOpenComments(item)) await fillSongId(ctx, item);
+    if (!canOpenComments(item)) await fillOnce(item);
     if (run !== epoch) return { ok: false, error: '这一轮已经作废。' };
     if (!canOpenComments(item)) {
       // 补不到就不开：一个能打开的空壳页比一句「开不了」更误导人。
       const text = '这首歌没有可用的歌曲号，开不了评论区。';
-      ctx.toast.danger(text);
+      say('danger', text);
       return { ok: false, error: text };
     }
     return openPage(songCommentsTarget(item));
@@ -520,7 +592,7 @@ export function createController(ctx: EchoPluginContext): Controller {
       return { ok: true, error: '' };
     } catch (error) {
       const text = '打不开宿主页面：' + String((error as Error).message || error);
-      ctx.toast.danger(text);
+      say('danger', text);
       return { ok: false, error: text };
     }
   };
@@ -535,11 +607,11 @@ export function createController(ctx: EchoPluginContext): Controller {
     const index = Number.isFinite(rawIndex) ? Math.round(rawIndex) : -1;
     // 守卫顺序与 ai.playOne / ai.openComments 逐字同形：空列表先于越界，同一个状态三处同一句话。
     if (!tracks.length) {
-      ctx.toast.danger('歌单是空的，先生成一份。');
+      say('danger', '歌单是空的，先生成一份。');
       return { ok: false, error: '歌单是空的，先生成一份。' };
     }
     if (index < 0 || index >= tracks.length) {
-      ctx.toast.danger('这一行不在当前歌单里。');
+      say('danger', '这一行不在当前歌单里。');
       return { ok: false, error: '这一行不在当前歌单里。' };
     }
     const item = candidates[index];
@@ -555,7 +627,7 @@ export function createController(ctx: EchoPluginContext): Controller {
     } catch (error) {
       const text = '收藏没写成：' + String((error as Error)?.message || error || '未知错误');
       if (run !== epoch) return { ok: false, error: '这一轮已经作废。' };
-      ctx.toast.danger(text);
+      say('danger', text);
       // 这一趟可能顺带把收藏表读完了（未就绪时先补读），失败也要把那一帧发出去。
       publish();
       return { ok: false, error: text, favorite: favoriteOn(favorites, item) };
@@ -563,10 +635,10 @@ export function createController(ctx: EchoPluginContext): Controller {
     if (run !== epoch) return { ok: false, error: '这一轮已经作废。' };
     // `ok` 与 `error` 同时为非空是有意形状（206「已经在收藏夹里了」、以及「它已经不在收藏夹里了」）：
     // 那两件事成功了但仍要说明，所以按 ok 分声部，而不是按 error 一律弹红。
-    if (result.error) (result.ok ? ctx.toast.info : ctx.toast.danger)(result.error);
+    if (result.error) say(result.ok ? 'info' : 'danger', result.error);
     // 成功必须出声：这条写路绕开了 `ctx.favorites`（那面只能向宿主上报状态、没有写口），
     // 宿主自然也不会替我们弹回执。
-    else ctx.toast.success(result.favorite ? '已加入收藏' : '已取消收藏');
+    else say('success', result.favorite ? '已加入收藏' : '已取消收藏');
     // 一帧都要发：这一次往返可能顺带读完了整张收藏表（未就绪时 `toggleFavorite` 会先补读），
     // 别行的心形也在这一刻同时成立。
     publish();
@@ -575,7 +647,10 @@ export function createController(ctx: EchoPluginContext): Controller {
 
   const controller: Controller = {
     activate(): void {
-      // 被回收过的 controller 若再次激活（宿主重复 activate），闸门要抬回去，否则页面永远收不到帧。
+      // 抬回闸门。覆盖面要说准：`activate(ctx)` 只在该 ctx 没见过时才新建 controller（见模块级
+      // `ACTIVATED`），新对象的 `disposed` 本来就是 false，而回收过的 ctx 会从表里摘掉、下次走
+      // 全新一份 —— 所以这一句今天只对「同一个 controller 被手工 activate 两次」生效，那是测试
+      // 与排障钩子会做的事。别把它读成「重复装载的兜底」：防重复装载的是那张表，不是这个布尔。
       disposed = false;
       ctx.ui.registerPage('picks', 'qml/PicksPage.qml');
       ctx.ui.registerSidebarItem('picks', {
@@ -604,6 +679,9 @@ export function createController(ctx: EchoPluginContext): Controller {
       ctx.onDispose(() => {
         disposed = true;
         watchdog.stop();
+        // 撤销登记必须和抬闸在同一钩子里：少了这一句，宿主若回收后又在同一个 ctx 上重新装载，
+        // `activate` 会走进「复用现有状态机」那一支直接返回 —— 页面从此再也注册不上。
+        ACTIVATED.delete(ctx);
       });
       for (const id of COMMANDS) {
         ctx.registerCommand(id, (args: Record<string, JsonValue>) =>
@@ -636,14 +714,14 @@ export function createController(ctx: EchoPluginContext): Controller {
         // 时点行内播放命中的是「这一行不在当前歌单里。」，和 playAll / queue.insert 的空列表句
         // 分叉成两句 —— 同一个状态在三条命令里必须说同一句话。
         if (!tracks.length) {
-          ctx.toast.danger('歌单是空的，先生成一份。');
+          say('danger', '歌单是空的，先生成一份。');
           return { ok: false, error: '歌单是空的，先生成一份。', code: '' };
         }
         // 越界不夹到 0（与下面 ai.queue.insert 的越界分支同一条原则）：夹了就把
         // 「播这一首」变成「播第一首」。页面完全不读命令返回值，所以静默拒绝等于按钮看着坏了 ——
         // 回失败的同时补一句 toast，两条命令对同一种失败给同一种反馈。
         if (index < 0 || index >= tracks.length) {
-          ctx.toast.danger('这一行不在当前歌单里。');
+          say('danger', '这一行不在当前歌单里。');
           return { ok: false, error: '这一行不在当前歌单里。', code: '' };
         }
         return play(index);
@@ -653,7 +731,7 @@ export function createController(ctx: EchoPluginContext): Controller {
         // 守卫顺序有讲究：空列表要早于 queueLive 判定，否则清空后点行内按钮会走到 append，
         // 拿到一句语义不明的「Queue does not exist」，而不是「歌单是空的」。
         if (!tracks.length) {
-          ctx.toast.danger('歌单是空的，先生成一份。');
+          say('danger', '歌单是空的，先生成一份。');
           return { ok: false, error: '歌单是空的，先生成一份。', code: '' };
         }
         // 越界只回一句、不夹到 0：夹了会把「插这一首」变成「插另一首」，比不响应更糟。
@@ -662,7 +740,7 @@ export function createController(ctx: EchoPluginContext): Controller {
         const rawIndex = typeof args.index === 'number' ? args.index : NaN;
         const raw = Number.isFinite(rawIndex) ? Math.round(rawIndex) : -1;
         if (raw < 0 || raw >= tracks.length) {
-          ctx.toast.danger('这一行不在当前歌单里。');
+          say('danger', '这一行不在当前歌单里。');
           return { ok: false, error: '这一行不在当前歌单里。', code: '' };
         }
         if (!queueLive) {
@@ -699,7 +777,7 @@ export function createController(ctx: EchoPluginContext): Controller {
             } else {
               // 不自动重试：一次点击的自动重试会和同时在途的换单/生成交织出更难解释的状态，
               // 用户再点一次的成本更低。
-              ctx.toast.danger('插入失败：' + result.error);
+              say('danger', '插入失败：' + result.error);
             }
             return { ok: false, error: result.error, code: result.code };
           }
@@ -718,7 +796,7 @@ export function createController(ctx: EchoPluginContext): Controller {
         const route = typeof args.name === 'string' ? args.name : '';
         if (!isDetailRoute(route)) {
           const text = 'AI 推歌只跳歌手页和专辑页。';
-          ctx.toast.danger(text);
+          say('danger', text);
           return { ok: false, error: text };
         }
         // 必须是裸数字串：目标页自己 `toULongLong` 判零（ArtistDetailContext.cpp:391-394、
@@ -728,7 +806,7 @@ export function createController(ctx: EchoPluginContext): Controller {
         if (!isUsableSongId(id)) {
           const text =
             route === 'album-detail' ? '这首歌没有可用的专辑号。' : '这首歌没有可用的歌手号。';
-          ctx.toast.danger(text);
+          say('danger', text);
           return { ok: false, error: text };
         }
         return openPage({ name: route, resourceId: id });
@@ -853,9 +931,14 @@ export function createController(ctx: EchoPluginContext): Controller {
       // 所以写在前、删在后一定按发出顺序落定，不会出现「清完又被迟到的旧名单复活」。
       // 串行只管顺序、不管删除有没有发生：备份快照期宿主在入队**之前**就同步判 `Busy`
       // （`EchoPluginIo.cpp:116-117`，`shutdown` 那句「serial barrier follows every queued database
-      // write」（:200）说的不是这条）。所以这一支失败必须出声 —— 不出声就是一次没被告知的删除失败。
+      // write」（:200）说的不是这条）。所以这一支失败要出声 —— 不出声就是一次没被告知的删除失败。
+      // 唯一的例外（R67 D-08）：回执落地之前又有一份写成，磁盘上此刻是新那份，那句「重启后还会
+      // 回来」就是假话 —— 取号排在发删除之前，比对排在回执落地时，两者之间只有「有没有写成过」算数。
+      const stored = storedRounds;
       void clearCache(ctx).then((gone) => {
-        if (!gone) cacheWarn('磁盘上那份名单没删掉，重启后还会回来，稍后再点一次清空。');
+        if (!gone && stored === storedRounds) {
+          cacheWarn('磁盘上那份名单没删掉，重启后还会回来，稍后再点一次清空。');
+        }
       });
       publish();
     },
@@ -912,9 +995,17 @@ export function createController(ctx: EchoPluginContext): Controller {
 }
 
 export async function activate(ctx: EchoPluginContext): Promise<void> {
+  // 同一个 ctx 上第二次 activate：复用已经装着的那份状态机，整套注册与装载一律不重跑。
+  // 理由见 `ACTIVATED` 头注 —— 新建第二份会把已恢复的名单刷成一帧空表。
+  if (ACTIVATED.get(ctx)) {
+    console.warn('ai-picks: 同一个上下文被重复装载，已复用现有状态机');
+    return;
+  }
   const controller = createController(ctx);
-  // 先注册再回填设置；不把 controller 挂到模块顶层 —— QuickJS 会缓存 ES module 的顶层状态，
-  // 重复激活会拿到上一世代的上下文（docs/sdk.md）。
+  ACTIVATED.set(ctx, controller);
+  // 先注册再回填设置；不把 controller 存成模块级单例 —— QuickJS 会缓存 ES module 的顶层状态，
+  // 一个裸变量会把上一世代的上下文带进下一次装载（docs/sdk.md）。上面那张表按 ctx 取、回收即删，
+  // 带不过来。
   controller.activate();
   // 旧队列修复（R57）：不 await，装载不该被一次网络往返挡住，何况此刻页面可能还没打开。
   // 它自己吞掉所有失败（`repair.ts`），这里的 catch 只兜「promise 万一红了别静默」这一种。

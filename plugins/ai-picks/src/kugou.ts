@@ -11,6 +11,7 @@ import {
   SONG_HIT_MIN,
 } from './picker.ts';
 import { isUsableSongId } from './queue.ts';
+import { clipPoints } from './text.ts';
 
 export interface CollectOptions {
   concurrency: number;
@@ -56,10 +57,9 @@ export function itemsOf(payload: unknown): JsonValue[] {
   return Array.isArray(page.items) ? page.items : [];
 }
 
-export const clampText = (value: JsonValue | undefined, max: number): string => {
-  const raw = typeof value === 'string' ? value.trim() : '';
-  return raw.length > max ? raw.slice(0, max) : raw;
-};
+/** 酷狗回包里字符串的统一钳制：先 trim 再按码点截。尺子本身在 `text.ts`，为什么不按 UTF-16 码元切见那里的理由。 */
+export const clampText = (value: JsonValue | undefined, max: number): string =>
+  clipPoints(typeof value === 'string' ? value.trim() : '', max);
 
 export function toCandidate(row: JsonValue, artistHint: string): Candidate | null {
   const box = asRecord(row);

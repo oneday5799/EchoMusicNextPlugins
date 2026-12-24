@@ -1,5 +1,6 @@
 import type { JsonValue } from 'echo:plugin-sdk';
 import type { Candidate } from './picker.ts';
+import { clipPoints } from './text.ts';
 
 export interface ViewQuery {
   tab: 'songs' | 'artists';
@@ -43,11 +44,10 @@ export interface SongRow {
   artistCover: string;
 }
 
-/** 文本钳制：与 `kugou.ts` 的 `clampText` 同口径 —— 先 trim 再截，纯空白落成空串（即「无专辑」）。 */
-const cut = (value: string, max: number): string => {
-  const text = typeof value === 'string' ? value.trim() : '';
-  return text.length > max ? text.slice(0, max) : text;
-};
+/** 文本钳制：先 trim 再截，纯空白落成空串（即「无专辑」）。与 `kugou.ts` 的 `clampText` 同口径，
+ *  截那一刀共用 `text.ts` 的码点尺，行内标题压到上界时不会把表情劈成半个。 */
+const cut = (value: string, max: number): string =>
+  clipPoints(typeof value === 'string' ? value.trim() : '', max);
 
 /** 行内时长：不折算小时，与宿主歌曲列表的 `m:ss` 同口径。 */
 export function durationText(ms: number): string {
@@ -159,8 +159,9 @@ export function projectRows(candidates: Candidate[]): SongRow[] {
     const item = candidates[i] || ({} as Candidate);
     // hash 必须钳到 64 再小写，与 queue.ts 的 toQueueTrack（clip(hash, 64).toLowerCase()）严格同形：
     // Task 6「定位当前播放行」拿队列 id 与 row.resourceId 比对，截断口径分叉会让超长 hash 永远对不上。
+    // 两边吃的都是 `text.ts` 那把码点尺（R67 D-10），不是各自一份 `slice` —— 否则「同形」只在 BMP 成立。
     const rawHash = typeof item.hash === 'string' ? item.hash : '';
-    const hash = (rawHash.length > 64 ? rawHash.slice(0, 64) : rawHash).toLowerCase();
+    const hash = clipPoints(rawHash, 64).toLowerCase();
     const artist = typeof item.artist === 'string' ? item.artist : '';
     rows.push({
       index: i,

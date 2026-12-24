@@ -105,6 +105,24 @@ const opFail = (message) => ({
   errorCode: 'busy',
 });
 
+/**
+ * 源文本闸共用的剥注释（R67 I-5）：先整段删块注释，再删以 `//` 开头的整行。
+ * 本文件那两条「读 `.ts` 原文」的断言原先直接对全文跑正则，而 `.ts` 里注释密集，
+ * 注释里的例句能顶包真代码 —— 假红（拿注释的字面串去比对常量）与假绿（注释恰好抄了旧常量、
+ * 真常量已被改动）两个方向都成立。口径与 `tests/ai-picks-qml.test.mjs` 的 `codeOf` 一致，
+ * 但**不跨文件共享**：那个文件是 QML 套件的私有工具，两份测试各自独立可跑，抄两行比建
+ * `tests/helpers/` 新出口便宜（那边只放宿主桩，不放这类断言工具）。
+ * 行尾注释（`foo: 1, // 说明`）照旧不剥：那行有代码，剥掉就把代码一起削了。`.ts` 里没有
+ * 「代码行尾挂注释」的前提棘轮，所以残余风险是注释字面串仍可能在**行内**顶包 —— 这一点
+ * 由下面两条用例各自要求「全文恰好一处命中」封住：注释里多抄一份就从 1 变 2，当场红。
+ */
+const codeOf = (source) =>
+  source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('//'))
+    .join('\n');
+
 test('chatEndpoint accepts https and loopback only', () => {
   assert.equal(
     chatEndpoint('https://api.openai.com/v1/'),
@@ -596,17 +614,26 @@ test('SEPARATOR and normalizeKey stay in lockstep on every separator character',
  * 照样全绿。所以再加一条源文本断言 —— 这两份字符类现在逐字节相同，那就让「不同」当场红，
  * 不必把实现合并成 `new RegExp` 共享字符串（控制者拒绝 S-6 原方案的理由见台账 Ruling 55）。
  * 它同时兜住「有人把字符类拆成多行」这种让棘轮失效的形态：抓不到字面串就直接报找不到。
+ * R67 I-5 收紧了两处口径。① 读的是 `codeOf` 剥注释后的代码：`picker.ts` 有十几段块注释，
+ * 讲解「两个字符类为什么必须一致」时随手就会抄一份 `.replace(/[…]/g, '')` 当例句，
+ * 而 `source.match` 取全文第一个命中 —— 注释顶包时这条断言比对的已经是两份字面串而不是实现。
+ * ② 命中数必须恰好为 1：多命中说明有人新写了一处同形状的字面串（真常量被复制走了），
+ * 此时比第一处没有意义。另注一处**刻意的**不同：`:42` 的 `SEPARATOR` 带 `+`（切词要一次吃多个
+ * 分隔符），`:52` 的 strip 不带（逐个删空即可），捕获组只取方括号内部所以量词差不影响本条。
  */
 test('the two separator character classes in picker.ts are the same literal', async () => {
-  const source = await readFile(
-    new URL('../plugins/ai-picks/src/picker.ts', import.meta.url),
-    'utf8',
+  const source = codeOf(
+    await readFile(new URL('../plugins/ai-picks/src/picker.ts', import.meta.url), 'utf8'),
   );
-  const separator = source.match(/const SEPARATOR = \/(\[[^\n]*\])\+\//);
-  const stripper = source.match(/\.replace\(\/(\[[^\n]*\])\/g, ''\)/);
-  assert.ok(separator, 'SEPARATOR literal not found on one line in picker.ts');
-  assert.ok(stripper, 'normalizeKey strip literal not found on one line in picker.ts');
-  assert.equal(separator[1], stripper[1]);
+  const separator = [...source.matchAll(/const SEPARATOR = \/(\[[^\n]*\])\+\//g)];
+  const stripper = [...source.matchAll(/\.replace\(\/(\[[^\n]*\])\/g, ''\)/g)];
+  assert.equal(separator.length, 1, 'SEPARATOR literal must appear exactly once in picker.ts code');
+  assert.equal(
+    stripper.length,
+    1,
+    'normalizeKey strip literal must appear exactly once in picker.ts code',
+  );
+  assert.equal(separator[0][1], stripper[0][1]);
 });
 
 test('bestArtistMatch prefers exact, then containment, then null', () => {
@@ -955,6 +982,7 @@ test('requestPlan surfaces parser failure as bad-plan', async () => {
 });
 
 import {
+  clampText,
   collectCandidates,
   resolvePlanCandidates,
   toCandidate,
@@ -2246,7 +2274,13 @@ test('mergeView honours an explicit tab and only keeps the current one when abse
   assert.equal(DEFAULT_VIEW.query, '', 'mergeView 不许把入参就地改脏');
 });
 
-import { enqueue, insertInto, queueTitleFor, toQueueTrack } from '../plugins/ai-picks/src/queue.ts';
+import {
+  enqueue,
+  insertInto,
+  isUsableSongId,
+  queueTitleFor,
+  toQueueTrack,
+} from '../plugins/ai-picks/src/queue.ts';
 
 const HEX = /^[a-fA-F0-9]{32}$/;
 const FIELDS = [
@@ -2790,13 +2824,29 @@ test('enqueue refuses an empty track list without touching the host', async () =
   assert.equal(state.calls.length, 0);
   // 复审建议 3：S-9 把两处文案合成同一句，可这句在真实调用链上永远够不着（`entry.ts:354-357` 先拦），
   // 于是"统一"本身没有牙 —— 分叉只能靠人眼发现。直接对两份源码断言同一句字面串都在。
+  // R67 M-6 把它从「两条 includes」换成双向计数：`includes` 只判「这串出现过」，所以两条假绿成立 ——
+  // 把 queue.ts 那处搬进注释（原文没剥注释时照样 includes 到）、或把 entry.ts 改成同形异串（少一个
+  // 句号再拼出来）都仍绿，而屏上同一件事已经出现两种说法。现在要求：剥注释后两份代码里所有含
+  // 「歌单是空的」的字符串字面量**收成同一个值**，且两边各至少一处。
   const [queueSrc, entrySrc] = await Promise.all([
     readFile(new URL('../plugins/ai-picks/src/queue.ts', import.meta.url), 'utf8'),
     readFile(new URL('../plugins/ai-picks/src/entry.ts', import.meta.url), 'utf8'),
   ]);
-  const copy = "'歌单是空的，先生成一份。'";
-  assert.ok(queueSrc.includes(copy), 'queue.ts empty-list copy drifted from entry.ts');
-  assert.ok(entrySrc.includes(copy), 'entry.ts intercept copy drifted from queue.ts');
+  const collect = (source) =>
+    [
+      ...source.matchAll(
+        /'([^']*歌单是空的[^']*)'|"([^"]*歌单是空的[^"]*)"|`([^`]*歌单是空的[^`]*)`/g,
+      ),
+    ].map((hit) => (hit[1] === undefined ? (hit[2] === undefined ? hit[3] : hit[2]) : hit[1]));
+  const queueCopy = collect(codeOf(queueSrc));
+  const entryCopy = collect(codeOf(entrySrc));
+  assert.ok(queueCopy.length >= 1, 'queue.ts 的代码里已经没有这句空歌单文案（搬进注释等于没这句）');
+  assert.ok(entryCopy.length >= 1, 'entry.ts 的代码里已经没有这句空歌单文案');
+  assert.deepEqual(
+    [...new Set(queueCopy.concat(entryCopy))],
+    ['歌单是空的，先生成一份。'],
+    '空歌单这句在两份源码里分叉了：同一件事会对用户说出两种话',
+  );
 });
 
 test('enqueue clips the title to the host limit and repairs an out-of-range start', async () => {
@@ -2954,6 +3004,8 @@ function fullHost(script) {
     // 三种存储操作按发出时刻混记一条流水，专门用来钉「写在删之前」这类顺序契约。
     ioLog: [],
     heldWrites: [],
+    // 停在未决态的删除（清空）往返，形状与用途见 removeValue 里的 removeHold 分支。
+    heldRemoves: [],
     heldAppends: [],
     heldReplaces: [],
     heldKugou: [],
@@ -2968,6 +3020,9 @@ function fullHost(script) {
     playerBox: Object.assign({ loading: false, hash: '', songId: '1' }, conf.player || {}),
     toasts: [],
     commands: {},
+    // 命令注册的**次数**流水（`commands` 那张表只看得到最后一次）。R67 A-9 要钉的是
+    // 「同一个 ctx 上重复装载不该把十条命令再注册一遍」，只有按次记账才数得出来。
+    commandRegs: [],
     ui: {},
     sidebar: null,
     page: null,
@@ -3045,6 +3100,35 @@ function fullHost(script) {
         state.ioRemoves.push(key);
         state.ioLog.push('remove:' + key);
         if (conf.removeFail) return failOp(conf.removeFail);
+        // removeHold：把删除停在未决态，由用例 settle(成功?) 放行。R67 D-08 要钉的正是这条时序：
+        // 「删除的回执」晚于「下一份写成」落地时，那句『重启后还会回来』就成了假话。
+        if (conf.removeHold) {
+          const listeners = [];
+          const op = {
+            state: 1,
+            result: undefined,
+            completed: {
+              connect: (fn) => listeners.push(fn),
+              disconnect: (fn) => {
+                const at = listeners.indexOf(fn);
+                if (at >= 0) listeners.splice(at, 1);
+              },
+            },
+            settle: (gone) => {
+              if (gone === false) {
+                op.state = 3;
+                op.errorMessage = 'Busy';
+                op.errorCode = 'Busy';
+              } else {
+                op.state = 2;
+                op.result = true;
+              }
+              listeners.slice().forEach((fn) => fn());
+            },
+          };
+          state.heldRemoves.push(op);
+          return op;
+        }
         return opOk(true);
       },
     },
@@ -3220,6 +3304,7 @@ function fullHost(script) {
       state: {},
     },
     registerCommand: (id, callback) => {
+      state.commandRegs.push(id);
       state.commands[id] = callback;
       return { dispose() {} };
     },
@@ -3432,6 +3517,41 @@ test('activate registers the page, the sidebar entry and the command set', async
   // phase/hasKey 的取值本身由下面的 backfill 用例负责，别在这里当第二个副本养着。
   assert.ok(state.ui && Object.keys(state.ui).length > 0, 'activate must publish an initial frame');
   assert.equal(state.ui.apiKey, undefined);
+});
+
+test('a repeat activate on the same context does not fork the controller', async () => {
+  // R67 A-9：过去每次 `activate(ctx)` 都新建一份 controller。宿主今天给的是新 ctx，所以看不出问题；
+  // 一旦它改成复用上下文，第二份**空**状态就会：把已铺上屏的名单刷成一帧空表（两份各自 publish
+  // 同一个 ui.state）、再注册一遍命令、再连一遍播放信号、再起一条同名 `WATCH_ID` 定时器，
+  // 并把收藏索引与旧队列修复的单飞各分成两份。现在按 ctx 登记，重复装载复用那一份。
+  const state = fullHost({
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
+    kugou: beyondKugou,
+  });
+  await activate(state.ctx);
+  await state.commands['ai.generate']({ prompt: '来点粤语摇滚' });
+  await drainMicrotasks();
+  assert.equal(state.ui.count, 2, '前置：名单已经铺上屏');
+  const regs = state.commandRegs.length;
+  const connects = state.signals.loadingChanged.listeners.length;
+  assert.ok(regs && connects, '前置：命令与信号确实注册过');
+  await activate(state.ctx);
+  await drainMicrotasks();
+  assert.equal(state.commandRegs.length, regs, '重复装载不该把命令再注册一遍');
+  assert.equal(
+    state.signals.loadingChanged.listeners.length,
+    connects,
+    '重复装载不该把看门狗的耳朵再连一遍（两遍就是同一句卡壳提示弹两次）',
+  );
+  assert.equal(state.ui.count, 2, '另一份空状态不该把名单刷成一帧空表');
+  // 反向对照：回收之后的再来一次是**真**重新装载，登记必须随 onDispose 摘掉、命令必须重新注册，
+  // 否则宿主停用再启用插件时页面再也起不来。
+  state.disposeHooks.splice(0).forEach((fn) => fn());
+  assert.deepEqual(state.signals.loadingChanged.listeners, [], '前置：回收把耳朵摘干净了');
+  await activate(state.ctx);
+  assert.equal(state.commandRegs.length, regs * 2, '回收之后重新装载必须重新注册一遍');
+  assert.equal(state.signals.loadingChanged.listeners.length, connects, '信号也要重新连上');
 });
 
 test('activate backfills persisted settings without publishing the key', async () => {
@@ -4388,6 +4508,48 @@ test('a purge the host refuses with Busy is announced instead of swallowed', asy
   );
 });
 
+test('a purge whose reply lands after a newer copy does not cry wolf', async () => {
+  // R67 D-08：备份快照期那次删除停在未决态时，用户完全可以又生成出一份并写成盘 —— 磁盘上此刻是
+  // 新那份，旧名单既没留下也不会「重启后回来」，迟到的警告说的是一件不会发生的事。
+  // 误报的失败与静默的失败一样伤信任，所以这句要看「这期间有没有写成过」。
+  const box = {
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
+    kugou: beyondKugou,
+    removeHold: true,
+  };
+  const state = fullHost(box);
+  await state.ready();
+  await state.commands['ai.reset']({});
+  assert.equal(state.heldRemoves.length, 1, '前置：那次删除还停在未决态');
+  await state.commands['ai.generate']({ prompt: '换点别的听' });
+  await drainMicrotasks();
+  assert.equal(
+    state.ioWrites.filter((entry) => entry.key === CACHE_KEY).length,
+    2,
+    '前置：清空之后又写成了一份',
+  );
+  const noise = state.toasts.filter((t) => t[0] === 'warning').length;
+  state.heldRemoves[0].settle(false);
+  await drainMicrotasks();
+  assert.equal(
+    state.toasts.filter((t) => t[0] === 'warning').length,
+    noise,
+    '磁盘上已是新那份，不该再说「重启后还会回来」',
+  );
+  // 反向对照（同一夹具）：期间一份都没写成时，那句警告照旧得出声 —— 这条闸不是「干脆别说」。
+  const plain = fullHost(box);
+  await plain.ready();
+  await plain.commands['ai.reset']({});
+  plain.heldRemoves[0].settle(false);
+  await drainMicrotasks();
+  assert.equal(
+    plain.toasts.filter((t) => t[0] === 'warning' && /没删掉/.test(t[1])).length,
+    1,
+    '没有更新的副本落地时，删除失败仍然必须告知',
+  );
+});
+
 test('a cache write the host refuses is announced without wrecking the successful round', async () => {
   // 与上一条同一条判据的另一端：这一份没存下，用户此刻看不见，重启才发现是空的。
   const state = fullHost({ settings: KEYED, ai: AI3, kugou: beyondKugou, writeFail: 'Busy' });
@@ -4468,6 +4630,76 @@ test('the utf8 ruler counts what the host measures', () => {
   assert.equal(utf8Length('\ud800'), 4, '孤立代理顶格按 4 计 —— 预算只许高估不许低估');
 });
 
+test('the utf8 ruler errs on the host side of the line', async () => {
+  // R67 D-12：`utf8Length` 是手写计数，宿主量的是 `{"value": <内层>}` 紧凑序列化之后的字节
+  // （`EchoPluginIo.cpp:126-129`）。方向只许一边偏：我们估多了只是提前裁一行，估少了才会让宿主
+  // 先判 `InvalidArgument`，而那次失败在界面上只有 `cacheWarn` 一句，看不出是尺寸问题。
+  const samples = [
+    '',
+    'a',
+    '粤语摇滚',
+    'café',
+    '😀'.repeat(9),
+    '\u0000\u0001\u200b\u200b',
+    'quote " backslash \\ newline \n tab \t',
+    '\ud800',
+    '\udc00',
+    '混合 😀 文本 \u0000 与 \ud800 残缺',
+  ];
+  for (const text of samples) {
+    const line = JSON.stringify({ t: text });
+    assert.equal(
+      utf8Length(line),
+      Buffer.byteLength(line, 'utf8'),
+      '合法串（含控制字符与转义）必须与 Node 的字节数逐字节相等：' + JSON.stringify(text),
+    );
+  }
+  // 唯一故意偏差那一支（见 `utf8Length` 头注）：孤立**高**代理我们顶格记 4，Node 转码成 3 字节的替换
+  // 字符。方向只许是这样 —— 而且这条差只在残缺码位被原样送出去时才存在：`JSON.stringify` 自 ES2019
+  // 起把它转义成 `\udXXX` 六个 ASCII 字符，那时两把尺又逐字节相等（上面那圈就钉住了这个）。
+  // 第三例是 R67 D-12 抓到的那支：`utf8Length` 原先无条件吃掉代理位后的那一个单元，孤立高代理后面
+  // 接一个三字节汉字就记 4、宿主是 6 —— 唯一的「低估」形状，改完它必须仍然只许往大里记。
+  for (const text of [
+    '\ud800',
+    '混合 😀 文本 \u0000 与 \ud800 残缺',
+    '\ud800粤语\udfff',
+    '\ud83d',
+    'a\ud800b',
+  ]) {
+    assert.ok(
+      utf8Length(text) >= Buffer.byteLength(text, 'utf8'),
+      '含孤立代理时只许往大里记（相等也只发生在 ASCII 邻位）：' + JSON.stringify(text),
+    );
+  }
+  assert.ok(
+    utf8Length('\ud800粤') > Buffer.byteLength('\ud800粤', 'utf8'),
+    '孤立高代理后接汉字必须多记 —— 少记那一格就是宿主先判 InvalidArgument 那一格',
+  );
+  // 外层包装那一截：宿主量的比这里多一层 `{"value": …}`，用例把它算出来，别让人以为两把尺等价。
+  const box = buildCacheBox({
+    prompt: '来点粤语摇滚 😀',
+    plan: { artists: ['Beyond'], songs: [], lang: '粤语' },
+    candidates: [pick(), pick({ hash: hex32('a2'), title: '光辉岁月 \ud800' })],
+    savedAt: 1700000000000,
+  });
+  const inner = utf8Length(JSON.stringify(box));
+  const outer = Buffer.byteLength(JSON.stringify({ value: box }), 'utf8');
+  assert.ok(outer > inner, '宿主量的那一份一定比内层大（多的是包装，不是同一个数）');
+  assert.ok(outer - inner < 64, '包装差只有十几个字节，被预算余量整个吸收');
+  // 预算与宿主上界的关系写死在用例里：谁把 `CACHE_BYTES` 抬到贴近 1 MiB，这里先红。
+  const src = await readFile(new URL('../plugins/ai-picks/src/cache.ts', import.meta.url), 'utf8');
+  const budget = Number(/const CACHE_BYTES = (\d+) \* 1024/.exec(src)[1]);
+  assert.ok(
+    budget + 64 * 1024 < 1024 * 1024,
+    '抬预算前先确认余量还吸收得起 Qt 的转义宽度差 —— 宿主是「>1 MiB 直接拒」',
+  );
+  assert.match(
+    src,
+    /Qt 的 JSON writer[\s\S]{0,220}逐字比对/,
+    '「两把尺不是同一把」这句话必须留在 `CACHE_BYTES` 旁边，删掉它就等于把这条已知偏差藏了',
+  );
+});
+
 test('the storage helpers swallow every failure the host can hand back', async () => {
   // 三条路各自吞错（读→当没缓存、写→下次再写、删→重启后可能复活），装载与生成都不许被
   // 一次 `Busy` 或 IO 抖动带下水。这里钉函数自己的契约，不靠 entry.ts 外层那圈 catch。
@@ -4501,8 +4733,21 @@ test('an oversized cache box loses tail rows instead of giving up the whole list
     durationMs: 200000,
     language: '粤语',
   }));
-  const box = buildCacheBox({ prompt: '来点粤语摇滚', plan: CACHE_BOX.plan, candidates: rows });
+  const seen = [];
+  const original = console.warn;
+  console.warn = (...args) => seen.push(args.join(' '));
+  let box;
+  try {
+    box = buildCacheBox({ prompt: '来点粤语摇滚', plan: CACHE_BOX.plan, candidates: rows });
+  } finally {
+    console.warn = original;
+  }
   const kept = box.rows;
+  assert.equal(
+    seen.filter((line) => line.indexOf('缓存超出预算') !== -1).length,
+    1,
+    '悄悄少两首比少两首更糟：日志里必须有一句说得清丢了几行',
+  );
   assert.ok(kept.length < 100, '这份载荷必须真的超预算，否则这条用例什么都没钉');
   assert.ok(kept.length > 1, '超预算是裁到能用，不是整包放弃');
   assert.equal(
@@ -4526,10 +4771,12 @@ test('a cache box with nothing usable left in it is not written at all', () => {
   );
 });
 
-test('a box that cannot fit even one row is not written at all', () => {
-  // `artistRefs` 只裁每条的字段宽、不裁条数（cache.ts:100-106），所以一个畸形行就能自己撑破预算：
-  // 尾丢循环退到 1 行仍超 → 整包不写。这条守卫此前零覆盖（复审 D-I2 实测：短路成永不 return null
-  // 也全绿），而 README 局限 4 已经拿「一份都装不下就不写」给用户做过解释。
+test('one row cannot outgrow the budget because artist refs are clamped by count', () => {
+  // 归一化里只有 `artistRefs` 按「条数」钳（cache.ts 的 STORE_ARTISTS），其余维度按串长钳。
+  // 少了这一刀，一个畸形行就能自己决定体积（每项名字 512 + 号 64），尾丢循环退到 1 行仍超预算
+  // → 整包不写。复审 D-I2 实测过：那条守卫当时短路成永不 return null 也全绿（零覆盖）。
+  // 现在按构造走不到那一步，所以钉的是「钳住之后这份能落盘、且落在预算内」—— 它同时是
+  // README 局限 4 那句「一份都装不下就不写」的边界证明：合法与手工改形的输入都撑不到那一步。
   const bloated = {
     ...CACHE_BOX.rows[0],
     artistRefs: Array.from({ length: 20000 }, (unused, i) => ({
@@ -4542,7 +4789,18 @@ test('a box that cannot fit even one row is not written at all', () => {
     plan: CACHE_BOX.plan,
     candidates: [bloated],
   });
-  assert.equal(box, null, '装不下就整包不写，别把必然被判 InvalidArgument 的巨包递给宿主');
+  assert.ok(box, '被钳住的畸形行装得下，不该整包放弃');
+  assert.equal(
+    box.rows[0].artistRefs.length,
+    16,
+    '一行最多留 16 位歌手（保留头部，与芯片取前几颗同向）',
+  );
+  assert.equal(
+    box.rows[0].artistRefs[0].name,
+    '歌手'.repeat(10) + 0,
+    '钳的是尾巴不是头：第一位歌手必须还是原来那位',
+  );
+  assert.ok(utf8Length(JSON.stringify(box)) <= 768 * 1024, '钳完必须真的在预算内');
 });
 
 test('a song-only plan titles the queue from the prompt', async () => {
@@ -5344,6 +5602,42 @@ test('an AI-side failure still tells the user the old batch is on screen', async
   assert.match(state.ui.errorText, /上一份 2 首还在/, '最高频的那类失败也得说旧名单还在');
   assert.equal(state.ui.statusText, before, '顶部那行说的还是屏上这一份，不是问候语');
   assert.equal(state.ui.count, 2, '旧名单没被一次失败的请求顶掉（R62 裁定①）');
+});
+
+test('a failure under an active search speaks with the rows on screen', async () => {
+  // R67 A-13：尾巴原先只数内存里那份（`candidates.length`），带搜索词时屏上可能是 0 行 ——
+  // 「上一份 2 首还在」旁边空无一物，正是这句话本来想防的「以为整页空了」。
+  // 现在两件事都说：份数留着（它没撒谎，清掉搜索词就在），同时报屏上真正看得见的行数。
+  // 判据与载荷里的 `totals.shown` 同源（都走投影层 `applyView`），不是在装配层另写一套匹配。
+  const box = {
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
+    kugou: beyondKugou,
+  };
+  const state = fullHost(box);
+  await state.ready();
+  assert.equal(state.ui.totals.shown, 2, '前置：还没筛，屏上两行');
+  await state.commands['ai.view']({ query: '查无此词' });
+  assert.equal(state.ui.totals.shown, 0, '前置：搜索词把两行都筛掉了');
+  box.netFail = 'socket closed';
+  await state.commands['ai.generate']({ prompt: '换点别的听' });
+  assert.match(state.ui.errorText, /上一份 2 首还在/, '份数仍然要说，那是清掉搜索词之后的事实');
+  assert.match(state.ui.errorText, /都被这个搜索词筛掉了/, '但得先解释屏上为什么一行都没有');
+  // 部分命中那一支：报的是看得见的行数，不是「全在」。
+  await state.commands['ai.view']({ query: '光辉' });
+  assert.equal(state.ui.totals.shown, 1, '前置：这一词只剩一行可见');
+  await state.commands['ai.config.save']({ model: '' });
+  assert.match(
+    state.ui.errorText,
+    /屏上只有 1 行/,
+    '半筛状态要说清可见那一行，别让人以为两首都在屏上',
+  );
+  assert.doesNotMatch(state.ui.errorText, /都被这个搜索词筛掉了/);
+  // 反向对照：无筛选时文案与旧版逐字相同（同 `an AI-side failure still tells…` 那条），
+  // 这条尾巴不是「凡是失败就多两句」。
+  await state.commands['ai.view']({ query: '' });
+  await state.commands['ai.config.save']({ model: '' });
+  assert.equal(state.ui.errorText.indexOf('（上一份 2 首还在）') >= 0, true, '没筛就不该多嘴');
 });
 
 test('the clipped subject never splits an emoji in half', async () => {
@@ -6326,6 +6620,51 @@ test('a row that recovers inside the window is disarmed, not toasted', async () 
   assert.equal(state.toasts.filter((t) => t[0] === 'danger').length, 0);
 });
 
+test('two clicks on the same missing-id row ask Kugou once, then ask again next time', async () => {
+  // R67 D-09：`play` 没有单飞闸，两条惰性补号路（点播 / 开评论区）也各发各的，于是连点同一行
+  // 会按点击次数重复往返 —— 白跑的那几趟正顶在用户等的毫秒上。现在复用「在途」那一趟。
+  // 刻意只复用在途的，不做会话级负缓存：本插件最常见的翻身路径正是「生成那轮酷狗没启动 →
+  // 用户随后启动酷狗 → 再点播放」，把「问过且没有」记成永久答案会让那一行永远只会转圈。
+  let hold = false;
+  const state = stuckHost({
+    kugou: (method, args) =>
+      hold && method === 'songPrivileges' ? { __hold: true } : beyondKugou(method, args),
+  });
+  await state.ready();
+  hold = true;
+  const row = state.ui.rows[0];
+  const hash = row.resourceId.slice('kugou:'.length);
+  const asked = () => state.kugouCalls.filter((entry) => entry.method === 'songPrivileges').length;
+  const before = asked();
+  const first = state.commands['ai.playOne']({ index: row.index });
+  await drainMicrotasks();
+  assert.equal(state.heldKugou.length, 1, '前置：第一次点击的那趟补号停在未决态');
+  const heldAt = state.heldKugou.length;
+  const second = state.commands['ai.playOne']({ index: row.index });
+  await drainMicrotasks();
+  assert.equal(state.heldKugou.length, heldAt, '同一行第二次点击不许再起一趟往返');
+  assert.equal(asked(), before + 1, '两次点击合起来只问酷狗一趟');
+  // 空答案：这一行补不到号（真机上就是酷狗没启动）。两个调用方都要拿到「没号」这个结果。
+  state.heldKugou[0].settle([]);
+  const [one, two] = await Promise.all([first, second]);
+  assert.equal(one.ok, true, '补不到号也照常入队，这是既有语义');
+  assert.equal(two.ok, true);
+  const trackOf = (call) => call.tracks.find((track) => track.hash === hash);
+  assert.equal(trackOf(state.calls[0]).songId, undefined, '没补到号就不该凭空写一个');
+  assert.equal(trackOf(state.calls[1]).songId, undefined);
+  assert.equal(state.calls.length, 2, '去重的是补号往返，不是入队本身（两次点击各自起播）');
+  // 反向对照（这条闸的牙）：号补不到之后，下一次点击必须重新问一遍。
+  const third = state.commands['ai.playOne']({ index: row.index });
+  await drainMicrotasks();
+  assert.equal(state.heldKugou.length, 2, '没有负缓存：第三次点击是一趟新往返');
+  assert.equal(asked(), before + 2);
+  // 翻身路径走到底：这一趟问到了号（用户启动酷狗之后的那次点击），载荷就得带上它。
+  state.heldKugou[1].settle([{ hash: hash, song_id: '32042818' }]);
+  const three = await third;
+  assert.equal(three.ok, true);
+  assert.equal(trackOf(state.calls[2]).songId, '32042818', '迟到的那一趟补到的号要写进这次入队');
+});
+
 test('a row that carried a songId arms nothing even if the host reads back zero', async () => {
   const state = stuckHost({
     kugou: (method, args) => {
@@ -6914,6 +7253,52 @@ test('songCommentsTarget drops ids that are not decimal instead of passing them 
   );
 });
 
+test('no text exit splits a surrogate pair at its own budget', async () => {
+  // R67 D-10：这五把尺子以前各切各的 UTF-16 码元（`queue.ts` clip / `view.ts` cut 与那把 hash /
+  // `kugou.ts` clampText / `detail.ts` clip / `entry.ts` 的 16 字主语），表情或生僻扩展汉字正好
+  // 压在上界时会留下孤立高位代理：界面末尾一个豆腐块，`detail.ts` 那条还会把残缺码位原样送进宿主
+  // 路由，收藏那条路送进用户真实收藏夹。现在都吃 `text.ts` 那一把码点尺。
+  // 逐出口钉两件事：结尾不是孤立高代理；BMP 串的截断结果与旧尺子逐字相同（口径只多了「不许劈半」）。
+  const orphan = /[\uD800-\uDBFF]$/;
+  const astralTitle = queueTitleFor(
+    { artists: ['a'.repeat(30) + '😀'.repeat(6)], songs: [], lang: '' },
+    '',
+  );
+  assert.equal(Array.from(astralTitle).length, 40, '队列标题仍然只留 40 个字符');
+  assert.ok(!orphan.test(astralTitle), '队列标题不许以孤立高位代理收尾');
+  assert.equal(astralTitle, 'AI · ' + 'a'.repeat(30) + '😀'.repeat(5));
+  // 旧尺子在同样输入下的输出（当场算一遍做对照，不是抄来的断言）：劈开的就是最后那颗表情。
+  assert.ok(orphan.test(('AI · ' + 'a'.repeat(30) + '😀'.repeat(6)).slice(0, 40)));
+  const row = projectRows([cand({ title: 'b'.repeat(159) + '😀😀' })])[0];
+  assert.equal(Array.from(row.title).length, 160, '行内标题仍按 160 个字符收');
+  assert.ok(!orphan.test(row.title), '行内标题不许以孤立高位代理收尾');
+  assert.equal(clampText('x'.repeat(20) + '😀', 21), 'x'.repeat(20) + '😀');
+  assert.ok(orphan.test(('x'.repeat(20) + '😀').slice(0, 21)), '对照：旧尺子在这一刀上会劈开');
+  const target = songCommentsTarget({ songId: '72771', title: 'd'.repeat(4095) + '😀😀' });
+  assert.ok(!orphan.test(target.query.title), '发给宿主路由的 title 不许带残缺码位');
+  assert.equal(Array.from(target.query.title).length, 4096, '宿主那把 4096 的上界没挪');
+  // 反向对照：纯 BMP（ASCII 与汉字，码元数等于码点数）时结果与旧尺子逐字相同 —— 这条闸没换算法。
+  assert.equal(projectRows([cand({ title: '中'.repeat(200) })])[0].title, '中'.repeat(160));
+  assert.equal(clampText('啊'.repeat(70), 64), '啊'.repeat(64));
+  assert.equal(
+    queueTitleFor({ artists: ['国'.repeat(50)], songs: [], lang: '' }, ''),
+    'AI · ' + '国'.repeat(35),
+  );
+  // 本来就残缺的串我们不替它修（那是另一件事），只保证不再由裁剪**造**出残缺。
+  assert.equal(clampText('x'.repeat(20) + '\uD83D', 21), 'x'.repeat(20) + '\uD83D');
+  // 源头闸：五处出口现在必须真的走同一把尺，谁退回各自的 `slice(0, max)` 就在这里失败。
+  const rulers = ['queue.ts', 'view.ts', 'kugou.ts', 'detail.ts', 'entry.ts'];
+  const srcs = await Promise.all(
+    rulers.map((name) =>
+      readFile(new URL('../plugins/ai-picks/src/' + name, import.meta.url), 'utf8'),
+    ),
+  );
+  srcs.forEach((text, i) => {
+    assert.match(text, /clipPoints/, rulers[i] + ' 没接上共用的码点尺');
+    assert.doesNotMatch(text, /\.slice\(0, max\)/, rulers[i] + ' 还在按 UTF-16 码元切');
+  });
+});
+
 test('canOpenComments refuses the ids the comments page turns into 0', () => {
   for (const songId of ['', '0', '000', hex32('a3'), '1'.repeat(20), undefined, null]) {
     assert.equal(
@@ -7113,6 +7498,22 @@ test('likedPlaylistId only trusts playlists the host itself would accept', () =>
     '9',
     '账号号两端留白不影响比对（宿主给的是 QString::number，我们只 trim 自己这份）',
   );
+});
+
+test('the favourite gate is ours, not the host INT64 ceiling', () => {
+  // R67 D-04：`isUsableSongId` 证的是宿主**队列**那把 `toULongLong`（上界 ULLONG_MAX），
+  // 而收藏侧借它筛要发给酷狗业务接口的号，那里宿主走 `Arguments::number`
+  // （`EchoPluginBusiness_p.h:45-58`）—— 除「≤19 位纯数字」外还多一条 `n > INT64_MAX` 才判死。
+  // 于是 19 位且大于 INT64 的号过得了我们、过不了宿主。这条分叉是**已知且刻意保留**的：
+  // 把它折进闸里会把那句「收藏没写成：InvalidArgument」换成「这首歌没有可用的歌曲号」，
+  // 那是改可见结果。本用例钉住现状，免得将来有人以为 `canFavorite` 是宿主等价闸，
+  // 顺手把宿主失败那条分支（`entry.ts` 的 flipFavorite 回执）当成不可达代码删掉。
+  const huge = '9999999999999999999'; // 19 位，大于 INT64_MAX = 9223372036854775807
+  assert.equal(isUsableSongId(huge), true, '前置：插件闸只看位数与十进制');
+  assert.equal(canFavorite(pick({ songId: huge })), '', '已知边界：这把闸不替宿主判 INT64');
+  // 队列侧等价的那一半也钉住：20 位是那边真会拒的形状，两侧同口径省略。
+  assert.equal(isUsableSongId(huge + '9'), false, '20 位一律判死，两侧同口径');
+  assert.equal(canFavorite(pick({ songId: huge + '9' })), '这首歌没有可用的歌曲号，收藏不了。');
 });
 
 test('canFavorite refuses exactly the three things the host cannot write', () => {
@@ -7449,6 +7850,45 @@ test('ai.toggleFavorite writes the liked row and takes it back out', async () =>
   );
   assert.deepEqual(state.toasts, [['success', '已取消收藏']]);
   assert.deepEqual(state.ui.favorites[0], { id: 'kugou:' + hex32('a1'), on: false, shown: true });
+});
+
+test('every kugou business call carries exactly the keys the host reads', async () => {
+  // R67 D-05：宿主 `Arguments::done()`（`EchoPluginBusiness_p.h:149-155`）对**任何没被读过的入参键**
+  // 置 valid=false —— 多发一键与少发一键都是整笔 InvalidArgument，而且「多了一个键」在 tsc 里是
+  // 合法对象字面量、在按值断言的用例里也常常看不见。这里把七条出参的**键集合**逐个钉成闭集：
+  // 改调用点（加键、改名、换分页参数）必然先在这里红，逼改动去对一次宿主源码而不是靠运气。
+  const state = await readyHost({ lists: [likedList()] });
+  await state.commands['ai.toggleFavorite']({ index: 0 });
+  await state.commands['ai.toggleFavorite']({ index: 0 });
+  const shapes = {};
+  for (const call of state.kugouCalls) {
+    const keys = Object.keys(call.args).sort().join(',');
+    if (shapes[call.method] && shapes[call.method] !== keys)
+      assert.fail(
+        call.method + ' 在同一次装载里发出了两种键集合：' + shapes[call.method] + ' / ' + keys,
+      );
+    shapes[call.method] = keys;
+  }
+  assert.deepEqual(
+    shapes,
+    {
+      search: 'keyword,kind,page,pageSize',
+      artistSongs: 'artistId,page,pageSize,sort',
+      songPrivileges: 'resources',
+      userPlaylists: 'page,pageSize',
+      cloudPlaylistTracks: 'id,page,pageSize',
+      addPlaylistTracks: 'id,tracks',
+      removePlaylistTracks: 'files,id',
+    },
+    '少一种方法 = 那条路断了，多一个键 = 宿主整笔判死，两种都要在这里失败',
+  );
+  // 嵌进去的那两层同样有必填形状：`resources[]` 只带 hash，`tracks[]` 是宿主四键一字不差。
+  const priv = state.kugouCalls.find((call) => call.method === 'songPrivileges');
+  assert.ok(priv.args.resources.length > 0, '前置：这一轮确实问过 privilege');
+  for (const entry of priv.args.resources)
+    assert.deepEqual(Object.keys(entry), ['hash'], 'privilege 的每一项只发 hash');
+  const add = state.kugouCalls.find((call) => call.method === 'addPlaylistTracks');
+  assert.deepEqual(Object.keys(add.args.tracks[0]).sort(), ['albumId', 'hash', 'songId', 'title']);
 });
 
 test('a duplicate add is a success that explains itself, not a failure', async () => {
@@ -7980,15 +8420,43 @@ test('a write that lands mid-scan survives the closing prune', async () => {
 });
 
 test('a write landing after disposal leaves the page alone', async () => {
-  // 回收之后 `publish` 第一句就该回：宿主那侧页面可能已经拆了，整包 setState 只会白跑一趟
-  // 1 MiB 预算，甚至把载荷推给一个正在销毁的 QML 根。
+  // 回收之后 `publish` 与 `say` 第一句都该回：宿主那侧页面可能已经拆了，整包 setState 只会白跑一趟
+  // 1 MiB 预算，甚至把载荷推给一个正在销毁的 QML 根；那句「已加入收藏」更是对一件看不见的事发声。
   const state = await readyHost({ lists: [likedList()], holdAdd: true });
   const pending = state.commands['ai.toggleFavorite']({ index: 0 });
   const frame = state.ui;
+  const noise = state.toasts.length;
   state.disposeHooks.forEach((fn) => fn());
   state.heldKugou[0].settle({ outcomes: [{ resource_code: 1, file_id: '9100' }] });
   await pending;
   assert.equal(state.ui, frame, '插件已经回收，回包之后不该再发一整包 setState');
+  assert.equal(state.toasts.length, noise, '回收之后的回包连一声都不许发');
+});
+
+test('a generation landing after disposal neither paints nor speaks', async () => {
+  // R67 A-2：`disposed` 原先只挡 `publish` 与 `cacheWarn`，六处排在 await 之后的 `ctx.toast.*`
+  // 只有 epoch 守卫 —— 而回收钩子里没有 bump epoch（onDispose 只做两件事）。
+  // 这一条走最高频的那一支：AI 预算内停用/卸载插件，在途生成随后成功落地。
+  // 只挂起补语种那一趟，好让这一轮仍然能干净地跑到 ready（同 `a cache read released mid-generation`）。
+  const state = fullHost({
+    settings: KEYED,
+    ai: AI3,
+    kugou: (method, args) =>
+      method === 'songPrivileges' ? { __hold: true } : beyondKugou(method, args),
+  });
+  const controller = createController(state.ctx);
+  controller.activate();
+  controller.applySettings(KEYED);
+  const pending = controller.handle('ai.generate', { prompt: '来点粤语摇滚' });
+  await drainMicrotasks();
+  assert.ok(state.heldKugou.length, '前置：这一轮卡在补语种那一趟上');
+  const noise = state.toasts.length;
+  const frame = state.ui;
+  state.disposeHooks.forEach((fn) => fn());
+  await releaseHeldKugou(state, []);
+  await pending;
+  assert.equal(state.toasts.length, noise, '回收之后落地的生成不许弹那句成功回执');
+  assert.equal(state.ui, frame, '回收之后落地的生成也不许重发整包状态');
 });
 
 test('a heart lit by a page that arrived mid-scan is clickable before the scan ends', async () => {

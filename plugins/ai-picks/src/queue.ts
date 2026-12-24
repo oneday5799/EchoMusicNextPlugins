@@ -6,6 +6,7 @@ import {
 } from 'echo:plugin-sdk';
 import type { AiPlan } from './ai.ts';
 import type { Candidate } from './picker.ts';
+import { clipPoints } from './text.ts';
 
 /** 宿主要求队列 id 匹配 ^[a-zA-Z0-9_.-]{1,128}$；实际 key 是 plugin/ai-picks/temp。
  * 两种形状各有归属：replace 用本常量（短 id），append 用 `queueKeyFor(ctx)`（全键），换着用宿主直接拒。 */
@@ -18,10 +19,8 @@ export function queueKeyFor(ctx: EchoPluginContext): string {
 }
 const MAX_TITLE = 40;
 
-const clip = (value: string | undefined, max: number): string => {
-  const raw = typeof value === 'string' ? value : '';
-  return raw.length > max ? raw.slice(0, max) : raw;
-};
+/** 队列侧的文本钳制：按码点裁（理由见 `text.ts`）。与 `view.ts`/`kugou.ts` 那两把不同，这里不 trim。 */
+const clip = (value: string | undefined, max: number): string => clipPoints(value, max);
 
 export function queueTitleFor(plan: AiPlan, fallback: string): string {
   const artists = (plan && plan.artists ? plan.artists : []).slice(0, 2).join(' / ');
@@ -56,6 +55,17 @@ const ALL_ZERO = /^0+$/;
  * 全零单独排除：`'0'` 是十进制串，宿主 `parse` 收得下，但 `toULongLong()` 之后就是 0，
  * `stableKey()` 照旧走 `unmatched:` 分支 —— 写它和不写完全等价，还会挡住 privilege 侧真正可用的号。
  * 专辑号没这个负担（宿主只用它显示，不参与身份键），仍走裸 `DECIMAL_ID`。
+ *
+ * **它不是宿主等价闸，两条消费路的尺子不一样**（R66 审查 D-04）：上面论证的是队列侧
+ * `EchoPluginPlaylist.cpp` 的 `toULongLong`，上界 ULLONG_MAX；而 `favorite.ts` 借这把闸筛要发给
+ * **酷狗业务接口**的号（`usableId` / `canFavorite` / `trackInput`），那条路宿主走
+ * `Arguments::number`（`EchoPluginBusiness_p.h:45-58`），除了「≤19 位、纯数字」还多一条
+ * `n > INT64_MAX` 就判死。于是 19 位且落在 `(9223372036854775807, 9999999999999999999]` 的号
+ * 过得了我们、过不了宿主，表现是整笔 `addPlaylistTracks` 被 `InvalidArgument` 拒掉。
+ * 不在这把闸里排除它是有意的：排除了会把那句「收藏没写成：InvalidArgument」换成「这首歌没有
+ * 可用的歌曲号」，那是改可见结果（现役 MixSongID 只有 8 位，见上面 R55 那段）。留一条用例
+ * （`tests/ai-picks.test.mjs`）钉住这个已知边界，别让人以为 `canFavorite` 挡住了宿主会拒的号
+ * 就顺手删掉宿主失败那一条分支。
  */
 export const isUsableSongId = (value: string | undefined): boolean =>
   DECIMAL_ID.test(value || '') && !ALL_ZERO.test(value || '');

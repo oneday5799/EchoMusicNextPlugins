@@ -1,6 +1,7 @@
 import type { HostRoute } from 'echo:plugin-sdk';
 import type { Candidate } from './picker.ts';
 import { isUsableSongId } from './queue.ts';
+import { clipPoints } from './text.ts';
 
 /**
  * 本插件认的两种页。宿主的路由名白名单还含 `song-detail` / `mv-detail` 等
@@ -31,10 +32,9 @@ const COMMENT_TAB = 'song';
  */
 const MAX_VALUE = 4096;
 
-const clip = (value: string | undefined, max: number): string => {
-  const raw = typeof value === 'string' ? value : '';
-  return raw.length > max ? raw.slice(0, max) : raw;
-};
+/** 与 `queue.ts` 的 `clip` 同一把码点尺（理由见 `text.ts`）：这里的值会原样进宿主路由的 query，
+ *  劈开的代理对等于把残缺码位送到宿主页面上去显示。 */
+const clip = (value: string | undefined, max: number): string => clipPoints(value, max);
 
 /** 空值不进键：宿主 `hydrate` 对缺键与空串同判（`SongDetailContext.cpp:126-136`），少一键也省载荷。 */
 function put(query: Record<string, string>, key: string, value: string): void {

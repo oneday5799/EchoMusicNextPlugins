@@ -162,7 +162,7 @@ EchoPluginPage {
         root.run("ai.openDetail", { name: route, resourceId: id });
     }
 
-    /** 只挑「点得动」的那颗芯片，判据照宿主 EchoArtistLinks.qml:39-41 的 navigable，
+    /** 只挑「点得动」的那颗芯片，判据照宿主 Controls/EchoArtistLinks.qml:39-41 的 navigable，
      *  否则菜单会摆出一条只会回「这首歌没有可用的歌手号」的项。 */
     function firstArtistId(links) {
         for (let i = 0; i < (links || []).length; i += 1) {
@@ -378,11 +378,12 @@ EchoPluginPage {
                     }
                     // 无 key 时的「去设置」直接打开本插件的设置弹层：走 ui.showDialog 而不是宿主的
                     // navigation 路由 —— 弹层用主窗共享层（docs/sdk.md:191），不需要 windows/navigation
-                    // 授权，也不离开当前页。路径口径与失败回声都只在 openSettings() 里写一份，
-                    // 那套宿主契约的完整出处见 README 局限 16。
+                    // 授权，也不离开当前页。路径口径与失败回声都只在 openSettings() 里写一份，那套宿主契约的完整出处见 README 局限 16。
+                    // 两颗都按「隐藏即禁用」配对：Button 默认 activeFocusOnPress，而 visible: false 不交出 activeFocus（README 局限 27）。
                     EchoSoftButton {
                         Layout.alignment: Qt.AlignHCenter
                         visible: !root.canGenerate
+                        enabled: !root.canGenerate
                         text: "去设置"
                         glyph: "settings"
                         onClicked: root.openSettings()
@@ -395,7 +396,7 @@ EchoPluginPage {
                         visible: root.hasError
                         text: "重新生成"
                         accent: true
-                        enabled: !root.thinking && root.canGenerate
+                        enabled: root.hasError && !root.thinking && root.canGenerate
                         onClicked: root.generate()
                     }
                 }
@@ -460,6 +461,8 @@ EchoPluginPage {
                 onActivateRequested: id => root.playRow(id)
                 onMoreRequested: (id, sceneX, sceneY) => root.showSongMenu(row, sceneX, sceneY)
                 onCommentsRequested: id => root.openComments(id)
+                // MV 不属本插件能力（SDK 无 openMv 面），接住宿主那颗钮只为它哪天可见了不静默。
+                onMvRequested: () => root.plugin.toast.info("这里只有推荐名单，没有 MV 入口。")
                 onFavoriteRequested: id => root.toggleFavorite(id)
                 onAlbumRequested: id => root.openDetail("album-detail", id)
                 onArtistRequested: id => root.openDetail("artist-detail", id)
@@ -631,7 +634,7 @@ EchoPluginPage {
                             // 今天对本页是**能命中**的，所以左内边距也照宿主收一寸。
                             display: detailHeader.pinnedActions || detailHeader.compactExpandedActions ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
                             // 图标态宽度 = glyph 槽 16（EchoButtonContent.qml:26）+ 左右内边距（右距镜像
-                            // 左距，EchoSoftButton.qml:35），默认档 12 出 40，比「定位」的 36 宽 4 px。
+                            // 左距，Controls/EchoSoftButton.qml:41），默认档 12 出 40，比「定位」的 36 宽 4 px。
                             leftPadding: detailHeader.tightActions
                                 ? 5
                                 : display === AbstractButton.IconOnly
@@ -825,7 +828,7 @@ EchoPluginPage {
             text: songMenu.favorite ? "取消收藏" : "收藏到「我喜欢的音乐」"
             onTriggered: root.toggleFavorite(songMenu.songId)
         }
-        // 两条跳转按「有没有号」置灰。歌手那颗取 EchoArtistLinks.qml:39-41 的 navigable 里的号判据，
+        // 两条跳转按「有没有号」置灰。歌手那颗取 Controls/EchoArtistLinks.qml:39-41 的 navigable 里的号判据，
         // 宿主那条还看歌手名——这一行没有行内名可判，补上只会把有号没名的路堵死；专辑只看有没有号，
         // 行内那颗还要求有专辑文案。共同点是菜单里不会出现点了只回一句拒绝的项。
         EchoMenuEntry {

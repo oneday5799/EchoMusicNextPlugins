@@ -155,8 +155,9 @@ export function validateSettings(value: AiSettings): string {
  *
  * `apiKey` 的口径与 base/model 不同，这是有意的，别当不一致抹平：Key 不回显，密码框里的空与空格在
  * 界面上是同一个「我没输入」，静默清空等于一次误触丢密钥，所以 null / 纯空白都算没提供；base 与
- * model 原样回显在框里，空字段就是用户主动清空了必填项，所以算填坏。显式提交空串 `''` 仍是清除
- * 已存 Key 的唯一途径。
+ * model 原样回显在框里，空字段就是用户主动清空了必填项，所以算填坏。显式提交空串 `''` 能清掉已存
+ * 的 Key，但**设置页永远发不出这一笔**（那边的 trim 门只在非空时才带上这个字段），所以界面上没有
+ * 清除入口；另一条会让 Key 没掉的路是卸载时勾「同时删除插件私有数据」。
  */
 export function rawInputProblem(raw: JsonValue | undefined): string {
   const box =
