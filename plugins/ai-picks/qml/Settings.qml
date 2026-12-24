@@ -25,15 +25,13 @@ ColumnLayout {
             modelField.text = state.model || "";
         if (countField.text.length === 0)
             countField.text = String(state.size || 30);
-        langSwitch.checked = state.filterLanguage !== false;
     }
 
     function save() {
         var args = {
             apiBase: baseField.text,
             model: modelField.text,
-            size: Number(countField.text),
-            filterLanguage: langSwitch.checked
+            size: Number(countField.text)
         };
         // 已存的 key 不回显，留空或只打空格都不改；显式清除请走卸载。
         if (keyField.text.trim().length > 0)
@@ -109,32 +107,18 @@ ColumnLayout {
             }
         }
 
-        RowLayout {
+        ColumnLayout {
             Layout.topMargin: 4
-            spacing: 16
+            spacing: 3
 
-            ColumnLayout {
-                spacing: 3
-                Text {
-                    text: "取歌数量"
-                    font: Theme.font(11, Theme.semiboldWeight)
-                }
-                EchoTextField {
-                    id: countField
-                    Layout.preferredWidth: 72
-                    validator: IntValidator { bottom: 1; top: 100 }
-                }
+            Text {
+                text: "取歌数量"
+                font: Theme.font(11, Theme.semiboldWeight)
             }
-
-            RowLayout {
-                spacing: 8
-                EchoSwitch {
-                    id: langSwitch
-                }
-                Text {
-                    text: "只保留指定语种"
-                    font: Theme.font(12, Theme.regularWeight)
-                }
+            EchoTextField {
+                id: countField
+                Layout.preferredWidth: 72
+                validator: IntValidator { bottom: 1; top: 100 }
             }
         }
     }

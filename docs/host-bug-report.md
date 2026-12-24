@@ -12,14 +12,21 @@
 
 排查「点击添加文件夹后设置页显示 0 个文件夹、能扫描到歌曲、重启后全部消失」这一现象过程中，确认了三个宿主侧行为缺陷与一个插件生态约定问题：
 
-| 编号 | 问题                                                                                   | 严重度                          | 状态                             |
-| ---- | -------------------------------------------------------------------------------------- | ------------------------------- | -------------------------------- |
-| H1   | io 服务跨 FFI 交付的 JSON 数组丢失 `Array` 原型（JS 与 QML 双方向）                    | **高（数据类 API 全面受影响）** | 插件侧已兜底，建议宿主根修       |
-| H2   | 插件激活期 `io.readValue` / 授权账本首次读取存在“瞬态为空”窗口                         | 中                              | 插件侧已自愈，建议宿主根修       |
-| H3   | QML `plugin.executeCommand` 按命令名全局路由，跨插件同名命令互相抢答且**无任何告警**   | 高（静默数据错接）              | 插件改名回避，建议宿主加冲突检测 |
-| H4   | 队列曲目 `cover` 超过 16384 字符时整体拒收，错误信息不指明字段                         | 中                              | 插件侧已钳制，建议宿主改进       |
-| H5   | 队列入库重写 `sourceId`（追加 `<插件id>/` 前缀）后 resolver match 静默失配，无任何告警 | 中                              | 插件侧已兼容，建议宿主统一约定   |
-| E1   | 插件生态层面 `settings.get` 等通用命令名的使用约定缺失                                 | 低                              | 文档/命名约定即可                |
+| 编号 | 问题                                                                                   | 严重度                           | 状态                             |
+| ---- | -------------------------------------------------------------------------------------- | -------------------------------- | -------------------------------- |
+| H1   | io 服务跨 FFI 交付的 JSON 数组丢失 `Array` 原型（JS 与 QML 双方向）                    | **高（数据类 API 全面受影响）**  | 插件侧已兜底，建议宿主根修       |
+| H2   | 插件激活期 `io.readValue` / 授权账本首次读取存在“瞬态为空”窗口                         | 中                               | 插件侧已自愈，建议宿主根修       |
+| H3   | QML `plugin.executeCommand` 按命令名全局路由，跨插件同名命令互相抢答且**无任何告警**   | 高（静默数据错接）               | 插件改名回避，建议宿主加冲突检测 |
+| H4   | 队列曲目 `cover` 超过 16384 字符时整体拒收，错误信息不指明字段                         | 中                               | 插件侧已钳制，建议宿主改进       |
+| H5   | 队列入库重写 `sourceId`（追加 `<插件id>/` 前缀）后 resolver match 静默失配，无任何告警 | 中                               | 插件侧已兼容，建议宿主统一约定   |
+| H6   | 插件队列曲目缺 `songId` 时，解析成功的播放地址被 stableKey 守卫静默丢弃 → 无限转圈     | **高（起播链路，且完全无日志）** | 插件侧已补发，建议宿主根修       |
+| H7   | 插件路由白名单缺 `song-comments`，评论页只能从 `song-detail` 侧门进                    | 低（有侧门可用，但语义分叉）     | 插件侧已规避，建议宿主补白名单   |
+| H8   | 宿主歌曲行的收藏动作没有可见性旋钮，插件也没有按行的收藏写口                           | 低（能绕，只能表达成「点不动」） | 插件侧已复刻链路，建议宿主给旋钮 |
+
+> H1–H5 与 E1 来自 2026-11-06 的 local-music 排查。**H6 是 2026-12-24 由 `ai-picks` 真机验收新增**，
+> 与前面几条不同源（起播身份键，不是数据形状），只在同一份登记里顺延编号。
+> **H7 同日同插件新增**，性质是「能力缺口」而非缺陷：宿主自己的评论路由是好的，只是没放进插件可见的那份名单。
+> **H8 也是同日同插件新增**（`ai-picks` 行内收藏），同样是「能力缺口」：宿主那一格心形没有可见性旋钮，插件也没有按行写收藏的口。
 
 ---
 
@@ -219,6 +226,136 @@ track.catalogMetadata["plugin_source"] =
 
 ---
 
+## H6 插件队列曲目缺 `songId` 时，解析到的播放地址被 stableKey 守卫静默丢弃
+
+> 登记于 2026-12-24，来源是 `ai-picks 1.0.0` 的真机验收：点生成出来的歌**一直转圈**，封面与歌词却都拿到了。
+
+### 现象
+
+- 插件队列（`playlist.replace` 写入的 `hash` 型曲目）里点任何一首都不起播，播放态永久停在 loading；无错误提示、无 toast、无失败日志。
+- 同一首曲目的封面与歌词正常显示——那不是巧合：`PlaybackService::resolve()`（`services/playback/PlaybackService.cpp:1204-1208`）的注释就写着「unmatched uploads keep songId 0」，并在 `m_track.songId == 0` 时**提前**发歌词请求。歌词/封面走的是另一条链，不受下面那道 stableKey 守卫影响，唯独地址交付被丢。
+- 插件队列的宿主自己曲库/云盘/本地曲目播放都正常，问题只在**插件提交的载荷**上。
+- 卡住之后没有任何自动退出（`m_loading` 的全部 11 个写入点里没有定时器/看门狗，超时只 `cancel()` 在飞请求、不改状态），但也不是绝对不可恢复：`setStartIndex`（:1008）与 `refreshCurrentSource`（:1720）都不守 `m_loading`，用户再点一次别的行、或改一次音质/音效（`refreshForQuality` :1666 / `refreshForEffect` :1680）都会起新一轮解析从而脱困；`onSourceFailed` :2061 里「云直链过期」那一支是唯一会自动重试的路径。单点当前这一首则永远转圈。
+
+### 证据（宿主日志按 category 分段统计）
+
+| category                | 事件                                                                     | 含义                      |
+| ----------------------- | ------------------------------------------------------------------------ | ------------------------- |
+| `echo.playback.source`  | `resolve_started` 28 / `source_ready` 28                                 | 解析侧**每次都成功**      |
+| `echo.playback.startup` | `source_started` 12 / `source_ready` 10 / `url_started` 10 / `retired` 1 | 有 2 次起播在交付环节消失 |
+
+- gen 23：`source_started` 16:09:36.979 → 只在 26486ms 后出现 `retired`，服务侧始终没有 `source_ready`。
+- gen 24：`source_started` 16:10:03.494，解析侧 16:10:03.883 就 `source_ready url_count:2`（不到 400ms 拿到两个可用地址），此后应用一直记录到 16:34（约 24 分钟）再无该曲目任何事件。
+- 也就是说：地址在手，交付为 0，且这条静默失败路径没有任何 WARN。
+
+### 根因
+
+`PlaybackTrack::stableKey()`（`services/library/PlaybackTrack.h:56-63`）是宿主判「解析回来的还是不是刚才那首歌」的身份键：
+
+```cpp
+if (!localPath.isEmpty())
+    return localPath;
+if (!songId && !hash.isEmpty())
+    return QStringLiteral("unmatched:") + hash;
+return id + "/" + hash;
+```
+
+链路逐环（均已在 `0.1.17` 源码核对）：
+
+1. 插件载荷不写 `songId` → `EchoPluginPlaylist::parse` 用缺省值 `"0"`（`modules/EchoMusic/PluginSdk/EchoPluginPlaylist.cpp:111-121`）→ 入队曲目 `songId == 0`，出生键形如 `unmatched:<hash>`。
+2. `PlaybackSourceRequest` 复制了这份曲目去取地址；拿到 privilege_lite 后**就地改写自己那份的 songId**：
+   `if (resource.value("song_id").toInteger() > 0) m_track.songId = ...`（`services/playback/PlaybackSourceRequest.cpp:445-446`）。
+3. 改写之后才发信号：`privilegesReady`（:464、:543）与 `resolved`（:434、:641、:949），携带的是**已改写的**曲目。
+4. `PlaybackService` 两个处理器开头都是同一句守卫（`services/playback/PlaybackService.cpp:279`、`:293`）：
+   `if (m_closing || track.stableKey() != m_track.stableKey()) return;`
+   此时 `track` 的键已是 `id/<hash>`，`m_track` 仍是 `unmatched:<hash>` → 两边对不上 → 直接 return。
+   **身份漂移正是发生在被丢弃的这条信号上**，宿主没有任何机制重来一次。
+5. 成功路径里清 `m_loading` 的代码在这个守卫之后（`loadNextUrl()` 于 :357），只有 `failed`（:368）一类分支会清；解析既然成功了就没人清 → 界面永远转圈，也没有看门狗。
+
+为什么只有插件载荷踩中：宿主曲库行的 `id` 本身就是十进制 MixSongID，`t.songId = t.id.toULongLong()`（`services/library/PlaybackTrack.cpp:97-98`，注释写明 “SongSummary.id is MixSongID”）出生即非零，键从头到尾不翻转；云盘走 `startCloud`（不经 privilege_lite）；本地曲目有 `localPath` 且同步就发 resolved。这条「先 unmatched、后翻成 id/hash」的形状只有外部载荷能造出来。
+
+同类残留（同一根因的另一张脸）：`toCatalog()` 不输出 `song_id`，`fromDomain()` 又从 `id` 重算，经这两道投影重建出来的曲目会退回 `songId == 0`。当前插件队列直链不经它们，但任何让播放曲目绕经 catalog 的路径都会重新触发同一个死局。
+
+顺带一问（核到 :445 时撞见的，不是本 bug 的成因）：`PlaybackSourceRequest.cpp:445-446` 取 `song_id` 用的是 `toInteger()`（返回 `int`）再转 `quint64`，而同一个函数里 `album_id` 走的是 `toULongLong()`。MixSongID 涨到 2^32 以上时，这条改写会把高位截断甚至判成 0 之外的小值，等于给曲目挂上一个错误的歌曲号（收藏 `mx:` 键、听歌历史上报都会跟着错）。今天酷狗的量级还够不到，但两边口径不一致看着像手误，建议一并改成 64 位取法。
+
+顺带一提，宿主内部多处把「非零 songId」当成前提，插件队列缺它时这些能力是静默关闭的——这也是建议把 `songId` 写进 SDK 契约的原因：
+
+- `ListeningReporter::observeHistory` / 计时上报都先判 `!songId` 即返回（`services/playback/ListeningReporter.cpp:55-57`、`:84`）→ 插件队列的歌不进退歌历史；
+- `tryMvFallback` 见 `!m_track.songId` 直接给出「缺少歌曲关联 ID，无法查询曲库 MV」（`services/playback/PlaybackService.cpp:2013-2015`）→ MV 音频兜底不可用；
+- `PlaybackQueueModel::replace` 的 `songId == 0` hash 折叠去重、`updateFacts` 的同名回退（`services/playback/PlaybackQueueModel.cpp:255-270`、`:323`）都以「没有歌曲号」为条件；
+- `FavoriteSongIndex::keys()` 会追加 `"mx:" + songId`（`services/library/FavoriteSongIndex.cpp:402-408`）→ 没有歌曲号就连不上收藏匹配。
+
+### 建议修复
+
+1. **让守卫认得「同一首」**：`privilegesReady` / `resolved` 的比对在 `songId` 缺失的一侧退化到 `hash`（或先 `mergeResolvedTrack` 再比键），而不是直接丢弃。
+2. 或者**别在信号之前改写身份**：`PlaybackSourceRequest` 改写 `m_track.songId` 前先快照 stableKey，把「请求侧已采纳新歌曲号」显式告诉 service，让它同步 `m_track`。
+3. **加超时兜底**：`m_loading` 为真且长时间没有任何 engine/failed 事件时，走一次 `source_failed`（带原因）。当前这条路径既无日志又无退出，是「无限转圈」这种最差用户体验的直接来源。
+4. **把 `songId` 写进 SDK 契约**：`playlist.replace/append` 的曲目字段目前 `songId` 可选、缺省 `"0"`，而它同时是播放身份键。要么文档要求外部载荷在带 `hash` 时尽量带真实歌曲号，要么让缺省值不参与 stableKey 判定（见第 1 条）。
+
+### 插件侧临时规避（已实现）
+
+`plugins/ai-picks` 把搜索行自带的 MixSongID 原样发成 `songId`（`src/kugou.ts` 的 `toCandidate` 取 `row.id`，语种补查那轮再用 `privilege_lite.song_id` 补漏），并只在「十进制且非全零」时进键（`src/queue.ts` 的 `isUsableSongId`；写 `'0'` 与不写在宿主侧是同一个 unmatched 分支，省略更诚实）。**补不到歌曲号的行仍然会转圈**——插件层无法穷举，这正是需要宿主根修的理由。同形问题对任何提交 `hash` 型队列曲目的插件都成立，不止 `ai-picks`。
+
+---
+
+## H7 插件路由白名单缺 `song-comments`，评论页只能从 `song-detail` 侧门进
+
+> 登记于 2026-12-24，来源是 `ai-picks 1.0.0` 打通「行内查看评论」时对着宿主源码的逐条核对。
+
+### 现状
+
+- **宿主自己有这条路由**：`modules/EchoMusic/Shell/RouteController.cpp:19` 的在册名单含 `song-comments`，`:48` 给它 `/main/comments/:id`，`:67-68` 单独给它 `tabQueryKeys = {"commentTab"}`；页面也确实注册了（`modules/EchoMusic/Details/DetailsService.cpp:132-139`，与 `song-detail` 共用 `SongDetailPage.qml`）。
+- **宿主自己就是按这个名字跳的**：`ShellController.cpp:301-302` 把 `SongCommands::commentsRequested` 直接接到 `openSongPage(track, "song-comments")`，`:485-488`（播放页那颗「评论」）同一条路。
+- **只有插件侧看不见它**：`EchoPluginNavigation.cpp:12-17` 那份 `routes` 名单里没有 `song-comments`，而 `navigate()` 在 `:50-52` 就按它判 `InvalidArgument / "Unknown host route"`——**闸在授权弹窗之前**（`:73` 才 `authorize`），插件连一次「让宿主自己决定」的机会都没有。`available()`（`:21-32`）逐条过同一份名单，所以 `ctx.ui.navigation.available()` 也永远列不出这个名字。SDK 的 `HostRoute` 联合类型同样没有它（`packages/sdk/index.d.ts:2841-2864`）。
+
+### 影响
+
+插件要开评论区只剩一条侧门：`name: "song-detail"` 配 `query.type ≠ "music"`（`SongDetailContext.cpp:568-572` 的 `commentsPage()` 与 `SongDetailPage.qml:14-15` 都认这个条件）。侧门今天确实能开，代价是同一件事出现两套并行语义——宿主用**路由名**，插件用 **query 值**：
+
+- 宿主哪天收紧 `type` 的判定（比如只认 `music` 与缺省），插件的评论入口会**静默退化成信息页**，用户看到的是「点了评论开了详情」，比报错更难查。
+- `song-comments` 独有的 `commentTab` 页签记忆（`RouteController.cpp:67-68`）走侧门拿不到：从评论页返回再进去，宿主记得的页签状态不覆盖这条路。
+- 每个想做这件事的插件都要各自复刻一遍 `openSongPage` 的九个 query 键（`ShellController.cpp:498-519`），复刻漏一键就退化成「先进去再回查」的空壳首帧。
+
+### 建议修复
+
+在 `EchoPluginNavigation.cpp:12-17` 的 `routes` 里补一个 `"song-comments"`。除此之外不用动任何东西：
+
+- `available()` 已经逐条走 `router.available(name)`（`:29-31`），评论页在当前上下文不可用时插件自然看不见，无需额外闸门；
+- `navigate()` 的字段白名单与长度闸（`:53-72`）对新名字同样成立；
+- SDK 侧同步给 `HostRoute` 补一条字面量即可（本仓库 `packages/sdk/index.d.ts` 会跟着宿主导出走）。
+
+### 插件侧临时规避（已实现）
+
+`plugins/ai-picks` 走侧门：`ai.openComments` 发 `{ name: "song-detail", resourceId: <歌曲号>, query: { type: "song", hash, mixSongId, albumId, album, title, artist, artistId, cover } }`，载荷逐键对照宿主 `ShellController::openSongPage`（`:494-530`），见 `plugins/ai-picks/src/detail.ts` 的 `songCommentsTarget`。因为评论页把资源号折成 `toULongLong`（`SongDetailContext.cpp:598-602`），没有可用歌曲号就是拿 0 去问、开出一页空评论，所以本插件在跳转前先惰性补号（`src/kugou.ts` 的 `fillSongId`），补不到就明确拒绝而不是打开空壳页（`canOpenComments`）。上游补进白名单之后，本插件只需把路由名换成 `song-comments`，其余载荷不动。
+
+---
+
+## H8 宿主歌曲行的收藏动作没有可见性旋钮，插件也没有按行的收藏写口
+
+> 登记于 2026-12-24，来源是 `ai-picks 1.0.0` 打通「行内收藏」时对着宿主源码的逐条核对。性质同样是「能力缺口」。
+
+### 现状
+
+- 那颗心是**宿主自己画的**：`modules/EchoMusic/Music/SongRow.qml:457-470` 的 `favoriteAction` 只有 `enabled: row.actionsAvailable`（`:465`），字形按 `row.favorite` 在 `heart-filled` / `heart` 之间选（`:460`），**没有 `visible:` 绑定** —— 同排的 `mvAction` 两条都有（`visible: Number(row.resourceId) > 0` 在 `:439`，未悬停时 `opacity: 0` 在 `:440`）。
+- 于是 `enabled === false` 的形态不是「这一格不存在」：`RowAction` 就是 `EchoIconButton`（`SongRow.qml:170`），经 `EchoIconButton.qml:85` 的 `opacity: control.enabled ? 1 : control.disabledOpacity` 落到 `:66` 的默认 `0.6` —— 灰心占位、点不动，位置与字形都在。
+- 插件侧没有更细的口子可用：`ctx.favorites`（`packages/sdk/index.d.ts:1216-1221`）只能向宿主**上报**状态、没有写口；UI 贡献项也没有「按行动作 + 该项自己判可见」这种形态。要收藏只能自己复刻 `userPlaylists` → `cloudPlaylistTracks` → `add/removePlaylistTracks` 整条链。
+
+### 影响
+
+1. 文档口径只能写成「灰心、点不动」，写不成「判不出来的行不画心形」。插件如果照后一句去实现，用户在界面上看到的仍然是一颗心 —— 承诺与画面不符。
+2. 可达的最窄一格会误导：`{on: true, shown: false}`（已判定在收藏夹里、却没读到 `file_id`，且这一行本身过不了加歌那三条硬闸）在宿主面上是一颗**实心红心且点不动**。插件宁愿留这颗也不猜方向 —— 撤销只需要文件号，把真收藏着的歌画成空心，用户就会再点一次「收藏」，撞酷狗 206。
+3. 复刻链路的代价由用户承担：需要登录、需要那张表存在、宿主自己的「我喜欢的音乐」列表不会跟着刷新、多于 50 页 × 300 首时判不到底（逐条见 `plugins/ai-picks/README.md` 局限 23/25）。
+
+### 建议修复（任一即可解掉本条）
+
+1. **最小**：给 `SongRow` 一个收藏动作的可见性旋钮，例如 `property bool favoriteActionVisible: true` 并在 `favoriteAction` 上 `visible: row.favoriteActionVisible && …`；或干脆把 `:465` 换成 `visible: row.actionsAvailable`，与 `mvAction:439` 同口径（代价：宿主自己的列表在 `actionsAvailable` 为假的场景里会少一格，需要确认没有依赖它占位的排版）。
+2. **更根本**：给插件一个按行的收藏写口（形如 `ctx.favorites.setFavorite(resourceId, want)`），并让宿主的收藏账本与列表跟着刷新。这样插件不必读整张云歌单表去凑 `file_id`，上面 2、3 两条影响一起消掉。
+
+### 插件侧临时规避（已实现）
+
+`plugins/ai-picks` 把「判没判得出来」与「点不点得动」拆成侧带的 `on` / `shown` 两键（`ui.state.favorites`，按 `resourceId` 索引），行上的 `actionsAvailable` 吃 `shown`、`favorite` 吃 `on`；文档一律写「灰心、点不动」，不写「不画心形」。宿主补了旋钮之后，本插件只需把 `shown` 同时喂给可见性，判定逻辑不动。
+---
+
 ## E1 生态约定：通用命令名命名空间化
 
 - 本次事故的 H3 一半根因是三个插件都选了“通用度最高”的名字。建议在插件开发文档中明确：
@@ -250,12 +387,16 @@ track.catalogMetadata["plugin_source"] =
 
 ## 宿主修复建议优先级
 
-1. **H1 io/操作结果数组原型丢失**——影响所有插件的所有数组型数据读写，建议尽快修，并补形状回归用例。
-2. **H3 命令名全局路由抢答**——静默数据错接，影响面是所有使用通用命令名的插件；建议注册期冲突检测 + 作用域路由。
-3. **H2 激活期读取竞态**——影响首体验（空页面/丢状态假象）；建议 ioutil 就绪前挂起 或激活延后。
-4. **H4 队列 cover 校验**——字段级错误信息（低改动量即可），长期考虑 playback 侧 fallback 注册播放封面。
-5. **H5 sourceId 命名约定**——SDK 契约补全 + 重写时 WARN，避免 resolver 静默失配。
-6. **E1 文档与工具链**——命名约定写成规范，`check-*` 增加重名检测。
+1. **H6 插件队列曲目的 stableKey 翻转**——直接表现为「点了不放、无限转圈、零日志」，影响所有提交 `hash` 型队列曲目的插件；插件侧只能补发歌曲号，补不到的行无解。
+2. **H1 io/操作结果数组原型丢失**——影响所有插件的所有数组型数据读写，建议尽快修，并补形状回归用例。
+3. **H3 命令名全局路由抢答**——静默数据错接，影响面是所有使用通用命令名的插件；建议注册期冲突检测 + 作用域路由。
+4. **H2 激活期读取竞态**——影响首体验（空页面/丢状态假象）；建议 ioutil 就绪前挂起 或激活延后。
+5. **H4 队列 cover 校验**——字段级错误信息（低改动量即可），长期考虑 playback 侧 fallback 注册播放封面。
+6. **H5 sourceId 命名约定**——SDK 契约补全 + 重写时 WARN，避免 resolver 静默失配。
+7. **E1 文档与工具链**——命名约定写成规范，`check-*` 增加重名检测。
+8. **H7 插件路由白名单补 `song-comments`**——一行名单改动，换来「插件与宿主用同一条评论路由」，消掉 query 语义分叉；不改也能用（本仓库插件已走侧门），故排在末位。
+
+（1 是 2026-12-24 追加，排在 2026-11-06 那批之前；其余次序沿用原报告。）
 
 ## 插件仓库状态（2026-11-06）
 

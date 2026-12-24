@@ -19,13 +19,8 @@ EchoPluginPage {
     // 两个数的出处：56 与 44 照宿主页签行（Controls/EchoDetailTabs.qml:69 `implicitHeight: 56`）
     // 与排序表头行（Music/SongListHeader.qml:19 `implicitHeight: 44`）。生成区那一行的 66 px 常量已随
     // 它搬进页头 listTools 槽一并退场。
-    // 页头高度另有一处随宿主走：pageHeader.height 读 detailHeader.implicitHeight。宿主
-    // SongDetailHeader.qml:63 的表达式确实带 wrapActions 分支
-    // （implicitHeight = wrapActions ? max(sliverHeight, 56 + collapsed.implicitHeight) : sliverHeight），
-    // 而 :62 的 wrapActions 要求 pinnedActions && listTools !== null 且折叠行那一排挤不下。
-    // 本页**给了** listTools（宿主 :36 那个槽位），所以这条分支不再是恒假：窄窗滚过页头后页头会被抬高
-    // 一行，吸顶位移跟着变大，这是宿主自己的数学，页面不另算。
-    // 折叠态那颗「清空」走的是 :33 collapsedActions（消费点 :380-381 的 Loader），不受 listTools 顶替。
+    // pageHeader.height 读 detailHeader.implicitHeight，宿主 :63 的 wrapActions 分支因本页给了 :36 的
+    // listTools 而不再恒假（窄窗滚过页头抬高一行，见 README 局限 9）；折叠态那颗「清空」走 :33。
     readonly property int tabsRowHeight: 56
     readonly property int sortRowHeight: 44
 
@@ -42,6 +37,9 @@ EchoPluginPage {
     property string keyword: ""
     property string promptDraft: ""
     property string menuSongId: ""
+    // 收藏标记走 `ui.state.favorites` 侧带，不占 rows 那 13 个键（宿主 SongRow 认的表列）；
+    // 键是 resourceId、值 {on, shown}，每帧换新对象重评估 —— 不换 rowsToken 也能逐页亮心形。
+    property var favoriteMap: ({})
     readonly property int contentInset: 24
 
     readonly property bool songsTab: !view || view.tab !== "artists"
@@ -97,7 +95,9 @@ EchoPluginPage {
         root.hasError = Boolean(state.errorText);
         root.totals = state.totals || null;
         root.view = state.view || null;
-        // 上面几项每帧都重取；下面这段只在「投影结果换了一批」时跑，避免刷新把滚动位置抖没
+        // 侧带与上面几项每帧重取，且排在下面那道早返回之前：rowsToken 不换时心形也要能亮。
+        root.favoriteMap = root.toFavoriteMap(state.favorites);
+        // 下面这段只在「投影结果换了一批」时跑，避免刷新把滚动位置抖没
         if (state.rowsToken === root.rowsToken && root.rows.length > 0)
             return;
         root.rowsToken = String(state.rowsToken || "");
@@ -146,6 +146,33 @@ EchoPluginPage {
         root.run("ai.queue.insert", { index: at, placement: placement });
     }
 
+    /** 与 playRow 同一条换算路：行交上来的是 resourceId，命令要的是生成时的位次；
+     *  换不到就别发命令 —— 装配层也会拒，但那时用户听到的是「歌单是空的」这种错话。 */
+    function openComments(resourceId) {
+        const at = root.sourceIndex(resourceId);
+        if (at < 0) {
+            plugin.toast.info("这一行不在当前歌单里。");
+            return;
+        }
+        root.run("ai.openComments", { index: at });
+    }
+
+    /** 路由名白名单与 id 形状闸都在装配层（detail.ts），那里拒绝会落一句人话，页面只搬运。 */
+    function openDetail(route, id) {
+        root.run("ai.openDetail", { name: route, resourceId: id });
+    }
+
+    /** 只挑「点得动」的那颗芯片，判据照宿主 EchoArtistLinks.qml:39-41 的 navigable，
+     *  否则菜单会摆出一条只会回「这首歌没有可用的歌手号」的项。 */
+    function firstArtistId(links) {
+        for (let i = 0; i < (links || []).length; i += 1) {
+            const id = String(links[i] && links[i].id || "");
+            if (Number(id) > 0)
+                return id;
+        }
+        return "";
+    }
+
     function locateCurrent() {
         if (!songList.visible || root.rows.length === 0)
             return;
@@ -163,12 +190,55 @@ EchoPluginPage {
         plugin.toast.info("当前播放的歌不在这个列表里。");
     }
 
-    function showSongMenu(id, sceneX, sceneY) {
+    /** 交上来的是委托对象而不是行号：菜单挂在页面作用域读不到 delegate，得在这一刻把歌手号、
+     *  专辑号与那颗心形的当前状态抄进 songMenu（与 songId 同一条道，值是同步读的，不留引用）。 */
+    function showSongMenu(row, sceneX, sceneY) {
+        const id = String(row.resourceId || "");
         root.menuSongId = id;
         songMenu.songId = id;
+        songMenu.artistId = firstArtistId(row.artistLinks);
+        songMenu.albumId = String(row.albumId || "");
+        songMenu.favorite = row.favorite === true;
         // 弹窗不是页面的子项：把场景坐标换算到页面上再弹，宿主菜单都这么落点。
         const local = root.mapFromItem(null, sceneX, sceneY);
         songMenu.popup(local.x, local.y);
+    }
+
+    /** 收藏侧带折成映射。空/畸形的一律当「这一行没判定」，落到 favoriteShown 为假 ——
+     *  宁可点不动，也不画一颗方向可能反的。 */
+    function toFavoriteMap(value) {
+        const list = root.toList(value);
+        const map = ({});
+        for (let i = 0; i < list.length; i += 1) {
+            const hit = list[i] || ({});
+            const id = String(hit.id || "");
+            if (!id)
+                continue;
+            map[id] = { on: hit.on === true, shown: hit.shown === true };
+        }
+        return map;
+    }
+
+    /** 这一行该不该出现心形：装配层判定过它的收藏状态才画（未登录、表没读到底的行一律不画）。 */
+    function favoriteShown(resourceId) {
+        const hit = root.favoriteMap[resourceId];
+        return !!hit && hit.shown === true;
+    }
+
+    /** 这一行在不在收藏夹里。`favoriteShown` 为假时这个值没有意义，心形本来就不画。 */
+    function favoriteOn(resourceId) {
+        const hit = root.favoriteMap[resourceId];
+        return !!hit && hit.on === true;
+    }
+
+    /** 行内那颗心形与菜单那一条共用的入口，换算同 openComments。 */
+    function toggleFavorite(resourceId) {
+        const at = root.sourceIndex(resourceId);
+        if (at < 0) {
+            plugin.toast.info("这一行不在当前歌单里。");
+            return;
+        }
+        root.run("ai.toggleFavorite", { index: at });
     }
 
     function sendQuery(value) {
@@ -254,8 +324,8 @@ EchoPluginPage {
         id: viewport
         anchors.fill: parent
         pageActive: root.pageActive
-        scrollView: root.songsTab ? songList : artistList
-        coordinatedViews: [songList, artistList]
+        scrollView: root.songsTab ? songList : artistGrid
+        coordinatedViews: [songList, artistGrid]
         resetViews: coordinatedViews
         stickyHeaders: [pageHeader, toolbar]
 
@@ -369,8 +439,11 @@ EchoPluginPage {
                 playing: root.plugin.player.playing
                 playbackLoading: root.plugin.player.loading
                 playbackAvailable: root.hasRows && !root.thinking
-                // 本插件没有收藏账本，给颗点了没反应的爱心不如不留位。
-                actionsAvailable: false
+                // 这两把闸只管「点得动 / 点不动」：宿主 SongRow.qml:457-470 的收藏动作没有 visible 绑定
+                // （同排 mvAction :439 才有），判不过的行经 :465 的 enabled 与 EchoIconButton.qml:85 的
+                // disabledOpacity 落成**灰心占位**，不是心形消失，所以别把它读成「这行没收藏」。
+                actionsAvailable: root.favoriteShown(resourceId)
+                favorite: root.favoriteOn(resourceId)
                 resourceActive: root.pageActive
                 contextTarget: root.menuSongId.length > 0 && resourceId === root.menuSongId
                 onPlayRequested: id => {
@@ -385,14 +458,16 @@ EchoPluginPage {
                 // 实例 onDoubleClicked 就会把 playRow 发两遍（play() 是 async，两次整队 + 两条 toast 竞态），
                 // 而 pendingPlay 只在「当前行 + loading」为真，拦不住非当前行。
                 onActivateRequested: id => root.playRow(id)
-                onMoreRequested: (id, sceneX, sceneY) => root.showSongMenu(id, sceneX, sceneY)
-                onCommentsRequested: id => root.plugin.toast.info("AI 推荐的歌不提供评论区。")
-                onAlbumRequested: id => root.plugin.toast.info("AI 推歌不跳专辑页。")
+                onMoreRequested: (id, sceneX, sceneY) => root.showSongMenu(row, sceneX, sceneY)
+                onCommentsRequested: id => root.openComments(id)
+                onFavoriteRequested: id => root.toggleFavorite(id)
+                onAlbumRequested: id => root.openDetail("album-detail", id)
+                onArtistRequested: id => root.openDetail("artist-detail", id)
                 TapHandler {
                     acceptedButtons: Qt.RightButton
                     onTapped: eventPoint => {
                         const point = row.mapToItem(null, eventPoint.position.x, eventPoint.position.y);
-                        root.showSongMenu(row.resourceId, point.x, point.y);
+                        root.showSongMenu(row, point.x, point.y);
                     }
                 }
             }
@@ -424,39 +499,30 @@ EchoPluginPage {
             }
         }
 
-        ListView {
-            id: artistList
+        // 歌手页 = 卡片墙，形状照宿主 Discovery/ArtistRecommendationsPage.qml:80-93 那颗 ContentGrid
+        //（artist: true 是圆头像 + 居中单行标题）。sourceModel 吃 root.artists —— 载荷已是 ContentCard
+        // 的 6 个 required 字符串键（view.ts 的 aggregateArtists）；model / reuseItems / ScrollBar 等由它自管。
+        ContentGrid {
+            id: artistGrid
             x: root.contentInset
             width: Math.max(0, parent.width - root.contentInset * 2)
             height: parent.height
             visible: !root.songsTab && !root.thinking
             topMargin: detailHeader.expandedHeight + toolbar.height + 8
             bottomMargin: 48
-            boundsBehavior: Flickable.StopAtBounds
-            cacheBuffer: 240
-            // 歌手行只有三个标量字段，没有 artistLinks 那类嵌套值，因此不需要对象池。
-            model: root.artists
-            ScrollBar.vertical: EchoPageScrollBar {
-                view: artistList
-                container: viewport
-                viewActive: artistList.visible && root.pageActive
-            }
+            artist: true
+            pageActive: root.pageActive
+            pageContainer: viewport
+            navigationAvailable: true
+            sourceModel: root.artists
             footer: emptyFooter
-
-            delegate: EchoSoftButton {
-                required property var modelData
-                width: artistList.width
-                height: 44
-                leftPadding: root.contentInset
-                text: modelData.name + " · " + modelData.count + " 首 · " + modelData.sample
-                // 点歌手就是把名字塞进搜索词并切回歌曲页签：走已验证的 ai.view 通路，不另开命令。
-                onClicked: {
-                    root.keyword = modelData.name;
-                    root.run("ai.view", {
-                        tab: "songs",
-                        query: modelData.name
-                    });
-                }
+            // 点歌手就是把名字塞进搜索词并切回歌曲页签：走已验证的 ai.view 通路，不另开命令。
+            onOpenRequested: id => {
+                root.keyword = id;
+                root.run("ai.view", {
+                    tab: "songs",
+                    query: id
+                });
             }
         }
 
@@ -521,18 +587,10 @@ EchoPluginPage {
                         }
                     }
                 }
-                // 生成入口（提示词 +「生成歌单」）搬进页头动作行（用户 2026-12-23 第三项要求，单行框）。
-                // 宿主 SongDetailHeader.qml:36 声明 listTools，:64-68 的 Loader 按 :58 pinnedActions 在
-                // expandedSlot（动作行 :312-349，排在 additionalActions 之后）与 pinnedSlot（折叠行
-                // :353-386，右锚 + 垂直居中）之间换挂载点；:70-74 的 ToolSlot 按内容的 implicitWidth/
-                // implicitHeight 定尺寸，所以根给 RowLayout。折叠行 56 高（:59 sliverHeight 收到底），
-                // EchoControlSize.qml:13-15 的 Standard 是 36，放得下。范式照宿主自家两页：
-                // ArtistDetailHeader.qml:50-72、FavoritesPage.qml:83-100。两处位置真相已记进 README 局限 9：
-                // 动作行（:312-349）尾随 fillWidth（:346-348）是**左推**的，本槽贴的是「播放 → 清空」
-                // 那排的右端、不是页头右缘，右锚只在折叠行（:356），槽内没有把它推到底的杠杆；
-                // 外层容器 :305/:310-311 带 `enabled: progress <= .4` 与 opacity 淡出，pinnedActions
-                // 要 .72 才翻（:58），所以 176 档滚过 48–86 px（204 档 59–107 px）整排不可见也不可点，
-                // 折叠条 :359 还没出现，逃生门要等完全折叠后才回来。
+                // 生成入口（提示词 +「生成歌单」）搬进页头动作行（用户 2026-12-23 第三项）：走宿主
+                // SongDetailHeader.qml:36 的 listTools，:64-68 按 pinnedActions 在动作行与折叠行
+                //（:353-386，右锚）间换挂载点；:70-74 的 ToolSlot 按内容尺寸定大小，所以根给 RowLayout。
+                // 范式照 ArtistDetailHeader.qml:50-72、FavoritesPage.qml:83-100。
                 listTools: Component {
                     RowLayout {
                         spacing: detailHeader.actionSpacing
@@ -551,12 +609,11 @@ EchoPluginPage {
                             text: root.promptDraft
                             onTextEdited: root.promptDraft = text
                             onAccepted: root.generate()
-                            // 宽度只读祖先量：宿主 SongDetailHeader.qml:219-221 那段注释写明
-                            // 「溢出预算只能取自已锚定的 header 与内在内容，不得读同层被排布子项的
-                            // 宽度」。分档按 header 宽度取；滚成折叠条后（:58 pinnedActions）退到
-                            // 最低档，免得把 :84 那侧留白的标题挤没。
+                            // 宽度只读祖先量：宿主 SongDetailHeader.qml:219-221 写明「溢出预算只能取自已锚定的
+                            // header 与内在内容，不得读同层被排布子项的宽度」，所以分档只按 header 宽度取。
+                            // 折叠条那一档（:58）取 160 = 下面工具栏搜索框的 preferredWidth，两排右缘才对得齐。
                             implicitWidth: detailHeader.pinnedActions
-                                ? 150
+                                ? 160
                                 : detailHeader.width < 640 ? 150 : detailHeader.width < 900 ? 220 : 320
                         }
                         EchoSoftButton {
@@ -573,7 +630,13 @@ EchoPluginPage {
                             // 都收成纯图标。tightActions（:45，要求 listTools !== null 且 width < 430）
                             // 今天对本页是**能命中**的，所以左内边距也照宿主收一寸。
                             display: detailHeader.pinnedActions || detailHeader.compactExpandedActions ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
-                            leftPadding: detailHeader.tightActions ? 5 : EchoControlSize.buttonPaddingFor(size)
+                            // 图标态宽度 = glyph 槽 16（EchoButtonContent.qml:26）+ 左右内边距（右距镜像
+                            // 左距，EchoSoftButton.qml:35），默认档 12 出 40，比「定位」的 36 宽 4 px。
+                            leftPadding: detailHeader.tightActions
+                                ? 5
+                                : display === AbstractButton.IconOnly
+                                  ? 10
+                                  : EchoControlSize.buttonPaddingFor(size)
                             onClicked: root.generate()
                         }
                     }
@@ -736,6 +799,10 @@ EchoPluginPage {
         clampToWindow: true
 
         property string songId: ""
+        property string artistId: ""
+        property string albumId: ""
+        // 弹出那一刻从委托抄走，与 songId 同一条道（见 showSongMenu 的头注）。
+        property bool favorite: false
 
         EchoMenuEntry {
             text: "立即播放"
@@ -748,6 +815,28 @@ EchoPluginPage {
         EchoMenuEntry {
             text: "添加到队列"
             onTriggered: root.queueRow(songMenu.songId, "last")
+        }
+        EchoMenuEntry {
+            text: "查看评论"
+            onTriggered: root.openComments(songMenu.songId)
+        }
+        // 收藏不像两条跳转那样按「有没有号」置灰：点下去装配层会先补读一次，真已在库里就拿 206 说明。
+        EchoMenuEntry {
+            text: songMenu.favorite ? "取消收藏" : "收藏到「我喜欢的音乐」"
+            onTriggered: root.toggleFavorite(songMenu.songId)
+        }
+        // 两条跳转按「有没有号」置灰。歌手那颗取 EchoArtistLinks.qml:39-41 的 navigable 里的号判据，
+        // 宿主那条还看歌手名——这一行没有行内名可判，补上只会把有号没名的路堵死；专辑只看有没有号，
+        // 行内那颗还要求有专辑文案。共同点是菜单里不会出现点了只回一句拒绝的项。
+        EchoMenuEntry {
+            text: "打开歌手页"
+            enabled: songMenu.artistId.length > 0
+            onTriggered: root.openDetail("artist-detail", songMenu.artistId)
+        }
+        EchoMenuEntry {
+            text: "打开专辑页"
+            enabled: Number(songMenu.albumId) > 0
+            onTriggered: root.openDetail("album-detail", songMenu.albumId)
         }
         onClosed: root.menuSongId = ""
     }

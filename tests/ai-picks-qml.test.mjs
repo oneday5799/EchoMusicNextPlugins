@@ -213,7 +213,7 @@ test('the page is built from the host detail-page component tree', async () => {
   // [unqualified]（qmllint 6.12.1 实测只剩 3 条 unknown grouped property scope anchors 噪音），
   // 真放开裸读在 qmllint 里是成片的告警，别在自研页里开这个口子。
   assert.doesNotMatch(source, /\bScrollView\s*\{|\bFlickable\s*\{/);
-  assert.match(source, /scrollView:\s*root\.songsTab \? songList : artistList/);
+  assert.match(source, /scrollView:\s*root\.songsTab \? songList : artistGrid/);
   // 页头高度是宿主折叠数学的产物，页面只读不写。宿主 a1da91b2 起它是两条：
   // SongDetailHeader.qml:59 `sliverHeight: expandedHeight - (expandedHeight - 56) * progress`，
   // :63 `implicitHeight: wrapActions ? Math.max(sliverHeight, 56 + collapsed.implicitHeight) : sliverHeight`
@@ -306,14 +306,15 @@ test('the comment stripper cannot eat real code', async () => {
     assert.ok(stripped.includes(anchor), `structural anchor lost from codeOf output: ${anchor}`);
   }
   // 体积下限：未锚的写法曾在页尾含 `*/` 时把源码削到只剩约 40%（实测 628 行 → 249 行），
-  // 这条下限就是那类事故的兜底。原注释写的「锚定版本实测约 85%」是**按行数**算的旧值，按字符算
-  // 基线 1bf7a0a 是 77.7%（21355/27484）；2026-12-23 生成区搬进页头、宿主源码出处按用户要求逐条
-  // 写进页面注释后复量 70.7%（21775/30796）—— 掉的是注释占比，不是代码被吃。下限仍留 0.7：
-  // 页面再涨注释会先撞这条，届时请**删冗余注释**而不是调低阈值（塌方在 40%，余量本就很大）。
+  // 这条下限就是那类事故的兜底。按字符算的历史：基线 1bf7a0a 77.7%（21355/27484）→ 2026-12-23
+  // 70.7%（21775/30796）→ 四条动作打通后复量 **71.0%（25521/35924）**，距 0.7 地板只剩约
+  // **534 字符**的新注释空间。掉的是注释占比，不是代码被吃；下限仍留 0.7，撞到就**删冗余注释**
+  // 而不是调低阈值（塌方在 40%，这条只为塌方而设）。
   assert.ok(
     stripped.length > raw.length * 0.7,
     `codeOf dropped ${100 - ((stripped.length / raw.length) * 100).toFixed(0)}% of the page; ` +
-      'the block-comment open is probably unanchored again',
+      'either the block-comment open is unanchored again, or new comments pushed the page past ' +
+      'the floor — in that case cut redundant comments, do not lower 0.7',
   );
   // EchoViewPoolGuard 在页面里有真实实例（骨架列表包着它，:325），所以不能断言整词被剥没；
   // 但 :258 那条整行注释里也出现该词，池守卫用例的 doesNotMatch(listBlock) 只靠窗口切片躲开它。
@@ -331,11 +332,12 @@ test('the comment stripper cannot eat real code', async () => {
  */
 test('the view pool guard wraps the skeleton only, never the live rows', async () => {
   const source = codeOf(await readFile(PAGE, 'utf8'));
-  // 预算取「基线 575d993 实测长度 + 余量」（数都是对 codeOf 之后的源码量的，不是原始文件）：
-  // songList 2406 → 2900、skeletonList 859 → 1050、artistList 1261 → 1500、artist delegate 597 → 750、
-  // row delegate 1723 → 2050。超出预算即切片窗口被后一个同名右锚接管，见 slice 的头注。
+  // 预算取「基线实测长度 + 余量」（数都是对 codeOf 之后的源码量的，不是原始文件）：
+  // songList 2406 → 2900、skeletonList 859 → 1050、artist 墙 777 → 1000（2026-12-24 歌手页换成宿主
+  // ContentGrid 卡片墙后实测）、点击窗 190 → 400、row delegate 1723 → 2050。
+  // 超出预算即切片窗口被后一个同名右锚接管，见 slice 的头注。
   const listBlock = slice(source, 'id: songList', 'id: skeletonList', 'song list block', 2900);
-  const skeletonBlock = slice(source, 'id: skeletonList', 'id: artistList', 'skeleton block', 1050);
+  const skeletonBlock = slice(source, 'id: skeletonList', 'id: artistGrid', 'skeleton block', 1050);
   assert.doesNotMatch(listBlock, /EchoViewPoolGuard/, 'the live song list got a pool guard back');
   assert.match(skeletonBlock, /EchoViewPoolGuard\s*\{/);
   assert.match(skeletonBlock, /targetView:\s*skeletonList/);
@@ -349,35 +351,42 @@ test('the view pool guard wraps the skeleton only, never the live rows', async (
   // 两个列表都要给吸顶两件套让出顶部空间，否则首行藏在工具栏底下
   assert.match(listBlock, /topMargin:\s*detailHeader\.expandedHeight \+ toolbar\.height \+ 8/);
   assert.match(skeletonBlock, /topMargin:\s*detailHeader\.expandedHeight \+ toolbar\.height \+ 8/);
-  const artistBlock = slice(source, 'id: artistList', 'id: pageHeader', 'artist list block', 1500);
-  // 三个列表的可见性互斥：歌曲页 / 思考态骨架 / 歌手页，同屏最多一个在滚。
+  const artistBlock = slice(source, 'id: artistGrid', 'id: pageHeader', 'artist card wall', 1000);
+  // 三个视图的可见性互斥：歌曲页 / 思考态骨架 / 歌手卡片墙，同屏最多一个在滚。
   assert.match(listBlock, /visible: root\.songsTab && !root\.thinking/);
   assert.match(skeletonBlock, /visible: root\.thinking/);
   assert.match(artistBlock, /visible: !root\.songsTab && !root\.thinking/);
-  assert.match(artistBlock, /model:\s*root\.artists\b/);
+  // 歌手页 = 宿主 Music/ContentGrid.qml 那面墙（用户 2026-12-24 第三项）：artist: true 走圆头像，
+  // sourceModel 吃 aggregateArtists 投好的 6 键卡片；navigationAvailable 必须给，ContentCard.qml:24
+  // 只在它为真且 resourceId 非空时让卡片可点，缺了这一项整面墙就成了摆设。
+  assert.match(artistBlock, /artist:\s*true/);
+  assert.match(artistBlock, /navigationAvailable:\s*true/);
+  assert.match(artistBlock, /sourceModel:\s*root\.artists\b/);
+  assert.match(artistBlock, /pageContainer:\s*viewport/);
   assert.match(artistBlock, /topMargin:\s*detailHeader\.expandedHeight \+ toolbar\.height \+ 8/);
-  // 空态页脚是共用的 Component：歌手页 rows 为空时歌曲列表被隐藏，各自内联一份就会丢空态。
+  // 空态页脚是共用的 Component：歌手页行为空时歌曲列表被隐藏，各自内联一份就会丢空态。
   assert.match(listBlock, /footer:\s*emptyFooter/);
   assert.match(artistBlock, /footer:\s*emptyFooter/);
+  // model / delegate / ScrollBar 都由 ContentGrid 自带，页面再手写一份就会和它的骨架抢同一块地。
+  assert.doesNotMatch(artistBlock, /delegate:|model:/);
   // 点歌手 = 把名字塞进搜索词并切回歌曲页签（spec §4：走已验证的 ai.view 通路，不另开命令）。
   // 这一整块此前零断言：把 tab 写成 "artists"（点了歌手停在歌手页，等于按钮没反应）套件照绿，
-  // 所以按数据契约逐条钉死，切片窗口只覆盖 delegate 本体。
+  // 所以按数据契约逐条钉死，切片窗口只覆盖那个信号处理体。
   const artistTap = slice(
     source,
-    'delegate: EchoSoftButton {',
+    'onOpenRequested: id => {',
     'id: pageHeader',
-    'artist delegate',
-    // 实测 597 → 预算 750（见上面那批数字）
-    750,
+    'artist open handler',
+    // 实测 190 → 预算 400（见上面那批数字）
+    400,
   );
-  assert.match(artistTap, /onClicked:/);
   assert.match(artistTap, /tab:\s*"songs"/);
-  assert.match(artistTap, /query:\s*modelData\.name/);
+  assert.match(artistTap, /query:\s*id\b/);
   // 回填页面自持的 keyword：不回填就会出现「列表已按歌手筛过、搜索框还是空的」，
   // 且空态文案读 root.keyword 会说出错的话。
-  assert.match(artistTap, /root\.keyword = modelData\.name/);
+  assert.match(artistTap, /root\.keyword = id/);
   assert.doesNotMatch(artistTap, /tab:\s*"artists"/);
-  assert.match(artistTap, /text: modelData\.name \+ " · " \+ modelData\.count/);
+  assert.doesNotMatch(artistTap, /modelData/);
 });
 
 /**
@@ -395,7 +404,7 @@ test('the row delegate satisfies the host SongRow contract', async () => {
     'delegate: SongRow {',
     'id: skeletonList',
     'song row delegate',
-    // 实测 1723 → 预算 2050：窗口一被撑大就会圈进骨架委托的 geometry 顶包（见上一条注释）。
+    // 实测 1751（2026-12-24 接上跳转后）→ 预算 2050：窗口一被撑大就会圈进骨架委托的 geometry 顶包（见上一条注释）。
     2050,
   );
   assert.match(rowBlock, /geometry:\s*listGeometry/);
@@ -403,8 +412,13 @@ test('the row delegate satisfies the host SongRow contract', async () => {
   assert.match(rowBlock, /^\s*required qualityLabel\s*$/m);
   assert.match(rowBlock, /^\s*required original\s*$/m);
   assert.match(rowBlock, /^\s*required artistLinks\s*$/m);
-  // 本插件没有收藏账本，也没有音质/权益字段：留空位比给个点了没反应的图标好
-  assert.match(rowBlock, /actionsAvailable:\s*false/);
+  // 心形按行取值，不是常量。宿主 SongRow.qml 自己声明了 `actionsAvailable`（:127）与 `favorite`（:128），
+  // 模型里同名的角色在 delegate 里读不到（对象属性盖住视图上下文），所以装配层把判定另走
+  // `ui.state.favorites` 侧带，页面按 resourceId 从 favoriteMap 取。写回常量 false 就是「不提供收藏」。
+  // 两条都带行首行尾锚：没锚时往后追加 `&& row.active`、`|| 本行未判定` 之类的条件全绿（变异实测），
+  // 而那正好是「把心形绑到别的状态上」最省事的改法。
+  assert.match(rowBlock, /^\s*actionsAvailable:\s*root\.favoriteShown\(resourceId\)\s*$/m);
+  assert.match(rowBlock, /^\s*favorite:\s*root\.favoriteOn\(resourceId\)\s*$/m);
   // 专辑列要填：表头常驻四列，藏掉单元格会让专辑表头下面是空的（BrowserPage.qml 行委托上的 `showAlbum: true`）
   assert.match(rowBlock, /showAlbum:\s*true/);
   assert.match(
@@ -436,12 +450,20 @@ test('the row delegate satisfies the host SongRow contract', async () => {
   );
   assert.match(
     rowBlock,
-    /onMoreRequested:\s*\(id, sceneX, sceneY\) => root\.showSongMenu\(id, sceneX, sceneY\)/,
+    /onMoreRequested:\s*\(id, sceneX, sceneY\) => root\.showSongMenu\(row, sceneX, sceneY\)/,
   );
   assert.match(rowBlock, /TapHandler\s*\{[\s\S]{0,80}?acceptedButtons:\s*Qt\.RightButton/);
-  // 右键之外的两条宿主信号也得起泡，否则点了图标只会静默吞掉
-  assert.match(rowBlock, /onCommentsRequested:/);
-  assert.match(rowBlock, /onAlbumRequested:/);
+  // 宿主行发出来的四条信号都得接线，没接的那条点了就是静默吞掉。评论与专辑在 2026-12-24 之前挂的
+  // 是一句解释性 toast：图标照画、照点，回的是「不提供评论区」而不是页面 —— 那是当时的缺口，不是设计。
+  assert.match(rowBlock, /onCommentsRequested:\s*id => root\.openComments\(id\)/);
+  assert.match(rowBlock, /onFavoriteRequested:\s*id => root\.toggleFavorite\(id\)/);
+  assert.match(rowBlock, /onAlbumRequested:\s*id => root\.openDetail\("album-detail", id\)/);
+  assert.match(rowBlock, /onArtistRequested:\s*id => root\.openDetail\("artist-detail", id\)/);
+  assert.doesNotMatch(
+    rowBlock,
+    /toast\.info\("AI /,
+    '行内信号退回占位 toast：按钮还在，功能没接（窗口已剥注释，顶包不了）',
+  );
 });
 
 /**
@@ -467,6 +489,11 @@ test('syncState only keeps the bottom anchor when the list actually had rows', a
     /Qt\.callLater\(function \(\) \{[\s\S]{0,80}?songList\.positionViewAtEnd\(\);/,
   );
   assert.match(syncBlock, /else\s+songList\.positionViewAtBeginning\(\);/);
+  // 收藏侧带每帧重取，且必须排在 rowsToken 那道早返回之前：逐页读到的收藏表是「同一批行的新事实」，
+  // token 不换，心形却要在这一步亮起来。顺序写反 = 整片空心永远不出现（运行侧锁见下一条用例）。
+  const bandAt = syncBlock.indexOf('root.favoriteMap = root.toFavoriteMap(state.favorites)');
+  const earlyAt = syncBlock.indexOf('if (state.rowsToken === root.rowsToken');
+  assert.ok(bandAt > 0 && earlyAt > bandAt, 'favoriteMap 排在早返回之后，同 token 那帧刷不亮心形');
   // 行数闸门必须在 root.rows 被换成新批次之前取：写在后面读到的就是新列表的 atYEnd。
   const countAt = syncBlock.indexOf('const wasEnd');
   const rowsAt = syncBlock.indexOf('root.rows = next');
@@ -602,9 +629,15 @@ test('syncState 收到序列对象状态时要真的填出 30 行', async () => 
     canGenerate: false,
     hasError: false,
     rowsToken: '',
+    favoriteMap: {},
     plugin: null,
     toList: new Function(qmlFunction(source, 'toList') + '\nreturn toList;')(),
   };
+  // toFavoriteMap 的函数体里写的是 root.toList，抽取版必须拿到同一个 root 桩才能跑起来。
+  root.toFavoriteMap = new Function(
+    'root',
+    qmlFunction(source, 'toFavoriteMap') + '\nreturn toFavoriteMap;',
+  )(root);
   const moves = [];
   const songList = {
     count: 0,
@@ -619,8 +652,12 @@ test('syncState 收到序列对象状态时要真的填出 30 行', async () => 
     artistLinks: [{ name: 'Queen' + index }],
   }));
   const artists = Array.from({ length: 5 }, (_, index) => ({
-    name: 'Artist' + index,
-    count: index + 1,
+    title: 'Artist' + index,
+    artistText: '',
+    extraText: index + 1 + ' 首',
+    coverUrl: '',
+    durationText: '',
+    resourceId: 'Artist' + index,
   }));
   root.plugin = {
     ui: {
@@ -655,6 +692,22 @@ test('syncState 收到序列对象状态时要真的填出 30 行', async () => 
   syncState();
   assert.equal(root.rows, first, 'rowsToken 没换就不该重投模型');
   assert.equal(root.artists, firstArtists, 'rowsToken 没换就不该重投歌手模型');
+  assert.deepEqual(root.favoriteMap, {}, '载荷没带侧带时折成空映射，不该抛');
+
+  // 收藏侧带是「同一批行的新事实」：token 不换也要重取，否则逐页读到的心形永远亮不起来。
+  // 这段同时钉住上面那条顺序锁的运行后果 —— 把 `root.favoriteMap = ...` 挪到早返回之后，本条必红。
+  root.plugin.ui.state.favorites = sequenceOf(
+    Array.from({ length: 30 }, (_, index) => ({
+      id: 'kugou:' + index,
+      on: index === 7,
+      shown: true,
+    })),
+  );
+  syncState();
+  assert.equal(root.rows, first, '侧带刷新不该顺带重投模型（滚动位置还在）');
+  assert.equal(Object.keys(root.favoriteMap).length, 30, '同 token 那帧没吃到侧带');
+  assert.deepEqual(root.favoriteMap['kugou:7'], { on: true, shown: true });
+  assert.deepEqual(root.favoriteMap['kugou:8'], { on: false, shown: true });
 
   // 换一批投影：新 token 要吃到新行，并且仍是真数组；歌手模型跟着重取（同一批投影的嵌套数组）。
   root.plugin.ui.state = {
@@ -671,10 +724,123 @@ test('syncState 收到序列对象状态时要真的填出 30 行', async () => 
 });
 
 /**
+ * 侧带 → 映射 → 行上判据，整条链在 Node 里真跑一遍（口径同上 toList / syncState 两条）。
+ * 这条锁住的是「宁可点不动」那一侧的实现：把 `hit.shown === true` 写成 `hit.shown`、或把缺行当成
+ * 未收藏，页面都会交出方向可能反的心形（宿主那颗只有 enabled 闸，见 delegate 上的头注），
+ * 而 qmllint 与文本断言都看不见。
+ */
+test('toFavoriteMap 折出映射，favoriteShown / favoriteOn 只认判定过的行', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  const root = { toList: new Function(qmlFunction(source, 'toList') + '\nreturn toList;')() };
+  // 数组那两趟包成宿主序列对象（口径同 syncState 那条），非法值按原样喂进去 —— 真宿主给脏值时
+  // 不会先被包成对象，包一层就是在测桩不是测页面。
+  const band = (items) =>
+    new Function('root', qmlFunction(source, 'toFavoriteMap') + '\nreturn toFavoriteMap;')(root)(
+      Array.isArray(items) ? sequenceOf(items) : items,
+    );
+  assert.deepEqual(
+    band([
+      { id: 'kugou:a', on: true, shown: true },
+      { id: 'kugou:b', on: false, shown: true },
+    ]),
+    { 'kugou:a': { on: true, shown: true }, 'kugou:b': { on: false, shown: true } },
+  );
+  // 没有 id 的行没身份可查，留进映射就是一颗挂在空键上的心形；非布尔真值一律折成 false。
+  // 样本必须带合法 id：只在空 id 那一步就被丢掉的脏值压根走不到 `hit.on === true`，把判定写成
+  // `!!hit.on`（'yes' 与 1 都算真）照样全绿。deepStrictEqual 而非 deepEqual —— 原样透传 'yes'
+  // 也过不了松比较之外的这一关。
+  assert.deepStrictEqual(
+    band([
+      { on: true, shown: true },
+      null,
+      { id: '', on: 'yes', shown: 1 },
+      { id: 'kugou:c', on: 'yes', shown: 1 },
+    ]),
+    { 'kugou:c': { on: false, shown: false } },
+    '空 id 与畸形项都丢掉；带合法 id 的非布尔真值折成 false，不算判定过',
+  );
+  for (const junk of [null, undefined, '', 'not json', {}, 0]) {
+    assert.deepEqual(band(junk), {}, `非法侧带 ${String(junk)} 要折成空映射，不许炸页面`);
+  }
+  const reads = ['favoriteShown', 'favoriteOn'].map((name) =>
+    new Function('root', qmlFunction(source, name) + '\nreturn ' + name + ';')(root),
+  );
+  const [shown, on] = reads;
+  root.favoriteMap = {
+    judged: { on: true, shown: true },
+    off: { on: false, shown: true },
+    unjudged: { on: true, shown: false },
+    absent: undefined,
+  };
+  assert.equal(shown('judged'), true);
+  assert.equal(on('judged'), true);
+  assert.equal(shown('off'), true, '判定过、没收藏的行要留出心形位');
+  assert.equal(on('off'), false, '已判定未收藏却画成亮心 = 方向反了');
+  assert.equal(shown('unjudged'), false, '装配层说没判定时，行上连位置都不留');
+  assert.equal(shown('absent'), false, '这一行根本不在侧带里');
+  assert.equal(shown(''), false);
+  // 两道闸各读各的键：favoriteOn 不重复判 shown —— 心形本来就不画时那个值没有意义（见函数头注），
+  // 把它写成第二道门，行上 `favorite` 就同时依赖两个条件，侧带里 on 的真实值再也读不出来。
+  assert.equal(on('unjudged'), true, 'favoriteOn 只认 on 这一个键');
+  assert.equal(on('absent'), false);
+  // 整链一遍（不是手写映射）：装配层说「没判定」的那一行，折进映射再读出来仍是不点。
+  // 中间任一环节把缺行当未收藏、或把 shown 这个键丢掉，这条就断。
+  root.favoriteMap = band([{ id: 'kugou:e', on: true, shown: false }]);
+  assert.equal(shown('kugou:e'), false, '侧带说没判定 → 行上点不动');
+  assert.equal(
+    on('kugou:e'),
+    true,
+    'favoriteOn 照实报 on，页面不替装配层改结论（宿主据此画灰心还是实心）',
+  );
+});
+
+/**
+ * 心形那颗的命令入口：与 playRow / openComments 同一条换算路，且换不到位次时页面自己先说人话。
+ * 「越界不发命令」在装配层也有一道闸，但那一闸回的是「歌单是空的」——用户点的是明明有的一行，
+ * 听到这句就是错话，所以这一层的分支得钉住。
+ */
+test('toggleFavorite sends the generated index and refuses to send a lost row', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  const sent = [];
+  const spoken = [];
+  const root = {
+    rows: [
+      { resourceId: 'kugou:a', index: 0 },
+      { resourceId: 'kugou:b', index: 2 },
+    ],
+    run: (name, args) => sent.push([name, args]),
+  };
+  const bound = new Function(
+    'root',
+    'plugin',
+    qmlFunction(source, 'sourceIndex') +
+      '\n' +
+      qmlFunction(source, 'toggleFavorite') +
+      '\nreturn { sourceIndex: sourceIndex, toggleFavorite: toggleFavorite };',
+  )(root, { toast: { info: (text) => spoken.push(text) } });
+  root.sourceIndex = bound.sourceIndex;
+  bound.toggleFavorite('kugou:b');
+  assert.deepEqual(
+    sent,
+    [['ai.toggleFavorite', { index: 2 }]],
+    '发的是行上写死的生成位次，不是可视下标 1（筛过之后两者不等）',
+  );
+  bound.toggleFavorite('kugou:gone');
+  assert.equal(sent.length, 1, '换不到位次就不该发命令');
+  assert.deepEqual(spoken, ['这一行不在当前歌单里。'], '这一分支必须自己出声，静默等于按钮坏了');
+  // 第一行（生成位次 0）必须照样发得出去：`at < 0` 写成 `at <= 0` 是最顺手的一处笔误，真机表现是
+  // 「刚生成的第一首收藏不了」。playRow / queueRow / openComments 走的是同一个 sourceIndex，
+  // 这一条钉住的是那个闸本身，不是 toggleFavorite 这一个入口。
+  sent.length = 0;
+  bound.toggleFavorite('kugou:a');
+  assert.deepEqual(sent, [['ai.toggleFavorite', { index: 0 }]], '位次 0 是合法行，不是没找到');
+});
+
+/**
  * 页面确实做了「剥掉命名空间」这一步：本用例钉的是**形状**，不是宿主行为。
  * 按宿主 `a1da91b2` 核过：`EchoPluginPlaylist.cpp:122` 判的是 `track.hash.isEmpty()`，
  * `plugin:<插件ID>:` 前缀只在那个空 hash 分支里加（:139-142，仓库里 `grep -rn '"plugin:"' modules/`
- * 只此一处）。候选出片前过 `picker.ts:117` 的 `isKugouHash`（pattern 在 `:19`），`queue.ts` 送的是
+ * 只此一处）。候选出片前过 `picker.ts:124` 的 `isKugouHash`（pattern 在 `:26`），`queue.ts` 送的是
  * `id: 'kugou:' + hash`，所以入队行的 hash 恒为 32 位十六进制、走不到那条分支，id 今天就是裸的
  * `kugou:<hash>` —— 剥壳对要紧的行是恒等变换，留着纯是防御：宿主若把前缀推广到带 hash 的曲目，
  * 高亮与定位不会先坏在这一页。
@@ -716,12 +882,109 @@ test('row commands send the generated index, never the delegate index', async ()
   assert.match(source, /onTriggered: root\.playRow\(songMenu\.songId\)/);
   assert.match(source, /root\.run\("ai\.playOne", \{ index: at \}\)/);
   assert.match(source, /root\.run\("ai\.queue\.insert", \{ index: at, placement: placement \}\)/);
+  // 评论同一条换算路：命令认的是生成时的位次，把行上的 resourceId 直接发过去就是让装配层去查一个
+  // 它从不认识的键（那页拿不到行，只会回「这一行不在当前歌单里」）。
+  assert.match(source, /root\.run\("ai\.openComments", \{ index: at \}\)/);
+  assert.doesNotMatch(source, /ai\.openComments", \{ resourceId/);
   assert.match(source, /onTriggered: root\.queueRow\(songMenu\.songId, "next"\)/);
   assert.match(source, /onTriggered: root\.queueRow\(songMenu\.songId, "last"\)/);
   // 队列键的形状归装配层（queue.ts 的 QUEUE_ID / queueKeyFor），页面自己拼键就是绕过那套守卫
   assert.doesNotMatch(source, /queueKey|QUEUE_ID|playlist\./);
   // placement 只允许 'next' / 'last'，装配层把别的值归一到 'next'，页面不该再造第三种
   assert.doesNotMatch(source, /placement:\s*"(?!next|last")/);
+});
+
+/**
+ * 2026-12-24 打通的四条行内动作里，跳转这条只有页面这侧能测歪：命令层的白名单与 id 闸都有逻辑用例
+ * 钉着，但「页面把什么名字、什么 id 发过去」不在那儿。三条各自的风险：
+ * ① 路由名写错（'artist' / 'album'）—— 宿主一律 InvalidArgument，用户看到的是「打不开宿主页面」；
+ * ② 菜单那颗的 enabled 只看「字符串非空」—— 非数字 id 会点亮一项，点了只得到一句拒绝；
+ * ③ showSongMenu 忘抄 id —— 那两项永远灰着，而 qmllint 对「少写一个合法属性」零信号。
+ */
+test('the page routes row navigation onto the commands the assembly exposes', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  // 实测 599 → 预算 700
+  const helpers = slice(
+    source,
+    'function openComments(',
+    'function locateCurrent()',
+    'navigation helpers',
+    700,
+  );
+  assert.match(helpers, /root\.run\("ai\.openComments", \{ index: at \}\)/);
+  assert.match(helpers, /root\.run\("ai\.openDetail", \{ name: route, resourceId: id \}\)/);
+  // openDetail 本身不带路由名（它只是个搬运工），所以白名单这一钉要扫全部调用点：整页出现过的
+  // 名字必须恰好是 detail.ts DETAIL_ROUTES 那两条，多一条就是宿主白名单外的 InvalidArgument。
+  const routed = [...source.matchAll(/openDetail\(\s*"([^"]+)"/g)].map((hit) => hit[1]);
+  assert.deepEqual(routed.sort(), [
+    'album-detail',
+    'album-detail',
+    'artist-detail',
+    'artist-detail',
+  ]);
+  // 歌手那颗按宿主 navigable 的数值判据挑，不是 length > 0：非数字 id 要点亮就得配一句拒绝。
+  // 实测 230 → 预算 320
+  const nav = slice(
+    source,
+    'function firstArtistId(',
+    'function locateCurrent()',
+    'first artist picker',
+    320,
+  );
+  assert.match(nav, /Number\(id\) > 0/);
+  assert.doesNotMatch(nav, /id\.length > 0/);
+  // 实测 361 → 预算 460
+  const capture = slice(
+    source,
+    'function showSongMenu(',
+    'function toFavoriteMap(',
+    // 右锚原本是 sendQuery（715 实测 / 460 预算）；页面在 showSongMenu 之后新增了收藏侧带的几个
+    // 函数，一路吞到 sendQuery 才 1380。改贴下一个函数名为右锚，窗口只盖住这一个函数体。
+    'menu id capture',
+    460,
+  );
+  assert.match(capture, /songMenu\.songId = id/);
+  assert.match(capture, /songMenu\.artistId = firstArtistId\(row\.artistLinks\)/);
+  assert.match(capture, /songMenu\.albumId = String\(row\.albumId \|\| ""\)/);
+  // 那颗心形的当前状态也要在这一刻抄进菜单：菜单挂在页面作用域读不到 delegate，
+  // 不抄就分不清该写「收藏到…」还是「取消收藏」（行上那颗是绑定，菜单这一条是弹出时的快照）。
+  assert.match(capture, /songMenu\.favorite = row\.favorite === true/);
+  const menu = slice(source, 'id: songMenu', 'onClosed: root.menuSongId', 'song menu block', 1320);
+  assert.match(menu, /property string artistId: ""/);
+  assert.match(menu, /property string albumId: ""/);
+  assert.match(menu, /property bool favorite: false/);
+  assert.match(
+    menu,
+    /text: songMenu\.favorite \? "取消收藏" : "收藏到「我喜欢的音乐」"/,
+    '菜单标题要跟着这一行的状态改口，写死一句就是在骗用户',
+  );
+  assert.match(
+    menu,
+    /text: songMenu\.favorite[\s\S]{0,80}?onTriggered: root\.toggleFavorite\(songMenu\.songId\)/,
+  );
+  assert.match(
+    menu,
+    /text: "查看评论"[\s\S]{0,80}?onTriggered: root\.openComments\(songMenu\.songId\)/,
+  );
+  assert.match(
+    menu,
+    /enabled: songMenu\.artistId\.length > 0[\s\S]{0,80}?root\.openDetail\("artist-detail", songMenu\.artistId\)/,
+  );
+  assert.match(
+    menu,
+    /enabled: Number\(songMenu\.albumId\) > 0[\s\S]{0,80}?root\.openDetail\("album-detail", songMenu\.albumId\)/,
+    '专辑闸与装配层 isUsableSongId 同形：`length > 0` 会让 "0" 与脏串点亮一条注定被拒的项',
+  );
+  // 「查看评论」与「收藏」两条不许加 `enabled:` 置灰 —— 文档口径是「行上那颗灰心点不动、菜单条目照常
+  // 可点并由装配层出声」。这条钉的是形状而不是行为：把置灰挪进菜单，页面就悄悄少了一个入口，
+  // 而 qmllint 与其余断言都不会红。
+  assert.match(menu, /text: "查看评论"\s*\n\s*onTriggered: root\.openComments\(songMenu\.songId\)/);
+  assert.match(
+    menu,
+    /text: songMenu\.favorite \? "取消收藏" : "收藏到「我喜欢的音乐」"\s*\n\s*onTriggered: root\.toggleFavorite\(songMenu\.songId\)/,
+  );
+  // 页面不许自己摸宿主路由：跳转只走命令，白名单/授权/世代都在装配层。
+  assert.doesNotMatch(source, /navigation\.navigate|\.navigate\(/);
 });
 
 /**
@@ -821,8 +1084,10 @@ test('the page keeps the reset escape hatch clickable in both header states', as
 test('the header slots and the context menu carry their host-0.1.17 concessions', async () => {
   const source = codeOf(await readFile(PAGE, 'utf8'));
   // ① 右键菜单：宿主 EchoMenu.qml:37 的 clampToWindow 默认 false，不显式给 true 就会画到窗口外。
-  // 实测 448 → 预算 650（基线 7a256c1 + 本轮改动，量的是 codeOf 之后的源码）
-  const menu = slice(source, 'id: songMenu', 'onClosed: root.menuSongId', 'song menu block', 650);
+  // 实测 448 → 预算 650（基线 7a256c1 + 本轮改动，量的是 codeOf 之后的源码）→ 2026-12-24 菜单加了
+  // 三条跳转项，实测 999 → 预算 1080 → 同一天收藏项进场，实测 1206 → 预算 1320。右锚是 onClosed 那行，
+  // 撑过头就会圈进行委托以外的下一块。
+  const menu = slice(source, 'id: songMenu', 'onClosed: root.menuSongId', 'song menu block', 1320);
   assert.match(menu, /clampToWindow:\s*true/);
   // ② 折叠态那颗：宿主 EchoIconButton.qml:70 是 `Accessible.name: text`，缺 text 就是空无障碍名。
   // 这条不会被 tooltipText 顶包：`tooltipText` 尾巴上是大写 T 的 `Text:`，正则区分大小写，
@@ -1238,11 +1503,13 @@ test('the generate entry lives in the header listTools slot', async () => {
   assert.match(tools, /text: root\.promptDraft/);
   assert.match(tools, /onTextEdited: root\.promptDraft = text/);
   assert.match(tools, /onAccepted: root\.generate\(\)/);
-  // 宽度分档（输入框在那一排右端能占多少，按页头宽度收）：150/220/320，折叠态取同一式的低档值。
+  // 宽度分档（输入框在那一排右端能占多少，按页头宽度收）：150/220/320。折叠态那一档取 160，
+  // 与下面工具栏搜索框的 preferredWidth 同值（用户 2026-12-24 第五项），两排右缘才对得齐。
   assert.match(
     tools,
-    /implicitWidth: detailHeader\.pinnedActions\s*\?\s*150\s*:\s*detailHeader\.width < 640 \? 150 : detailHeader\.width < 900 \? 220 : 320/,
+    /implicitWidth: detailHeader\.pinnedActions\s*\?\s*160\s*:\s*detailHeader\.width < 640 \? 150 : detailHeader\.width < 900 \? 220 : 320/,
   );
+  assert.match(source, /Layout\.preferredWidth:\s*160/);
   // 溢出预算只许取自已锚定的祖先与内在内容，不得读同层被排布子项的尺寸
   //（宿主 SongDetailHeader.qml:219-221 那段注释的口径，它禁的是 width 与 visibility 两类）。
   // 逐条扫尺寸读取，只放行 detailHeader：`\.width\b` 单条会漏掉 `promptField.implicitWidth`
@@ -1261,9 +1528,11 @@ test('the generate entry lives in the header listTools slot', async () => {
     tools,
     /display:\s*detailHeader\.pinnedActions \|\| detailHeader\.compactExpandedActions\s*\?\s*AbstractButton\.IconOnly\s*:\s*AbstractButton\.TextBesideIcon/,
   );
+  // 图标态那颗的宽度 = glyph 槽 16 + 左右内边距（右距镜像左距），默认档 12 出 40、比「定位」的 36
+  // 宽 4 px，所以图标态单独收 10（用户 2026-12-24 第五项）；窄窗 tightActions 仍照宿主收一寸。
   assert.match(
     tools,
-    /leftPadding:\s*detailHeader\.tightActions \? 5 : EchoControlSize\.buttonPaddingFor\(size\)/,
+    /leftPadding:\s*detailHeader\.tightActions\s*\?\s*5\s*:\s*display === AbstractButton\.IconOnly\s*\?\s*10\s*:\s*EchoControlSize\.buttonPaddingFor\(size\)/,
   );
   // 页面上的另外两半：草稿属性 + 那个把两处的点击都收拢到一页的函数。
   assert.match(source, /property string promptDraft: ""/);
@@ -1332,7 +1601,7 @@ test('the second sticky header carries tabs, search and the sort row', async () 
   );
   assert.match(toolbar, /EchoDetailTabs\s*\{/);
   assert.match(toolbar, /labels: \["歌曲", "歌手"\]/);
-  // 页签计数的两个分量都得钉住：歌曲那格读的是**筛选后**条数 totals.shown（view.ts:246 的
+  // 页签计数的两个分量都得钉住：歌曲那格读的是**筛选后**条数 totals.shown（view.ts:252 的
   // `shown: visible.length`），不是生成总数 totals.total —— 筛过之后两者是不同的数，README 按筛选后写。
   // 只钉 onPicked 那条 ai.view 时，把 shown 换成 total 整套件照绿，所以这里加正向钉 + 反钉。
   assert.match(

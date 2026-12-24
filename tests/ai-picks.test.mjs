@@ -35,6 +35,16 @@ const EXPECTED_FEATURES = [
   // ——`cover` 那条授权只挂在 setFallback 上（:51-57）。contract membership 由下面
   // 'every declared feature exists in the real host contract' 那条遍历自动兜住。
   'cover.themed',
+  // R57 看门狗两条：`ctx.setTimer(WATCH_ID, …, false, cb)` 对应宿主登记的 `timers`
+  // （允许清单 PluginPackage.cpp:270），读 `ctx.player.loading` / `currentTrack` 对应
+  // `playback.currentTrack`（:309）。宿主 `supports()` 只查全局已知表（EchoPluginContext.cpp:131-134），
+  // **不**拦未声明的调用 —— 这两条守的是清单真实性：装包的人据此知道本插件会听播放器的动静。
+  'timers',
+  'playback.currentTrack',
+  // 行内「看歌手 / 看专辑 / 看评论」走 `ctx.ui.navigation.navigate`，对应宿主登记的 `ui.navigation`
+  // （允许清单 PluginPackage.cpp:234）。这条是真闸门：宿主 `EchoPluginNavigation::navigate`
+  // 先 authorize("navigation")（:74-76），未声明 feature 的包在装载期就拿不到 navigation 面。
+  'ui.navigation',
 ];
 
 test('manifest pins the plan-bound values exactly', () => {
@@ -45,7 +55,8 @@ test('manifest pins the plan-bound values exactly', () => {
   assert.equal(MANIFEST.version, '1.0.0');
   assert.equal(
     MANIFEST.description,
-    '说一句话描述想听什么，AI 负责挑歌手、搜歌、去重打散成一队连播。只写临时播放队列，不碰收藏也不建歌单。自备 API Key。',
+    '说一句话描述想听什么，AI 负责挑歌手、搜歌、去重打散成一队连播。队列只写临时播放队列，' +
+      '收藏写进「我喜欢的音乐」，不建新歌单。自备 API Key。',
   );
   assert.equal(MANIFEST.author, 'Oneday5799');
   assert.equal(MANIFEST.license, 'MIT');
@@ -56,7 +67,7 @@ test('manifest pins the plan-bound values exactly', () => {
   assert.equal(MANIFEST.requires.sdkVersion, '>=1.0.0 <2.0.0');
   // 未发布版本不得带 distribution（AGENTS.md）
   assert.equal(MANIFEST.distribution, undefined);
-  assert.deepEqual(MANIFEST.capabilities, ['kugouApi', 'unrestrictedNetwork']);
+  assert.deepEqual(MANIFEST.capabilities, ['kugouApi', 'navigation', 'unrestrictedNetwork']);
   assert.deepEqual(MANIFEST.contexts, ['main']);
   assert.deepEqual(MANIFEST.tags, ['AI', '歌单', 'playlist']);
   // features 比内容而非顺序：后续任务的无害重排不该让门禁变红
@@ -217,11 +228,11 @@ test('normalizeSettings fills defaults and clamps numbers', () => {
   assert.equal(got.model, DEFAULT_SETTINGS.model);
   assert.equal(got.temperature, 2);
   assert.equal(got.size, 1);
-  assert.equal(got.filterLanguage, true);
   assert.equal(normalizeSettings(undefined).apiBase, DEFAULT_SETTINGS.apiBase);
   assert.equal(normalizeSettings('nope').model, DEFAULT_SETTINGS.model);
-  // 设置页要能显式关掉语言过滤，也允许负数温度被钳到 0，Key 必须去掉首尾空白再落盘。
-  assert.equal(normalizeSettings({ filterLanguage: false }).filterLanguage, false);
+  // 语种开关已从设置里删除：旧存档里那个键既不回填、也不原样透传，下一次保存就随整表一起消失。
+  assert.equal('filterLanguage' in normalizeSettings({ filterLanguage: false }), false);
+  // 负数温度被钳到 0（不是报错），Key 必须去掉首尾空白再落盘。
   assert.equal(normalizeSettings({ temperature: -5 }).temperature, 0);
   assert.equal(normalizeSettings({ apiKey: '  sk-1  ' }).apiKey, 'sk-1');
 });
@@ -495,7 +506,7 @@ test('artistMatches matches containment and shared tokens', () => {
 });
 
 /**
- * 终审 S-6 棘轮：`picker.ts:19` 的 SEPARATOR 与 `:29` 的 normalizeKey 字符类是逐字重复的两份
+ * 终审 S-6 棘轮：`picker.ts:28` 的 SEPARATOR 与 `:38` 的 normalizeKey 字符类是逐字重复的两份
  * 正则（Task 5 已认定真重复并 defer 到本轮，本轮裁决仍不做「由同一份字符集生成」的重构——
  * 那要把字符类写成字符串再喂 new RegExp，转义面比现在更容易错）。
  * 替代方案是让它改一处就红：用两个导出的可观测行为分别探这两份集合。
@@ -579,7 +590,7 @@ test('SEPARATOR and normalizeKey stay in lockstep on every separator character',
     assert.equal(
       strips(ch),
       splits(ch),
-      `separator sets diverge on ${label(ch)} — fix both picker.ts:19 and picker.ts:29`,
+      `separator sets diverge on ${label(ch)} — fix both picker.ts:28 and picker.ts:38`,
     );
   }
 });
@@ -688,12 +699,12 @@ test('filterLanguage falls back to unfiltered when nothing survives', () => {
     song({ hash: '2'.repeat(32), language: '粤语' }),
   ];
   assert.deepEqual(
-    filterLanguage(list, '粤语', true).map((x) => x.hash),
+    filterLanguage(list, '粤语').map((x) => x.hash),
     ['2'.repeat(32)],
   );
-  assert.equal(filterLanguage(list, '', true).length, 2);
-  assert.equal(filterLanguage(list, '韩语', true).length, 2);
-  assert.equal(filterLanguage(list, '粤语', false).length, 2);
+  // 空语种 = 没有收窄意图（AI 没定语种），整表放行；它不再有「用户关了开关」这一层含义。
+  assert.equal(filterLanguage(list, '').length, 2);
+  assert.equal(filterLanguage(list, '韩语').length, 2);
   // 宿主的 language 常是「粤语/国语」这种复合串；只按相等匹配就一条不剩，然后整批原样放行，等于没过滤。
   assert.deepEqual(
     filterLanguage(
@@ -702,7 +713,6 @@ test('filterLanguage falls back to unfiltered when nothing survives', () => {
         song({ hash: '5'.repeat(32), language: '国语' }),
       ],
       '粤语',
-      true,
     ).map((x) => x.hash),
     ['4'.repeat(32)],
   );
@@ -956,9 +966,10 @@ import {
 
 const hex = (seed) => String(seed).padEnd(32, '0');
 
-function kugouRow(seed, title, artist, albumId) {
+/** 第 4 个参数覆盖搜索行的 `id`（酷狗 MixSongID，插件把它当 songId 的来源），不是专辑号。 */
+function kugouRow(seed, title, artist, rowId) {
   return {
-    id: albumId || 'mix-' + seed,
+    id: rowId || 'mix-' + seed,
     hash: hex(seed),
     title: title,
     artists: [{ id: 'a1', name: artist }],
@@ -1039,6 +1050,86 @@ test('toCandidate keeps the album pair from the kugou DTO', () => {
   );
   assert.equal(long.album.length, 1024);
   assert.equal(long.albumId.length, 64);
+});
+
+test('toCandidate keeps the mix-song id that the host needs as songId', () => {
+  // R55：搜索行的 id 就是酷狗 MixSongID（crates/echo-api/src/module/search.rs:390-400 → SongSummary.id，
+  // SDK 里声明为 string，packages/sdk/index.d.ts:4224-4234），宿主拿它当「专辑音频身份」，也正是
+  // 队列载荷 songId 该填的数（缺它会让宿主把自己解析出来的曲目判成另一首歌，见 queue.ts 头注）。
+  const row = kugouRow('e1', '岁月如歌', '陈奕迅', '611315678');
+  assert.equal(row.id, '611315678', '夹具第 4 参喂的是行 id，不是 album_id');
+  assert.equal(toCandidate(row, '陈奕迅').songId, '611315678');
+  // 与专辑两键同口径：trim 在这里做，长度压到 64，判型不在这层。
+  assert.equal(toCandidate({ hash: 'b'.repeat(32), title: 'x', id: '  611  ' }, '').songId, '611');
+  assert.equal(
+    toCandidate({ hash: 'b'.repeat(32), title: 'x', id: '7'.repeat(200) }, '').songId.length,
+    64,
+  );
+  // 缺省 / null / 数字都必须落空串，不能变成 'null' 或 '72771' 这种凭类型猜来的东西。
+  assert.equal(toCandidate({ hash: 'b'.repeat(32), title: 'x' }, '').songId, '');
+  assert.equal(toCandidate({ hash: 'b'.repeat(32), title: 'x', id: null }, '').songId, '');
+  assert.equal(toCandidate({ hash: 'b'.repeat(32), title: 'x', id: 72771 }, '').songId, '');
+  // artistSongs 那条路在 album_audio_id 为空时把 id 填成 hash（artist_audios_new.rs:300-304）。
+  // 那不是歌曲号，但也不在这层丢弃：进不进队列键由 queue.ts 的十进制闸统一判。
+  assert.equal(
+    toCandidate({ hash: 'b'.repeat(32), title: 'x', id: 'b'.repeat(32) }, '').songId,
+    'b'.repeat(32),
+  );
+});
+
+test('toCandidate keeps the numeric artist ids beside the names', () => {
+  // 酷狗行的 artists[] 就是 ArtistRef{id, name}（SDK KugouDto_domain_ArtistRef），宿主把同一形状
+  // 交给行内歌手链接（catalogArtistLinks，PlaybackTrack.cpp:44-52）—— 有 id 才谈得上跳转。
+  const row = toCandidate(
+    {
+      hash: 'b'.repeat(32),
+      title: 'x',
+      artists: [
+        { name: ' Beyond ', id: ' 9527 ' },
+        { name: '刘德华', id: '1566' },
+      ],
+    },
+    '',
+  );
+  assert.deepEqual(
+    row.artistRefs,
+    [
+      { name: 'Beyond', id: '9527' },
+      { name: '刘德华', id: '1566' },
+    ],
+    '两侧空白吃掉，与 albumId / songId 那组用例同一口径（上面 :1058 起）',
+  );
+  assert.equal(row.artist, 'Beyond / 刘德华', '点名列必须由同一批 refs 拼出来，两处不许分叉');
+  // 判型与 songId 同一条闸（queue.ts 的 isUsableSongId）：目标页自己 toULongLong，
+  // 非十进制与全零都落到「歌手标识无效」（ArtistDetailContext.cpp:391-394），留着只会点出个坏页。
+  const junk = (id) =>
+    toCandidate({ hash: 'b'.repeat(32), title: 'x', artists: [{ name: 'X', id }] }, '').artistRefs;
+  assert.deepEqual(junk('kugou:' + 'b'.repeat(32)), [{ name: 'X', id: '' }]);
+  assert.deepEqual(junk('0'), [{ name: 'X', id: '' }]);
+  assert.deepEqual(junk('000'), [{ name: 'X', id: '' }]);
+  assert.deepEqual(junk('1'.repeat(20)), [{ name: 'X', id: '' }], '超 19 位连 quint64 都装不下');
+  assert.deepEqual(junk(undefined), [{ name: 'X', id: '' }]);
+  // 裸数字同样不收：宿主递给插件之前已经把 id / *_id 折成十进制串
+  // （EchoPluginKugou.cpp:18-39 publicValue），收到 number 说明来源不是那条路，宁缺毋滥 ——
+  // 与 songId 那组里 `id: 72771` 落空串是同一条决定（:1067）。
+  assert.deepEqual(junk(9527), [{ name: 'X', id: '' }]);
+  // 没名字的行丢掉（沿用今天 artists 的 filter），只剩名字的那位照样能显示、不能跳。
+  assert.deepEqual(
+    toCandidate(
+      { hash: 'b'.repeat(32), title: 'x', artists: [{ name: '  ', id: '1' }, { name: 'X' }] },
+      '',
+    ).artistRefs,
+    [{ name: 'X', id: '' }],
+  );
+  // 只有 artist 单串的老形状（部分行确实这样回）：refs 留空数组，由投影层走回落拆串。
+  assert.deepEqual(
+    toCandidate({ hash: 'b'.repeat(32), title: 'x', artist: 'Solo' }, '').artistRefs,
+    [],
+  );
+  assert.deepEqual(
+    toCandidate({ hash: 'b'.repeat(32), title: 'x', artists: 'Beyond' }, '').artistRefs,
+    [],
+  );
 });
 
 test('collectCandidates resolves artists then pulls hot songs', async () => {
@@ -1136,7 +1227,7 @@ test('resolvePlanCandidates enriches language through songPrivileges', async () 
   const out = await resolvePlanCandidates(
     ctx,
     { artists: ['陈奕迅'], songs: [], lang: '粤语' },
-    { size: 10, filterLanguage: true },
+    { size: 10 },
   );
   assert.deepEqual(
     out.candidates.map((c) => c.hash),
@@ -1148,29 +1239,263 @@ test('resolvePlanCandidates enriches language through songPrivileges', async () 
   assert.deepEqual(asked, [2]);
 });
 
+test('the privilege round backfills a songId the search row did not carry', async () => {
+  // R55 顺带收益：songPrivileges 的 song_id 来自 resource.album_audio_id
+  // （crates/echo-api/src/module/privilege_lite.rs:236），正是宿主 stableKey 要吃的那个数。
+  // 夹具故意用 kugouRow 的默认 id（'mix-e1'，非十进制）模拟 artistSongs 拿不到 album_audio_id 的行，
+  // 一次本来就要发的请求顺手把可用歌曲号补回来 —— 补不上也不该坏事，见下一条。
+  const { ctx } = hostKugou((method) => {
+    if (method === 'songPrivileges')
+      return [
+        { hash: hex('e1'), language: '粤语', song_id: '611315678' },
+        { hash: hex('e2'), language: '粤语', song_id: null },
+        { hash: hex('e3'), language: '粤语', song_id: '888' },
+      ];
+    if (method === 'search')
+      return { kind: 'artists', page: { items: [{ id: '7', name: '陈奕迅' }] } };
+    return {
+      items: [
+        kugouRow('e1', '岁月如歌', '陈奕迅'),
+        kugouRow('e2', 'K歌之王', '陈奕迅'),
+        kugouRow('e3', '今日事', '陈奕迅', '111'),
+      ],
+    };
+  });
+  const out = await resolvePlanCandidates(
+    ctx,
+    { artists: ['陈奕迅'], songs: [], lang: '粤语' },
+    { size: 10 },
+    { privilegeChunk: 30 },
+  );
+  assert.equal(out.candidates.length, 3, '三条都过语种闸，才测得到「补上」与「不覆盖」');
+  const byHash = {};
+  for (const item of out.candidates) byHash[item.hash] = item;
+  assert.equal(byHash[hex('e1')].songId, '611315678');
+  // 补不到就保持原样（'mix-e2' 仍是非十进制），既不伪造也不清空。
+  assert.equal(byHash[hex('e2')].songId, 'mix-e2');
+  // 搜索行自带的歌曲号更权威（MixSongID 就是宿主认的专辑音频身份），不能被 privilege 的另一个数盖掉。
+  assert.equal(byHash[hex('e3')].songId, '111');
+});
+
 /**
- * 终审 S-3：开关关掉的是「花一次网络往返去补语种」这件事本身，不只是「补完不过滤」。
- * kugou.ts 里 attachLanguages 与 filterLanguage 同处一个 `if`，把条件写成
- * `settings.filterLanguage !== false || true` 之类仍能过上一条用例，这里专门盯假分支：
- * 一轮 30 首就是 1 个多余请求，用户等的是它。
+ * 分块补全的三条独立棘轮，都要「一次问一首」才暴露得出来（默认 chunk=30 时它们互相掩盖）：
+ * 1. 每片只回填本片（`for (const item of slice)` 写成 `of list` 后，后一片会把前一片已补的语种抹成
+ *    未知 —— 片数越多丢得越狠，最后只剩最后一片有语种，比整批失败还糟）。
+ * 2. 响应行的 hash 大小写不敏感（酷狗按原样回吐我们发过去的 hash，宿主 privilege_lite 也给大写形；
+ *    建 `byHash` 时不 lowercase 就一律查不到，语种与歌曲号同时补不上）。
+ * 3. 「这个 id 能不能当歌曲号」在补全侧和入队侧是同一条规则：19 位上界或全零判定一旦只在
+ *    `queue.ts` 生效，搜索行里那个「发不出去」的 id 就会挡住 privilege 的可用号，最终整行没有 songId。
  */
-test('resolvePlanCandidates skips songPrivileges entirely when the language filter is off', async () => {
+test('privilege chunks enrich only their own rows and fold the response hash case', async () => {
+  const privs = {
+    [hex('e1')]: { language: '粤语', song_id: '611315678' },
+    [hex('e2')]: { language: '粤语', song_id: '123456' },
+    [hex('e3')]: { language: '粤语', song_id: '777' },
+    [hex('e4')]: { language: '国语', song_id: '999' },
+  };
+  const asked = [];
+  const { ctx } = hostKugou((method, args) => {
+    if (method === 'songPrivileges') {
+      asked.push(args.resources.length);
+      // 忠实桩：只答这次问到的 resources，不像夹具那样一次给全表。
+      return args.resources.map((res) => {
+        const key = String(res.hash).toLowerCase();
+        const hit = privs[key];
+        return {
+          hash: key === hex('e2') ? key.toUpperCase() : res.hash,
+          language: hit.language,
+          song_id: hit.song_id,
+        };
+      });
+    }
+    if (method === 'search')
+      return { kind: 'artists', page: { items: [{ id: '7', name: '陈奕迅' }] } };
+    return {
+      items: [
+        kugouRow('e1', '岁月如歌', '陈奕迅', '0'),
+        kugouRow('e2', 'K歌之王', '陈奕迅'),
+        kugouRow('e3', '今日事', '陈奕迅', '9'.repeat(20)),
+        kugouRow('e4', '不要爱情', '陈奕迅', '111'),
+      ],
+    };
+  });
+  const out = await resolvePlanCandidates(
+    ctx,
+    { artists: ['陈奕迅'], songs: [], lang: '粤语' },
+    { size: 10 },
+    { privilegeChunk: 1 },
+  );
+  assert.deepEqual(asked, [1, 1, 1, 1], 'privilegeChunk: 1 就该一次问一首');
+  assert.equal(out.candidates.length, 3, 'e4 是国语，语种补上后必须被滤掉');
+  const byHash = {};
+  for (const item of out.candidates) byHash[item.hash.toLowerCase()] = item;
+  for (const item of out.candidates) assert.equal(item.language, '粤语');
+  assert.equal(
+    byHash[hex('e1')].songId,
+    '611315678',
+    "搜索行的 '0' 在宿主那边就是 songId==0，不能算「已经有歌曲号」而挡住补全",
+  );
+  assert.equal(byHash[hex('e2')].songId, '123456', '响应行给大写 hash 也要查得到');
+  assert.equal(
+    byHash[hex('e3')].songId,
+    '777',
+    '20 位 id 发给宿主会被 toULongLong 判溢出，不能算可用而挡住补全',
+  );
+});
+
+test('a failed privilege round leaves the search-row songId untouched', async () => {
+  // attachLanguages 半途失败时把整张表的 language 抹回未知（kugou.ts:100-106 的 catch 分支），那是为了让语种过滤
+  // 公平。songId 不参与过滤，没有「独享机会」的问题，失败时不该被一并抹掉 —— 少一个可用歌曲号
+  // 就少一首能正常起播的歌。
+  const { ctx } = hostKugou((method) => {
+    if (method === 'songPrivileges') return { __fail: 'kugou busy', __code: 'busy' };
+    if (method === 'search')
+      return { kind: 'artists', page: { items: [{ id: '7', name: '陈奕迅' }] } };
+    return {
+      items: [
+        kugouRow('e1', '岁月如歌', '陈奕迅', '611315678'),
+        kugouRow('e2', 'K歌之王', '陈奕迅'),
+      ],
+    };
+  });
+  const out = await resolvePlanCandidates(
+    ctx,
+    { artists: ['陈奕迅'], songs: [], lang: '粤语' },
+    { size: 10 },
+  );
+  assert.equal(out.candidates.length, 2, '语种补不上时两首都得留下');
+  assert.deepEqual(
+    out.candidates.map((c) => [c.hash, c.songId]).sort(),
+    [
+      [hex('e1'), '611315678'],
+      [hex('e2'), 'mix-e2'],
+    ].sort(),
+  );
+  for (const item of out.candidates) assert.equal(item.language, '');
+});
+
+/**
+ * 终审 S-3 的意图（别为用不上的东西花网络往返）在 R57 之后收窄成「别为**语种**花往返」，
+ * 而语种开关删掉之后这条前提只剩「AI 没定语种」一种：有 lang 就必然有一轮补语种。
+ * 剩下那一半照旧成立——每行都自带可用 MixSongID 时，一轮 privilege 都不许多发；守卫掉了
+ * 就是每次生成白等几百毫秒。
+ */
+test('no privilege round when every candidate already carries a usable songId', async () => {
   const { ctx, calls } = hostKugou((method, args) => {
     if (method === 'search' && args.kind === 'artist')
       return { kind: 'artists', page: { items: [{ id: '7', name: '陈奕迅' }] } };
     if (method === 'artistSongs')
-      return { items: [kugouRow('e1', '岁月如歌', '陈奕迅'), kugouRow('e2', 'K歌之王', '陈奕迅')] };
+      return {
+        items: [
+          kugouRow('e1', '岁月如歌', '陈奕迅', '611315678'),
+          kugouRow('e2', 'K歌之王', '陈奕迅', '123456'),
+        ],
+      };
     if (method === 'songPrivileges') return [{ hash: hex('e1'), language: '粤语' }];
     return { items: [] };
   });
   const out = await resolvePlanCandidates(
     ctx,
-    { artists: ['陈奕迅'], songs: [], lang: '粤语' },
-    { size: 10, filterLanguage: false },
+    { artists: ['陈奕迅'], songs: [], lang: '' },
+    { size: 10 },
   );
   assert.equal(calls.filter((call) => call.method === 'songPrivileges').length, 0);
-  // 不补语种也不能顺手把候选丢了：两首都得留在列表里（语种为空 → 无命中 → 原样放行）。
+  // 不发语种轮也不能顺手把候选丢了：两首都得留在列表里。
   assert.deepEqual(out.candidates.map((c) => c.hash).sort(), [hex('e1'), hex('e2')].sort());
+  // 没人问过 privilege，就没有任何一路该凭空造出语种来。
+  for (const item of out.candidates) assert.equal(item.language, '');
+});
+
+/**
+ * R57 主用例：没跑语种轮的那一整轮，缺歌曲号的行仍然要被补一轮。
+ * 这是真机 2026-12-24 那个死局的来路——`attachLanguages` 只在 `plan.lang` 非空时才发，没让 AI
+ * 定语种的一整轮完全不补号，全部指望搜索行自带 MixSongID；而 `artistSongs` 的行可以把 `id`
+ * 回填成 hash（宿主 crates/echo-api/src/module/artist_audios_new.rs:300-304），拿不到号的行
+ * 入队就是宿主 `unmatched:<hash>` 那个永远转圈的形状（`queue.ts` 的根因注释）。
+ * 语种开关删除之前还有第二条来路（开关关着、lang 非空），如今那条已经并进这一条里了。
+ * 「只问缺号的行」也在这条钉住：自带可用号的 e1 不许进 resources，否则每单都多问一遍已有答案的东西。
+ */
+test('the songId backfill runs when no language round ran, and asks only the missing rows', async () => {
+  // 补来的号必须是十进制串：非十进制过不了 `isUsableSongId`，用例就会退化成「什么都没补上」。
+  // e4 故意不在表里 —— privilege 答了但没给号，那一行必须保持原样，不许被空串抹掉搜索行的值。
+  const PRIV = { [hex('e2')]: '123456', [hex('e3')]: '789012' };
+  const asked = [];
+  const { ctx } = hostKugou((method, args) => {
+    if (method === 'songPrivileges') {
+      asked.push(args.resources.map((res) => res.hash).sort());
+      return args.resources.map((res) => ({
+        hash: res.hash,
+        language: '国语',
+        song_id: PRIV[String(res.hash).toLowerCase()] || null,
+      }));
+    }
+    if (method === 'search' && args.kind === 'artist')
+      return { kind: 'artists', page: { items: [{ id: '7', name: '陈奕迅' }] } };
+    if (method === 'artistSongs')
+      return {
+        items: [
+          kugouRow('e1', '岁月如歌', '陈奕迅', '611315678'),
+          kugouRow('e2', 'K歌之王', '陈奕迅', '0'),
+          kugouRow('e3', '今日事', '陈奕迅'),
+          kugouRow('e4', '灰色', '陈奕迅'),
+        ],
+      };
+    return { items: [] };
+  });
+  const out = await resolvePlanCandidates(
+    ctx,
+    { artists: ['陈奕迅'], songs: [], lang: '' },
+    { size: 10 },
+  );
+  assert.equal(asked.length, 1, '缺号的三行该合成一轮问，而不是一行一次');
+  assert.deepEqual(
+    asked[0],
+    [hex('e2'), hex('e3'), hex('e4')].sort(),
+    "自带可用号的 e1（含 '0' 与非法串都算没有）不许再问",
+  );
+  const byHash = {};
+  for (const item of out.candidates) byHash[item.hash] = item;
+  assert.equal(byHash[hex('e1')].songId, '611315678', '搜索行自带的 MixSongID 更权威，不能被覆盖');
+  assert.equal(byHash[hex('e2')].songId, '123456', "'0' 在宿主那边等于没有，必须被补上");
+  assert.equal(byHash[hex('e3')].songId, '789012');
+  assert.equal(byHash[hex('e4')].songId, 'mix-e4', 'privilege 答了没给号时保持原样，不许写空串');
+  // 补号轮顺手把 language 也读回来了，但它不许写回去：语种轮讲究整表抹平，只给这几行补上语种
+  // 就是让它们独享匹配机会（`filterLanguage` 见有命中就只回命中项）。
+  for (const item of out.candidates) assert.equal(item.language, '');
+});
+
+/**
+ * 补号轮的失败语义与语种轮**故意不同**，这条把差异钉住：
+ * 语种半途失败要把整表抹回未知（否则已补上的那几片独享匹配机会，见 `kugou.ts` 的 catch 注释），
+ * 歌曲号不参与筛选，失败只丢当前这一片、已补到的绝不回收——少一个可用号就少一首能起播的歌。
+ */
+test('a half-failed backfill keeps the ids it already got and never throws', async () => {
+  const { ctx } = hostKugou((method, args) => {
+    if (method === 'songPrivileges') {
+      const hash = String(args.resources[0].hash);
+      if (hash === hex('e3')) return { __fail: 'kugou busy', __code: 'busy' };
+      return [{ hash: hash, language: '粤语', song_id: '4321' }];
+    }
+    if (method === 'search' && args.kind === 'artist')
+      return { kind: 'artists', page: { items: [{ id: '7', name: '陈奕迅' }] } };
+    if (method === 'artistSongs')
+      return {
+        items: [kugouRow('e2', 'K歌之王', '陈奕迅'), kugouRow('e3', '今日事', '陈奕迅')],
+      };
+    return { items: [] };
+  });
+  const out = await resolvePlanCandidates(
+    ctx,
+    { artists: ['陈奕迅'], songs: [], lang: '' },
+    { size: 10 },
+    { privilegeChunk: 1 },
+  );
+  assert.equal(out.candidates.length, 2, '一片失败不许把候选丢了');
+  const byHash = {};
+  for (const item of out.candidates) byHash[item.hash] = item;
+  assert.equal(byHash[hex('e2')].songId, '4321', '先成功那一片补到的号不许被后面那片抹掉');
+  // 失败那一片保持原样（'mix-e3' 非十进制），既不伪造也不清空。
+  assert.equal(byHash[hex('e3')].songId, 'mix-e3');
 });
 /** 并发上限必须真的起作用：把 `concurrency` 变成摆设的实现在这里会被抓（peak === 1）。 */
 test('collectCandidates keeps artist work inside the concurrency bound and in plan order', async () => {
@@ -1297,7 +1622,7 @@ test('resolvePlanCandidates keeps candidates when songPrivileges fails', async (
   const out = await resolvePlanCandidates(
     ctx,
     { artists: ['陈奕迅'], songs: [], lang: '粤语' },
-    { size: 10, filterLanguage: true },
+    { size: 10 },
   );
   assert.equal(out.candidates.length, 2);
 });
@@ -1360,10 +1685,10 @@ test('resolvePlanCandidates treats a half-failed language batch as unknown for e
   const out = await resolvePlanCandidates(
     ctx,
     { artists: ['陈奕迅'], songs: [], lang: '粤语' },
-    { size: 10, filterLanguage: true },
+    { size: 10 },
     { privilegeChunk: 1 },
   );
-  assert.equal(priv, 2);
+  assert.equal(priv, 3, '语种轮 2 次 + 补号轮 1 次：e1 刚有回话不许重问，e2 那片失败过值得再问');
   assert.equal(out.candidates.length, 2);
 });
 
@@ -1392,7 +1717,7 @@ test(
     const out = await resolvePlanCandidates(
       ctx,
       { artists: ['陈奕迅'], songs: [], lang: '粤语' },
-      { size: 10, filterLanguage: true },
+      { size: 10 },
       { privilegeChunk: -1 },
     );
     // 钳到 1 之后是「逐个问一遍」，两个候选就两次；问到的语种都不匹配，picker 原样放行。
@@ -1424,9 +1749,13 @@ const cand = (over) =>
       cover: '',
       album: '',
       albumId: '',
+      songId: '',
       durationMs: 0,
       language: '',
       artistHint: 'A',
+      artistCover: '',
+      // 故意不给 artistRefs 缺省值：投影层必须吃得下「没有这个键」的候选（老载荷、手工造的桩），
+      // 需要带链接的用例自己传。
     },
     over,
   );
@@ -1463,8 +1792,9 @@ test('projectRows emits the host SongRow shape and keeps the original index', ()
       'resourceId',
       'title',
       'artistText',
+      'artistCover',
     ].sort(),
-    '视图层的行多带一个 durationMs 供排序，发布时由 publicRow 剥掉',
+    '视图层的行多带 durationMs（排序）与 artistCover（歌手卡片墙封面），发布时由 publicRow 剥掉',
   );
   assert.equal(first.index, 0, 'index 必须是候选原序号，不是可见位置');
   assert.equal(first.resourceId, 'kugou:' + 'b'.repeat(32), 'resourceId 与入队 id 同形且小写');
@@ -1474,12 +1804,81 @@ test('projectRows emits the host SongRow shape and keeps the original index', ()
   assert.equal(first.durationText, '5:26');
   assert.deepEqual(
     first.artistLinks,
-    [{ name: 'Beyond / 刘德华', id: '' }],
-    '缺 id 会让宿主 EchoArtistLinks 每次重评估抛错',
+    [
+      { name: 'Beyond', id: '' },
+      { name: '刘德华', id: '' },
+    ],
+    '没有 refs 时走宿主同款回落拆串（PlaybackTrack.cpp:53-58：`[/,，]` 都算分隔），' +
+      '每颗都必须带 id 键 —— 缺字段会让宿主 EchoArtistLinks 每次重评估抛错',
   );
   assert.equal(first.original, false);
   assert.deepEqual(first.privilegeTags, []);
   assert.equal(first.qualityLabel, '', '不显示语种标签，也不许编质量标');
+});
+
+test('projectRows carries artist ids into the chips the host renders', () => {
+  const rows = projectRows([
+    cand({
+      artist: 'Beyond / 刘德华',
+      artistRefs: [
+        { name: 'Beyond', id: '9527' },
+        { name: '刘德华', id: '1566' },
+      ],
+    }),
+  ]);
+  // 有 refs 就一律按 refs 走（宿主同一优先级：catalogArtistLinks 只在 refs 为空时拆串）。
+  assert.deepEqual(
+    rows[0].artistLinks,
+    [
+      { name: 'Beyond', id: '9527' },
+      { name: '刘德华', id: '1566' },
+    ],
+    'EchoArtistLinks 的 navigable 就是 Number(id) > 0（EchoArtistLinks.qml:39-41），id 落到链接才点得动',
+  );
+  // 发布载荷逐颗带 id：页面吃的是 publicRow 之后的行，投影层填对了但被剥掉等于没填。
+  assert.deepEqual(publicRow(rows[0]).artistLinks, rows[0].artistLinks);
+});
+
+test('projectRows bounds the chip strip and the fallback split', () => {
+  // 上限 4：一行是 chip 条不是名单，且整包载荷要留给 setState 的 1 MiB 预算（见 publish 头注）。
+  const many = projectRows([
+    cand({
+      artist: 'A / B / C / D / E / F',
+      artistRefs: [1, 2, 3, 4, 5, 6].map((i) => ({ name: 'A' + i, id: String(i) })),
+    }),
+  ]);
+  assert.deepEqual(
+    many[0].artistLinks.map((link) => link.name),
+    ['A1', 'A2', 'A3', 'A4'],
+  );
+  // 每颗各钳 80，不整串钳：整串钳法会把后面的歌手连名字一起削掉。
+  const long = projectRows([
+    cand({ artist: 'x'.repeat(200), artistRefs: [{ name: 'x'.repeat(200), id: '7' }] }),
+  ]);
+  assert.equal(long[0].artistLinks[0].name.length, 80);
+  assert.equal(long[0].artistLinks[0].id, '7');
+  // 回落拆串认三种分隔符，空白与空段吃掉（与宿主 :54-57 逐条同形）。
+  assert.deepEqual(projectRows([cand({ artist: ' A，B / C,, D , ' })])[0].artistLinks, [
+    { name: 'A', id: '' },
+    { name: 'B', id: '' },
+    { name: 'C', id: '' },
+    { name: 'D', id: '' },
+  ]);
+  // 没歌手就是没链接：空数组，不是 [{name:'', id:''}] —— 宿主行按 length > 0 决定这块画不画。
+  assert.deepEqual(projectRows([cand({ artist: '   ' })])[0].artistLinks, []);
+  // 只有 refs 里那位有名有姓：名字空的条目丢掉，别让 chip 画出个能点的空白。
+  assert.deepEqual(
+    projectRows([
+      cand({
+        artist: 'X',
+        artistRefs: [
+          { name: '', id: '1' },
+          { name: 'X', id: '2' },
+        ],
+      }),
+    ])[0].artistLinks,
+    [{ name: 'X', id: '2' }],
+  );
 });
 
 test('projectRows truncates every text field to the payload budget', () => {
@@ -1512,6 +1911,11 @@ test('publicRow drops the sort-only durationMs and matches folds case across thr
   const box = publicRow(row);
   assert.equal(Object.keys(box).length, 13);
   assert.equal('durationMs' in box, false, '载荷里多一个键就多一处能被宿主挑毛病的地方');
+  assert.equal(
+    'artistCover' in box,
+    false,
+    '歌手头像是装配层内部键，加进 ROW_KEYS 就给宿主 SongRow 塞了个没人认的列',
+  );
   assert.equal(box.durationText, '5:26');
   assert.equal(matches(row, ''), true, '空查询不过滤');
   assert.equal(matches(row, 'del'), true);
@@ -1695,21 +2099,43 @@ test('applyView keeps ties stable by original index so re-sorting never shuffles
 
 test('aggregateArtists splits multi-artist rows and keeps first-seen order', () => {
   const rows = projectRows([
-    cand({ hash: '1'.repeat(32), artist: 'Beyond' }),
-    cand({ hash: '2'.repeat(32), artist: 'Beyond / 黄家驹' }),
+    cand({
+      hash: '1'.repeat(32),
+      artist: 'Beyond',
+      artistCover: 'https://a/1.jpg',
+      cover: 'https://c/1.jpg',
+    }),
+    cand({ hash: '2'.repeat(32), artist: 'Beyond / 黄家驹', cover: 'https://c/2.jpg' }),
     cand({ hash: '3'.repeat(32), artist: '周杰伦' }),
     cand({ hash: '4'.repeat(32), artist: '' }),
   ]);
   const got = aggregateArtists(rows);
   assert.deepEqual(
-    got.map((a) => [a.name, a.count]),
+    got.map((a) => [a.title, a.extraText, a.resourceId]),
     [
-      ['Beyond', 2],
-      ['黄家驹', 1],
-      ['周杰伦', 1],
+      ['Beyond', '2 首', 'Beyond'],
+      ['黄家驹', '1 首', '黄家驹'],
+      ['周杰伦', '1 首', '周杰伦'],
     ],
   );
-  assert.equal(got[0].sample, 'T');
+  // 键名逐字对齐宿主 ContentCard 的 6 个 required string 角色：缺一个都要等页面装载时才炸。
+  assert.deepEqual(Object.keys(got[0]).sort(), [
+    'artistText',
+    'coverUrl',
+    'durationText',
+    'extraText',
+    'resourceId',
+    'title',
+  ]);
+  assert.equal(
+    got[0].coverUrl,
+    'https://a/1.jpg',
+    '有头像就不许拿专辑封面顶（两者同行时头像优先）',
+  );
+  assert.equal(got[1].coverUrl, 'https://c/2.jpg', '点名列那批没头像，退回该行专辑封面');
+  assert.equal(got[2].coverUrl, '', '两处都空就交空串给 EchoCover 占位，不许编一个链接');
+  assert.equal(got[0].artistText, '', 'artist 模式副标题读 extraText，这一键留空串占位');
+  assert.equal(got[0].durationText, '', '歌手卡不报时长');
 });
 
 test('summarize reports shown versus total and an empty-safe duration', () => {
@@ -1912,6 +2338,8 @@ function hostPlaylist(state) {
         return `tracks[${index}].durationMs must be finite and within 0..86400000`;
       for (const field of ['albumId', 'songId']) {
         // 宿主对缺省键用 map.value(field, '0')（:112）——不带键合法，带键就必须十进制串。
+        // 桩照宿主一样收 '0'：全零在 parse 面合法，只是当不了身份键（PlaybackTrack.h:56-63），
+        // 所以「全零整键省略」是插件侧判定，由 toQueueTrack 的用例钉，本桩不复核、也别加严。
         if (track[field] !== undefined && !decimalId.test(track[field]))
           return `tracks[${index}].${field} must be an unsigned integer string`;
       }
@@ -2111,6 +2539,134 @@ test('toQueueTrack carries the album pair inside the host whitelist', async () =
   assert.equal(empty.ok, false, '空批次必须自己挡在宿主调用之前');
 });
 
+/**
+ * R55 —— 真机「点歌后一直转圈，封面歌词都到了」的载荷侧修法。
+ * 宿主链路（D:/Code/EchoMusicNext，只读核对）：
+ * - PlaybackTrack::stableKey()（services/library/PlaybackTrack.h:56-63）：本地路径为空时（在线曲目都
+ *   如此）songId==0 且有 hash 是 `"unmatched:"+hash`，否则是 `id+"/"+hash`；
+ * - 插件载荷不写 songId → 宿主 parse 用缺省 `"0"`（EchoPluginPlaylist.cpp:111-121）→ songId=0；
+ * - PlaybackSourceRequest 拿到 privilege_lite 后把 songId 改写成真实歌曲号
+ *   （services/playback/PlaybackSourceRequest.cpp:445-446），再发 privilegesReady / resolved（:464、:641）；
+ * - PlaybackService 两个处理器都以 `track.stableKey() != m_track.stableKey()` 开头
+ *   （services/playback/PlaybackService.cpp:279、:293）——改写就发生在被跳过的这条信号上，
+ *   两边永远对不上，已解析好的 URL 不会交给播放器，m_loading 只有失败/停止路径会清 → 无限转圈。
+ * 写进真实十进制 songId 让 stableKey 在改写前后同形（宿主自己曲库的行就是这么发的，它们播放正常），
+ * 是不改宿主唯一走得通的方向。判型比 albumId 更严：除十进制外还排除全零，因为宿主
+ * `toULongLong()` 之后 `'0'` 就是 songId==0，写它与漏键落到同一个 unmatched 分支。
+ */
+test('toQueueTrack sends a decimal songId so the host keeps the track it resolved', async () => {
+  const track = toQueueTrack(cand({ hash: 'A'.repeat(32), songId: '611315678' }));
+  assert.equal(track.songId, '611315678');
+  // 键集闸：songId 与 albumId 各自独立进键（夹具默认 albumId 为空，所以这里是 8 键）。
+  assert.deepEqual(Object.keys(track).sort(), [
+    'album',
+    'artist',
+    'cover',
+    'durationMs',
+    'hash',
+    'id',
+    'songId',
+    'title',
+  ]);
+  // 两个都有才是 9 键。
+  assert.deepEqual(
+    Object.keys(
+      toQueueTrack(cand({ hash: 'a'.repeat(32), albumId: '72771', songId: '611' })),
+    ).sort(),
+    ['album', 'albumId', 'artist', 'cover', 'durationMs', 'hash', 'id', 'songId', 'title'],
+  );
+  assert.equal(
+    Object.keys(track).some((key) => !FIELDS.includes(key)),
+    false,
+    'songId 也在宿主白名单里，越界的键整批拒收',
+  );
+  // id 不动：页面高亮/定位/去重都按 resourceId（kugou:<hash>）匹配，改成歌曲号会让本轮列表对不上。
+  assert.equal(track.id, 'kugou:' + 'a'.repeat(32));
+
+  // 非十进制整键省略：'mix-1' 是夹具里 artist_audios_new 拿不到 album_audio_id 时回填的 hash 之外的
+  // 垃圾形状，32 位 hash 是它回填 hash 的形状（artist_audios_new.rs:300-304），两者都不能当歌曲号发。
+  for (const junk of [
+    'mix-1',
+    'b'.repeat(32),
+    'q'.repeat(200),
+    '0x1f',
+    ' 12',
+    '12.5',
+    '1'.repeat(21),
+    '-3',
+    '',
+  ]) {
+    assert.equal(
+      'songId' in toQueueTrack(cand({ hash: 'a'.repeat(32), songId: junk })),
+      false,
+      `非十进制的 ${JSON.stringify(junk)} 必须整键省略，写进去会让整批 replace 被宿主判 InvalidArgument`,
+    );
+  }
+  // 合法边界：1 位、19 位、前导零但非全零的 '007' 都进键；>ULLONG_MAX 的 20 位省略（宿主判溢出即
+  // InvalidArgument，整批拒收）。
+  assert.equal(toQueueTrack(cand({ hash: 'a'.repeat(32), songId: '7' })).songId, '7');
+  assert.equal(toQueueTrack(cand({ hash: 'a'.repeat(32), songId: '007' })).songId, '007');
+  assert.equal(
+    toQueueTrack(cand({ hash: 'a'.repeat(32), songId: '7'.repeat(19) })).songId,
+    '7'.repeat(19),
+  );
+  // 全零单独排除：宿主 parse 收得下，但 toULongLong 之后就是 songId==0 —— 写它与不写同形，
+  // 却会让「这一行有歌曲号」在两处判定里成立，挡住 privilege 侧真正可用的号。
+  for (const zero of ['0', '00', '0000000000000']) {
+    assert.equal(
+      'songId' in toQueueTrack(cand({ hash: 'a'.repeat(32), songId: zero })),
+      false,
+      `全零的 ${JSON.stringify(zero)} 当不了歌曲号，必须整键省略`,
+    );
+  }
+  assert.equal(
+    'songId' in toQueueTrack(cand({ hash: 'a'.repeat(32), songId: '9'.repeat(20) })),
+    false,
+  );
+  // 缺字段（老候选对象）不许变成 'undefined' 或键存在但值为空。
+  assert.equal('songId' in toQueueTrack({ hash: 'a'.repeat(32), title: 'x' }), false);
+  assert.equal('songId' in toQueueTrack(), false);
+});
+
+test('a decimal songId survives the whole chain into the host queue', async () => {
+  // 端到端（与 albumId 那条同形）：真实搜索行的 MixSongID 一路走到 replace 载荷，且在忠实桩下 ok。
+  const { ctx } = hostKugou((method) => {
+    if (method === 'search')
+      return { kind: 'artists', page: { items: [{ id: '9527', name: 'Beyond' }] } };
+    return { items: [kugouRow('b1', '海阔天空', 'Beyond', '611315678')] };
+  });
+  const got = await resolvePlanCandidates(
+    ctx,
+    { artists: ['Beyond'], songs: [], lang: '' },
+    { size: 10 },
+  );
+  assert.equal(got.candidates.length, 1);
+  assert.equal(
+    got.candidates[0].songId,
+    '611315678',
+    'lang 为空时不发 songPrivileges 也要有歌曲号',
+  );
+  const state = { calls: [], appendCalls: [] };
+  const result = await enqueue(
+    hostPlaylist(state),
+    got.candidates.map(toQueueTrack),
+    'AI · Beyond',
+    0,
+  );
+  assert.equal(result.ok, true, result.error);
+  assert.equal(state.calls[0].tracks[0].songId, '611315678');
+  assert.equal(state.calls[0].tracks[0].id, 'kugou:' + hex('b1'));
+});
+
+test('the songId stays out of the ui.state row projection', () => {
+  // ui.state 有 1 MiB 上限，且宿主 SongRow 只认那 13 个键（见 HOST_ROW_KEYS 注）。歌曲号属于队列载荷，
+  // 不是行身份 —— 行身份是 resourceId（kugou:<hash>），页面高亮/定位/去重都按它匹配。
+  const [row] = projectRows([cand({ hash: 'A'.repeat(32), songId: '611315678' })]);
+  assert.equal('songId' in row, false, 'songId 漏进 ui.rows 就是白占 1 MiB 配额');
+  assert.equal('songId' in publicRow(row), false);
+  assert.equal(row.resourceId, 'kugou:' + 'a'.repeat(32));
+});
+
 test('the host playlist stub really enforces the parse gates it claims', async () => {
   // R2 F2.5 桩见证：桩的严格性本身要有测试引用，否则下一轮又会像 F1 那样被悄悄放宽。
   // 全部手拼载荷、不经过 toQueueTrack —— 这里钉的是桩，不是实现。
@@ -2236,7 +2792,7 @@ test('enqueue refuses an empty track list without touching the host', async () =
   assert.equal(got.ok, false);
   assert.equal(got.error, '歌单是空的，先生成一份。');
   assert.equal(state.calls.length, 0);
-  // 复审建议 3：S-9 把两处文案合成同一句，可这句在真实调用链上永远够不着（`entry.ts:194` 先拦），
+  // 复审建议 3：S-9 把两处文案合成同一句，可这句在真实调用链上永远够不着（`entry.ts:354-357` 先拦），
   // 于是"统一"本身没有牙 —— 分叉只能靠人眼发现。直接对两份源码断言同一句字面串都在。
   const [queueSrc, entrySrc] = await Promise.all([
     readFile(new URL('../plugins/ai-picks/src/queue.ts', import.meta.url), 'utf8'),
@@ -2362,17 +2918,50 @@ function beyondKugou(method, args) {
  * 全套宿主替身。每个接口都返回 operation（`{ state, result, errorMessage }`），
  * 因为宿主就是同步返回 EchoPluginOperation；写成 thenable 会让 awaitOperation 全抛。
  */
+/**
+ * Qt 信号的桩：`connect` / `disconnect` 记账，`emit()` 由用例触发。
+ * 形状对应宿主两个带 NOTIFY 的 Q_PROPERTY：`currentTrack`（`EchoPluginPlayer.h:60`）与
+ * `loading`（:74）；插件把观察器挂到 `loadingChanged` / `currentTrackChanged` 上、卸载时摘下来。
+ * `listeners` 暴露给用例数，因为「摘干净」这件事只有数得出来才成立，光断言「调过 disconnect」是空断言。
+ */
+function mkSignal(state, name) {
+  const listeners = [];
+  state.signals[name] = {
+    listeners,
+    connect: (fn) => listeners.push(fn),
+    disconnect: (fn) => {
+      const at = listeners.indexOf(fn);
+      if (at >= 0) listeners.splice(at, 1);
+    },
+    emit: () => listeners.slice().forEach((fn) => fn()),
+  };
+  return state.signals[name];
+}
+
 function fullHost(script) {
   const conf = script || {};
+  // 宿主把 `currentAccountUserId()` 折成字符串给出，**未登录是 '0'**（EchoPluginKugou.cpp:115-120）。
+  // 收藏那条链现在先问「这张歌单是不是我的」（UserPlaylistModel::cloudIdAt :254-263 同判据），
+  // 桩必须给得出账号：默认一个已登录的号，用例用 `conf.userId` 改成未登录或换号。
+  const uid = conf.userId === undefined ? '42' : String(conf.userId);
   const state = {
     calls: [],
     appendCalls: [],
     kugouCalls: [],
+    readCalls: [],
     netCalls: [],
     ioWrites: [],
     heldWrites: [],
     heldAppends: [],
     heldReplaces: [],
+    heldKugou: [],
+    timers: [],
+    signals: {},
+    disposeHooks: [],
+    // 跳转面（T1）：每次 navigate 的入参按调用时刻深拷贝记账，用例断言的是「传了什么路由与 id」。
+    navigations: [],
+    // 播放器读侧（R57 看门狗）：用例直接改这几个字段再发信号，就像宿主自己变了一样。
+    playerBox: Object.assign({ loading: false, hash: '', songId: '1' }, conf.player || {}),
     toasts: [],
     commands: {},
     ui: {},
@@ -2428,10 +3017,58 @@ function fullHost(script) {
         state.kugouCalls.push({ method, args });
         const value = typeof conf.kugou === 'function' ? conf.kugou(method, args) : conf.kugou;
         if (value && value.__fail) return failOp(value.__fail, 'KugouBusy');
+        // `__hold`：把这趟酷狗往返停在未决态，由用例 `settle(result)` 放行。收藏那两条闸
+        // （「一次只放行一笔写」、「往返期间换代会哑掉」）只有在途往返测得出来 —— 同步落定的
+        // 桩里「在途」这个状态压根不存在，测试会绿得毫无意义。形状照上面 `holdWrites`。
+        if (value && value.__hold) {
+          const listeners = [];
+          const op = {
+            state: 1,
+            result: undefined,
+            completed: {
+              connect: (fn) => listeners.push(fn),
+              disconnect: (fn) => {
+                const at = listeners.indexOf(fn);
+                if (at >= 0) listeners.splice(at, 1);
+              },
+            },
+            settle: (result) => {
+              op.state = 2;
+              op.result = result === undefined ? { outcomes: [] } : result;
+              listeners.slice().forEach((fn) => fn());
+            },
+          };
+          state.heldKugou.push(op);
+          return op;
+        }
         return opOk(value || { items: [] });
       },
+      account: { userId: uid, loggedIn: uid !== '' && uid !== '0', revision: '1' },
     },
     playlist: {
+      // 读回侧照抄宿主形状（`EchoPluginPlaylist.cpp:22-47`）：`snapshot` 是每次现取的属性数组、
+      // `tracks(key, offset, limit)` 是同步方法且**默认 limit=100**、越界条件一律回空表。
+      // 键逐字比对（`PlaybackQueueCatalog.cpp:35-41`），插件传短 id 时必须什么都读不到。
+      // 用 getter 而不是建好就冻结：宿主每读一次都是新建的 QVariantList，代次与内容会随并发写入变。
+      get snapshot() {
+        return (conf.stored || []).map((q, i) => ({
+          key: 'plugin/ai-picks/' + (q.id || 'temp'),
+          title: q.title === undefined ? 'AI · 队列' + i : q.title,
+          count: (q.rows || []).length,
+          currentIndex: q.active ? 0 : -1,
+          revision: q.revision === undefined ? String(i + 1) : q.revision,
+          active: q.active === true,
+        }));
+      },
+      tracks: (key, offset, limit) => {
+        const from = offset === undefined ? 0 : offset;
+        const size = limit === undefined ? 100 : limit;
+        state.readCalls.push({ key, offset: from, limit: size });
+        const hit = (conf.stored || []).find((q) => 'plugin/ai-picks/' + (q.id || 'temp') === key);
+        if (!hit) return [];
+        if (from < 0 || !(size >= 1 && size <= 500)) return [];
+        return (hit.rows || []).slice(from, from + size);
+      },
       replace: (id, title, tracks, start) => {
         // 有意的轻桩：只记录调用 + 可注失败，不跑 validateTracks —— 载荷合法性由 hostPlaylist
         // 忠实桩与 toQueueTrack 用例在队列层钉（见其头注与本文件端到端那条），这里是路由层分工，不是漏抄。
@@ -2527,6 +3164,16 @@ function fullHost(script) {
         state.ui = values;
         return true;
       },
+      // 宿主 `ctx.ui.navigation.navigate(target)`（EchoPluginNavigation.cpp:48-95）：同步回一个
+      // operation，路由白名单 / 字段越界 / 未授权都在回包里。桩按调用时刻深拷贝入参记账，
+      // 用例才读得到「插件到底传了哪个路由名与哪种形状的 id」。
+      navigation: {
+        navigate: (target) => {
+          state.navigations.push(JSON.parse(JSON.stringify(target ?? null)));
+          if (conf.navigateFail) return failOp(conf.navigateFail, conf.navigateCode);
+          return opOk(undefined);
+        },
+      },
       state: {},
     },
     registerCommand: (id, callback) => {
@@ -2540,17 +3187,63 @@ function fullHost(script) {
       warning: (m) => state.toasts.push(['warning', m]),
       dismiss() {},
     },
-    onDispose: () => ({ dispose() {} }),
-    setTimer: () => ({ dispose() {} }),
+    player: {
+      // 宿主这两个都是 Q_PROPERTY（`EchoPluginPlayer.h:60` 与 loading 那一族）：读一次取一次现值，
+      // 所以用 getter 接 `playerBox`，用例改盒子就等于宿主变了。
+      get loading() {
+        return state.playerBox.loading;
+      },
+      get currentTrack() {
+        return { hash: state.playerBox.hash, songId: state.playerBox.songId };
+      },
+      loadingChanged: mkSignal(state, 'loadingChanged'),
+      currentTrackChanged: mkSignal(state, 'currentTrackChanged'),
+    },
+    onDispose: (callback) => {
+      state.disposeHooks.push(callback);
+      return { dispose() {} };
+    },
+    setTimer: (id, ms, repeat, callback) => {
+      const rec = { id, ms, repeat, callback, disposed: false };
+      // noTimer：宿主不给登记（返回 null），看门狗必须整个失效而不是报错。
+      if (conf.noTimer) return null;
+      state.timers.push(rec);
+      return {
+        dispose: () => {
+          rec.disposed = true;
+        },
+      };
+    },
     supports: () => true,
   };
+  // noPlayerSignals：宿主上没有这两个播放信号（旧版 `EchoPluginPlayer` 只有属性没有 signal）。
+  // 看门狗接不上耳朵，只能靠定时器自己收口 —— 它是 B-I2 那条独立卸载钩的反证桩。
+  if (conf.noPlayerSignals) {
+    delete state.ctx.player.loadingChanged;
+    delete state.ctx.player.currentTrackChanged;
+  }
   state.ready = async (extra) => {
     await activate(state.ctx);
     await state.commands['ai.generate']({ prompt: (extra && extra.prompt) || '来点粤语摇滚' });
     return state;
   };
+  /** 让最后一条定时器到期（等价于宿主 QTimer 到点）；没有待触发的就是用例写歪了，直接抛。 */
+  state.fireTimer = () => {
+    const rec = state.timers[state.timers.length - 1];
+    if (!rec) throw new Error('没有待触发的定时器');
+    rec.callback();
+    return rec;
+  };
   return state;
 }
+
+/**
+ * 把当前微任务队列跑空。R57 之后 `play()` 在 `await enqueue` 之前可能多一次「只问被点那行」的
+ * 补号往返，挂起类用例那句「replace 已发出且未回」的前置条件不再是**同步**可见的了。
+ * 一次即可：插件这条链从头到尾只有微任务——桩里的 `awaitOperation` 靠 `completed.connect` 同步回话，
+ * 没有一处定时器，而 Node 保证 `setImmediate` 回调之前微任务队列已排空。
+ */
+const drainMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
 
 const KEYED = {
   apiKey: 'sk-secret',
@@ -2567,11 +3260,14 @@ const AI3 = aiResponse('{"artists":["Beyond"],"songs":[],"lang":""}');
  * 桩在 `typeof conf.kugou === 'function'` 时按 `(method, args)` 分派，`search(kind='artist')`
  * 必须回 `{kind:'artists', page:{items}}`，直接给 `{items}` 会让 bestArtistMatch 拿不到歌手、
  * 候选归零。语种留空是因为 `songPrivileges` 回空数组时 `attachLanguages` 只会把 `language` 全抹成
- * `''`，`filterLanguage` 见无命中就原样放行（`kugou.ts:95-98` 注释里钉过这条）。
+ * `''`，`filterLanguage` 见无命中就原样放行（`kugou.ts:100-106` 注释里钉过这条）。
  */
 function beyond3(method, args) {
   if (method === 'search' && args.kind === 'artist') {
-    return { kind: 'artists', page: { items: [{ id: '7', name: 'Beyond' }] } };
+    return {
+      kind: 'artists',
+      page: { items: [{ id: '7', name: 'Beyond', avatar_url: 'https://img/beyond.jpg' }] },
+    };
   }
   if (method === 'artistSongs') {
     return {
@@ -2607,9 +3303,9 @@ function beyond3(method, args) {
 }
 
 /**
- * 候选出片前过 `composeCandidates` → `shuffle(list, Math.random)`（picker.ts:163），顺序是随机的。
+ * 候选出片前过 `composeCandidates` → `shuffle(list, Math.random)`（picker.ts:187），顺序是随机的。
  * 本簇钉的是「A 在原序号 0 / B 在 1 / C 在 2」这类位次断言（`rows[0].resourceId`、降序后的
- * `[1, 2, 0]`、`artists[0].sample`、`calls[0].start`），不钉住随机源就是六次里红五次。
+ * `[1, 2, 0]`、`calls[0].start`），不钉住随机源就是六次里红五次。
  * 随机源只有一个入口：`value` 是喂给 `Math.random` 的常量，默认 `0.9` 让 Fisher-Yates 每步都取到
  * `j === i`（恒等置换，位次 = 夹具顺序）；传 `0` 得到另一端的非恒等置换（实测 A B C 出成 B C A），
  * 给「换一种出片顺序」的用例用。桩在 `finally` 里立刻还原，不外漏给同文件后面的用例 ——
@@ -2666,10 +3362,13 @@ test('activate registers the page, the sidebar entry and the command set', async
   assert.deepEqual(Object.keys(state.commands).sort(), [
     'ai.config.save',
     'ai.generate',
+    'ai.openComments',
+    'ai.openDetail',
     'ai.playAll',
     'ai.playOne',
     'ai.queue.insert',
     'ai.reset',
+    'ai.toggleFavorite',
     'ai.view',
   ]);
   // 这两行真正钉的是「activate 自己就 publish 过一帧，且那一帧不带密钥」；
@@ -2764,9 +3463,16 @@ test('generate publishes ready state with the resolved songs', async () => {
   assert.match(state.ui.statusText, /Beyond/);
   assert.match(state.ui.statusText, /2 首/);
   assert.equal(state.ui.loading, false);
+  // 末尾那条 `userPlaylists` 是 T4 的收藏索引预读（单子一成就读「我喜欢的音乐」）。它排在生成
+  // 自己的往返之后，是因为 `loadFavorites` 在成功落地的 `publish()` 之后才点火；这里不裁掉它是
+  // 要钉住「预读只发一次歌单表」—— 桩里没有收藏歌单，读完就该停在 failed，不该再追一页曲目。
   assert.deepEqual(
     state.kugouCalls.map((c) => c.method),
-    ['search', 'artistSongs', 'songPrivileges'],
+    ['search', 'artistSongs', 'songPrivileges', 'userPlaylists'],
+  );
+  assert.equal(
+    state.ui.favorites.every((row) => row.shown === false),
+    true,
   );
 });
 
@@ -2804,7 +3510,17 @@ test('publish projects host-ready rows plus view state into ui.state', async () 
     filtering: false,
   });
   assert.deepEqual(ui.view, { tab: 'songs', sortField: 1, sortDirection: 1, query: '' });
-  assert.deepEqual(ui.artists, [{ name: 'Beyond', count: 3, sample: 'A' }]);
+  // 卡片墙载荷：键名就是宿主 ContentCard 的 required 角色，头像来自同一次 artist search。
+  assert.deepEqual(ui.artists, [
+    {
+      title: 'Beyond',
+      artistText: '',
+      extraText: '3 首',
+      coverUrl: 'https://img/beyond.jpg',
+      durationText: '',
+      resourceId: 'Beyond',
+    },
+  ]);
   assert.ok(typeof ui.rowsToken === 'string' && ui.rowsToken.length > 0);
   // Task 6 起页面直接吃 rows（宿主 SongRow 认的 13 个键），载荷不再另发一份 {index,title,artist}
   // 简形：同一批行两套字段名既白烧一次遍历与字节，又让「页面渲染的是哪一份」变成两可。
@@ -2814,6 +3530,38 @@ test('publish projects host-ready rows plus view state into ui.state', async () 
     -1,
     'the derived songs key must stay out of ui.state',
   );
+});
+
+test('the artist card carries the matched row avatar, not the first hit', async () => {
+  // 卡片封面取自同一次 artist search，且必须是 `bestArtistMatch` 命中那一行的头像。
+  // 写成 `items[0].avatar_url` 本条红：第一位是「Draft Beyond」—— 名字互相包含，模糊那轮会认它，
+  // 但整串同名那轮先命中第 2 位，所以头像与 artistId 都必须跟着第 2 位走。
+  const twoBeyonds = (method, args) => {
+    if (method === 'search' && args.kind === 'artist') {
+      return {
+        kind: 'artists',
+        page: {
+          items: [
+            { id: '7', name: 'Draft Beyond', avatar_url: 'https://img/wrong.jpg' },
+            { id: '9', name: 'Beyond', avatar_url: 'https://img/beyond.jpg' },
+          ],
+        },
+      };
+    }
+    if (method === 'artistSongs') {
+      return {
+        items: [
+          { hash: hex32('b1'), title: 'A', artists: [{ name: 'Beyond' }], duration_ms: 100000 },
+        ],
+      };
+    }
+    return { items: [] };
+  };
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: twoBeyonds });
+  await state.ready();
+  assert.equal(state.kugouCalls[0].args.kind, 'artist', '前置：第一次往返就是搜歌手');
+  assert.equal(state.kugouCalls[1].args.artistId, '9', '取歌用的是命中那位的号');
+  assert.equal(state.ui.artists[0].coverUrl, 'https://img/beyond.jpg', '画张三的头像就得放张三');
 });
 
 test('ai.view merges the patch, reorders rows and bumps rowsToken only', async () => {
@@ -2929,6 +3677,26 @@ test('the artists tab does not filter rows out of the payload', async () => {
   await state.commands['ai.view']({ tab: 'artists' });
   assert.equal(state.ui.view.tab, 'artists');
   assert.equal(state.ui.rows.length, 3, '切到歌手页不许把行滤掉');
+});
+
+test('a tab-only patch keeps the rows token so the views do not reseat', async () => {
+  // 用户 2026-12-24 第四项：真机上歌手页 ↔ 歌曲页来回切会闪一下。闪的来源是页面那道「rowsToken
+  // 变了就整表重投 + 弹回顶部」的闸（PicksPage.qml 的 syncState）被页签触发 —— 两页吃同一批投影，
+  // tab 不该是 token 的分量。上一条钉「行不被滤掉」，这一条钉「行不被重投」，两个洞各管各的。
+  // 把 tab 加回 token 这条红；连 sortField / query 一起删掉则撞「a query-only view patch still
+  // bumps rowsToken」，两条合起来才圈住 token 该有哪些分量。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  const token = state.ui.rowsToken;
+  const rows = JSON.stringify(state.ui.rows);
+  const artists = JSON.stringify(state.ui.artists);
+  await state.commands['ai.view']({ tab: 'artists' });
+  assert.equal(state.ui.view.tab, 'artists', '前置：页签确实切过去了');
+  assert.equal(state.ui.rowsToken, token, '只换页签不许换号');
+  await state.commands['ai.view']({ tab: 'songs' });
+  assert.equal(state.ui.rowsToken, token, '切回来还是同一个号');
+  assert.equal(JSON.stringify(state.ui.rows), rows, '投影内容本身不许被页签改动');
+  assert.equal(JSON.stringify(state.ui.artists), artists, '歌手卡也不许被页签重投');
 });
 
 /**
@@ -3162,8 +3930,17 @@ test('a song-only plan titles the queue from the prompt', async () => {
   await state.ready();
   assert.equal(state.ui.count, 1);
   assert.deepEqual(
-    state.kugouCalls.map((c) => [c.method, c.args.kind]),
-    [['search', 'song']],
+    state.kugouCalls.filter((c) => c.method === 'search').map((c) => c.args.kind),
+    ['song'],
+    '只点名歌曲的计划不许再去问歌手',
+  );
+  // R57 之后多一次 songPrivileges：点名搜索那行给的是 `id: 's1'`（非十进制，当不了歌曲号），
+  // 而 `lang` 是空串 → 语种轮整个不发，补号轮是唯一还能把歌曲号救回来的路。
+  // 末尾的 `userPlaylists` 是 T4 的收藏预读：桩里没有「我喜欢的音乐」那一行，预读读完第一页歌单
+  // 就该停在 failed，不该再追一页曲目。
+  assert.deepEqual(
+    state.kugouCalls.map((c) => c.method),
+    ['search', 'songPrivileges', 'userPlaylists'],
   );
   await state.commands['ai.playAll']({});
   assert.match(state.calls[0].title, /来点粤语摇滚/);
@@ -3184,10 +3961,11 @@ test('playAll writes the plugin queue from the first track', async () => {
   assert.match(state.calls[0].title, /^AI · Beyond/);
   assert.deepEqual(state.calls[0].tracks.map((t) => t.hash).sort(), [hex32('a1'), hex32('a2')]);
   assert.equal(
-    state.toasts.some((t) => /已播放整单/.test(t[1])),
-    true,
+    state.toasts.filter((t) => /已播放整单/.test(t[1])).length,
+    0,
+    '起播成功不再弹 toast（用户 2026-12-24 第二项）：宿主起播自己会报，插件重复飘一条',
   );
-  // 提示不只飘在 toast 上，页面状态行也要留下「刚播过什么」的痕迹。
+  // 状态行是这句话现在的唯一读者，「刚播过什么」的留痕不许一起删掉。
   assert.match(state.ui.statusText, /已播放整单/);
 });
 
@@ -3200,7 +3978,7 @@ test('playOne starts at the requested row and refuses an out-of-range one', asyn
   await state.ready();
   await state.commands['ai.playOne']({ index: 1 });
   assert.equal(state.calls[0].start, 1);
-  assert.match(state.toasts[state.toasts.length - 1][1], /开始播/);
+  assert.match(state.ui.statusText, /开始播/);
   // 越界不再夹到 0：夹了就把「播这一首」变成「播第一首」，正是自家 ai.queue.insert
   // 那句注释批评的事。页面完全不读命令返回值，所以拒绝必须同时落一条 toast。
   const calls = state.calls.length;
@@ -3308,15 +4086,16 @@ test('ai.queue.insert appends when our queue is live', async () => {
   assert.equal(state.appendCalls[0].placement, 'next');
   assert.equal(state.appendCalls[0].tracks.length, 1);
   assert.equal(state.appendCalls[0].tracks[0].id, 'kugou:' + hex32('b3'), 'index 2 是 C 那首');
-  // R2 F4：成功回执不许承诺宿主不保证的效果（append :426-433 静默跳行、:434-441 非活动队列
-  // 落队首）。文案钉死「已加入本插件队列」，两个 placement 同句；写回「将在下一首播放」这条红。
-  assert.deepEqual(state.toasts[state.toasts.length - 1], ['success', '已加入本插件队列：C']);
+  // R2 F4 + 用户 2026-12-24 第二项：宿主回成功只代表「接受命令」（append :426-433 静默跳行、
+  // :434-441 非活动队列落队首），既不敢承诺位次也不敢承诺数量，那就一声不吭 —— 写回任何
+  // 成功 toast（旧文案「已加入本插件队列：C」）这条红。
+  assert.equal(state.toasts.filter((t) => t[0] === 'success').length, 0);
   assert.equal(state.ui.phase, 'ready', '行内插入成功不许动 phase');
 });
 
-test('ai.queue.insert tells placements apart in the request but not in the promise', async () => {
-  // 两条 placement 的请求端仍有区别（next/last 各落各的），回执端共用同一句不承诺位次的话术。
-  // 与上一条合起来钉住「placement 透传」与「文案不承诺」可以各自演化而互不遮蔽。
+test('ai.queue.insert tells placements apart in the request and stays silent on success', async () => {
+  // 两条 placement 的请求端仍有区别（next/last 各落各的），回执端一律不发声：宿主成功只代表接受
+  // 命令，位次与数量都不敢承诺（上一条钉「不许写成功 toast」，这一条钉另一条 placement 也别漏发）。
   const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
   await readyWithRandom(state);
   await state.commands['ai.playAll']({});
@@ -3324,7 +4103,7 @@ test('ai.queue.insert tells placements apart in the request but not in the promi
   const got = await state.commands['ai.queue.insert']({ index: 1, placement: 'last' });
   assert.equal(got.ok, true);
   assert.equal(state.appendCalls[0].placement, 'last');
-  assert.deepEqual(state.toasts[state.toasts.length - 1], ['success', '已加入本插件队列：B']);
+  assert.deepEqual(state.toasts, [], '插入成功一声不吭');
 });
 
 test('ai.queue.insert falls back to a full enqueue before the queue exists', async () => {
@@ -3472,6 +4251,7 @@ test('a late play reply across a reset writes no page state', async () => {
   const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, replaceHold: true });
   await state.ready();
   const inFlight = state.commands['ai.playAll']({});
+  await drainMicrotasks();
   assert.equal(state.calls.length, 1, '前置条件：replace 已发出且未回');
   assert.equal(state.heldReplaces.length, 1);
   state.commands['ai.reset']({});
@@ -3498,6 +4278,7 @@ test('a late play reply across a rejected replace stays silent too', async () =>
   const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, replaceHold: true });
   await state.ready();
   const inFlight = state.commands['ai.playOne']({ index: 1 });
+  await drainMicrotasks();
   state.commands['ai.reset']({});
   const toastCount = state.toasts.length;
   state.heldReplaces[0].settle('InvalidArgument', 'Queue does not exist');
@@ -3511,10 +4292,11 @@ test('a late play reply across a rejected replace stays silent too', async () =>
 
 test('the replace hold fixture still lands when nothing resets it', async () => {
   // 正向对照（与上面那条共用夹具）：证明 replaceHold 不是恒真闸门——不点清空时同一挂起照常落地，
-  // queueLive 抬起、状态文案与 toast 照旧，命令回 { ok: true, error: '', code: '' }。
+  // queueLive 抬起、状态文案照旧（成功不再弹 toast），命令回 { ok: true, error: '', code: '' }。
   const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, replaceHold: true });
   await state.ready();
   const inFlight = state.commands['ai.playAll']({});
+  await drainMicrotasks();
   assert.equal(state.heldReplaces.length, 1, '前置条件：回包停在未决态');
   assert.equal(state.ui.queueLive, false, '前置条件：往返期间队列还不算活');
   state.heldReplaces[0].settle();
@@ -3523,7 +4305,7 @@ test('the replace hold fixture still lands when nothing resets it', async () => 
   assert.equal(state.ui.queueLive, true, 'replace 落地成功就把队列认下来');
   assert.equal(state.ui.phase, 'ready');
   assert.match(state.ui.statusText, /已播放整单（3 首）/);
-  assert.deepEqual(state.toasts[state.toasts.length - 1], ['success', '已播放整单（3 首）']);
+  assert.deepEqual(state.toasts, [], '正常一轮也只写状态行，成功不弹 toast');
 });
 
 test('the queue-insert fallback inherits the same play guard', async () => {
@@ -3532,6 +4314,7 @@ test('the queue-insert fallback inherits the same play guard', async () => {
   const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, replaceHold: true });
   await state.ready();
   const inFlight = state.commands['ai.queue.insert']({ index: 1, placement: 'last' });
+  await drainMicrotasks();
   assert.equal(state.calls.length, 1, '前置条件：回落已把整单 replace 发出去');
   assert.equal(state.appendCalls.length, 0, '前置条件：队列未活时不该走 append');
   assert.equal(state.heldReplaces.length, 1, '前置条件：回包停在未决态');
@@ -4225,20 +5008,21 @@ test('rawInputProblem only judges fields the caller actually submitted', () => {
   assert.match(rawInputProblem({ model: '   ' }), /Model 不能为空/);
   assert.match(rawInputProblem({ model: null }), /Model 不能为空/);
   assert.match(rawInputProblem({ apiBase: '' }), /API Base 不能为空/);
-  // 复审建议 1：提交即负责要覆盖到剩余字段，别让归一化把开关悄悄翻开、把温度换成默认值。
+  // 复审建议 1：提交即负责要覆盖到表单字段，别让归一化把温度换成默认值。
   assert.match(rawInputProblem({ size: 1.5 }), /数量/);
   assert.match(rawInputProblem({ temperature: '0.5' }), /温度/);
   assert.match(rawInputProblem({ temperature: null }), /温度/);
   assert.match(rawInputProblem({ temperature: Number('abc') }), /温度/);
-  assert.match(rawInputProblem({ filterLanguage: 'false' }), /语种开关/);
-  assert.match(rawInputProblem({ filterLanguage: null }), /语种开关/);
+  // 语种开关这一项已从设置里删除：没有任何读取方，所以送什么都不算「填坏」，只是被归一化丢掉。
+  // 留着这两条是为了钉住「别为它补一条校验」——那条会把已删的概念重新请回守卫里。
+  assert.equal(rawInputProblem({ filterLanguage: 'false' }), '');
+  assert.equal(rawInputProblem({ filterLanguage: null }), '');
   // 缺键 = 没提交，交给默认值兜底；非对象入参不许抛。
   assert.equal(rawInputProblem({}), '');
   assert.equal(rawInputProblem({ size: 1 }), '');
   assert.equal(rawInputProblem({ size: 100 }), '');
   assert.equal(rawInputProblem({ temperature: 0 }), '');
   assert.equal(rawInputProblem({ temperature: 9 }), '');
-  assert.equal(rawInputProblem({ filterLanguage: false }), '');
   assert.equal(rawInputProblem(undefined), '');
   assert.equal(rawInputProblem([1, 2]), '');
 });
@@ -4350,4 +5134,2192 @@ test('config.save keeps a newer rejection that landed during its own write round
   assert.equal(state.ui.phase, 'error');
   assert.match(state.ui.errorText, /Model 不能为空/);
   assert.equal(state.ui.model, 'deepseek-chat');
+});
+
+/* ============================ R57 Task 9：队列读回与旧载荷修复 ============================ */
+
+import {
+  findStoredQueue,
+  planQueueRepair,
+  readQueueRows,
+  retainQueue,
+} from '../plugins/ai-picks/src/queue.ts';
+
+const KEY = 'plugin/ai-picks/temp';
+
+/**
+ * 宿主读侧的忠实桩：`snapshot` 是 Q_PROPERTY 数组，`tracks(key, offset=0, limit=100)` 是同步方法。
+ * 三处宿主语义必须照抄，否则插件侧的写法在测试里活、在真机上死：
+ * - 默认 limit 是 100（`EchoPluginPlaylist.h:22`），不显式传就最多只能读回 100 行；
+ * - `offset<0 || limit<1 || limit>500` 一律回空表（`.cpp:41-42`），传错等于读不到队列；
+ * - 键逐字比对（`PlaybackQueueCatalog.cpp:35-41`），短 id `'temp'` 什么都读不到。
+ */
+function readHost(rows, opts) {
+  const box = opts || {};
+  const calls = [];
+  const active = box.active === undefined ? false : box.active;
+  const ctx = {
+    id: 'ai-picks',
+    playlist: {
+      snapshot: box.noSnapshot
+        ? []
+        : rows.length || box.active
+          ? [
+              {
+                key: KEY,
+                title: box.title || 'AI · Beyond',
+                count: rows.length,
+                currentIndex: active ? 0 : -1,
+                revision: '7',
+                active: active,
+              },
+            ]
+          : [],
+      tracks: (key, offset, limit) => {
+        const from = offset === undefined ? 0 : offset;
+        const size = limit === undefined ? 100 : limit;
+        calls.push({ key, offset: from, limit: size });
+        if (key !== KEY) return [];
+        if (from < 0 || !(size >= 1 && size <= 500)) return [];
+        return rows.slice(from, from + size);
+      },
+      replace: (id, title, tracks, start) => {
+        calls.push({ replace: { id, title, tracks, start } });
+        if (!box.replaceFail) return opOk(undefined);
+        return failOp(
+          box.replaceFail.message || box.replaceFail,
+          box.replaceFail.code || 'InvalidArgument',
+        );
+      },
+    },
+  };
+  return { ctx, calls };
+}
+
+const row = (seed, extra) =>
+  Object.assign(
+    {
+      id: 'kugou:' + hex32(seed),
+      hash: hex32(seed),
+      title: '一首' + seed,
+      artist: 'Beyond',
+      album: '专辑',
+      albumId: '0',
+      songId: '0',
+      cover: 'https://c/1',
+      durationMs: 240000,
+      sourceId: '',
+      data: {},
+    },
+    extra || {},
+  );
+
+test('findStoredQueue matches the full queue key and reports what retain needs', () => {
+  const { ctx } = readHost([row('a1')], { active: true });
+  const got = findStoredQueue(ctx);
+  assert.equal(got.exists, true);
+  assert.equal(got.active, true, '活动队列的 retain 会先 clear()，这条标志是那道闸的唯一依据');
+  assert.equal(got.title, 'AI · Beyond', '重建必须沿用宿主里的标题，不能拿本轮计划另起一个');
+  assert.equal(got.key, KEY);
+  assert.equal(got.revision, '7', '写前要拿代次串比对，读不回它那条闸就是空转');
+  assert.equal(findStoredQueue(readHost([], {}).ctx).exists, false, '没建过队列时不许往下走');
+});
+
+test('readQueueRows asks for the host maximum instead of the 100-row default', () => {
+  const rows = [];
+  for (let i = 0; i < 620; i += 1) rows.push(row('a' + i));
+  const { ctx, calls } = readHost(rows);
+  const got = readQueueRows(ctx, KEY);
+  assert.equal(got.length, 620, '默认 limit 100 会把队列读成残缺，修复就会少写回 520 行');
+  assert.deepEqual(
+    calls.map((c) => [c.offset, c.limit]),
+    [
+      [0, 500],
+      [500, 500],
+    ],
+    '每片都按宿主上界 500 问；第二片只回了 120 行，读到短片即停',
+  );
+});
+
+/** QuickJS 里「忘了收敛分页」不是稍后报错，是整页冻死：桩永远回满一片也必须停。 */
+test('readQueueRows stops even when the host keeps answering with a full page', () => {
+  const page = [];
+  for (let i = 0; i < 500; i += 1) page.push(row('f' + i));
+  const calls = [];
+  const ctx = {
+    id: 'ai-picks',
+    playlist: {
+      snapshot: [],
+      tracks: (key, offset, limit) => (calls.push(offset), page.slice(0, limit)),
+    },
+  };
+  const got = readQueueRows(ctx, KEY);
+  assert.ok(got.length <= 10000, '读满宿主行数上界就该停：' + got.length);
+  assert.ok(calls.length <= 21, '分页次数失控：' + calls.length);
+});
+
+test('readQueueRows reads nothing for a key the host does not know', () => {
+  const { ctx } = readHost([row('a1')]);
+  assert.deepEqual(readQueueRows(ctx, 'temp'), []);
+});
+
+test('planQueueRepair fills only the rows that had no usable songId', () => {
+  const ids = {};
+  ids[hex32('a1')] = '123456';
+  ids[hex32('a3')] = '0';
+  const got = planQueueRepair([row('a1'), row('a2', { songId: '611315678' }), row('a3')], ids);
+  assert.equal(got.blocked, '');
+  assert.equal(got.fixed, 1, '只有 a1 真的被补上');
+  assert.equal(got.unresolved, 1, "a3 问到了 '0'，等于没问到");
+  assert.equal(got.tracks[0].songId, '123456');
+  assert.equal(got.tracks[1].songId, '611315678', '已有的号不许被读回值或查询值改动');
+  assert.equal(
+    'songId' in got.tracks[2],
+    false,
+    '补不到就整键省略 —— 写 0 与不写在宿主侧等价，省略更诚实',
+  );
+  // 宿主对带 hash 的行不读 sourceId（parse 的 sourceId 分支只在 hash 为空时才进），
+  // 且本插件从不写 data；重投载荷因此必须回到 toQueueTrack 那 9 键形状。
+  assert.deepEqual(Object.keys(got.tracks[0]).sort(), [
+    'album',
+    'artist',
+    'cover',
+    'durationMs',
+    'hash',
+    'id',
+    'songId',
+    'title',
+  ]);
+});
+
+/** 一行重投不出去整批就会整批拒收（宿主对 parse 错误返回 `tracks[N].field …` 并丢掉整个 replace）。 */
+test('planQueueRepair blocks the whole rewrite when a row cannot be re-sent', () => {
+  const bad = [
+    row('a1', { hash: 'nothex' }),
+    row('a2', { hash: '' }),
+    row('a3', { id: '' }),
+    row('a4', { id: 'bad id with spaces' }),
+  ];
+  for (const rows of bad.map((one) => [row('a0'), one])) {
+    const got = planQueueRepair(rows, { [hex32('a0')]: '1' });
+    assert.notEqual(got.blocked, '', '非法行必须挡住整单：' + JSON.stringify(rows[1].hash));
+    assert.deepEqual(got.tracks, [], '被挡时不许交出半套载荷');
+  }
+});
+
+test('retainQueue rewrites the stored queue without starting playback', async () => {
+  const { ctx, calls } = readHost([]);
+  const got = await retainQueue(ctx, 'AI · Beyond', [row('a1', { songId: '9' })]);
+  assert.equal(got.ok, true);
+  const write = calls.find((c) => c.replace);
+  assert.equal(write.replace.id, 'temp', 'replace 收短 id，全键是 append / tracks 那一族的规矩');
+  assert.equal(write.replace.start, -1, '-1 才是 retain；>=0 会直接起播，打断用户正在听的那一首');
+  assert.equal(write.replace.title, 'AI · Beyond');
+});
+
+test('retainQueue surfaces a host rejection as the shared write contract', async () => {
+  const { ctx } = readHost([], {
+    replaceFail: 'InvalidArgument: tracks[0].hash must contain 32 characters',
+  });
+  const got = await retainQueue(ctx, 't', [row('a1')]);
+  assert.equal(got.ok, false);
+  assert.equal(got.code, 'InvalidArgument');
+  assert.match(got.error, /tracks\[0\]\.hash/);
+});
+
+/**
+ * 装载期修复。三件事按「代价从小到大」排：认队列（本地同步）→ 读回（本地同步）→ 问号（一次网络）→
+ * 重投（一次写）。所以「不该修的三种情形」必须连网络都发不出去，尤其活动队列那一条：
+ * 宿主 retain 对活动队列会先 `model->clear()`（打断正在听的那一首），代价不是重写几行那么简单。
+ */
+const storedRows = [
+  row('a1', { songId: '611315678' }),
+  row('a2'), // 升级前的死局形状：宿主读回 songId '0'
+];
+
+test('the load-time repair rewrites a stale queue with real songIds, without starting playback', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    stored: [{ title: 'AI · 老单子', rows: storedRows }],
+    kugou: (method, args) => {
+      if (method === 'songPrivileges')
+        return args.resources.map((res) => ({ hash: res.hash, song_id: '777001' }));
+      return { items: [] };
+    },
+  });
+  const controller = createController(state.ctx);
+  controller.activate();
+  const got = await controller.repairStoredQueue();
+  assert.equal(got.checked, 2);
+  assert.equal(got.fixed, 1, "只有 '0' 那行被补");
+  assert.equal(got.unresolved, 0);
+  assert.equal(got.skipped, '');
+  assert.equal(state.calls.length, 1, '一轮就够，不许反复重投');
+  assert.equal(state.calls[0].start, -1, '装载期修复不许起播');
+  assert.equal(state.calls[0].title, 'AI · 老单子', '标题沿用宿主队列里的，不是本轮计划另造的');
+  assert.deepEqual(
+    state.calls[0].tracks.map((t) => t.songId),
+    ['611315678', '777001'],
+  );
+  // 静默维护：修复不写界面、不弹 toast —— 用户没要求任何反馈，此刻页面可能还是空页。
+  assert.equal(state.ui.rows.length, 0, '修好的行不该被当成新名单刷进页面');
+  assert.equal(state.toasts.length, 0);
+});
+
+test('the repair never touches the active queue — retain would stop the song in progress', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    stored: [{ title: 'AI · 正在听', rows: storedRows, active: true }],
+    kugou: (method) => (method === 'songPrivileges' ? [{ hash: hex32('a2'), song_id: '1' }] : []),
+  });
+  const controller = createController(state.ctx);
+  controller.activate();
+  const got = await controller.repairStoredQueue();
+  assert.equal(got.skipped, 'active');
+  assert.equal(state.calls.length, 0, '一次写都不许发');
+  assert.equal(state.kugouCalls.length, 0, '更不该为它花一次网络往返');
+});
+
+test('the repair skips a queue that is absent, empty or already clean', async () => {
+  const absent = fullHost({ settings: KEYED });
+  const c1 = createController(absent.ctx);
+  c1.activate();
+  assert.equal((await c1.repairStoredQueue()).skipped, 'absent');
+  assert.equal(absent.kugouCalls.length, 0);
+  assert.equal(absent.calls.length, 0);
+
+  const clean = fullHost({
+    settings: KEYED,
+    stored: [{ rows: [row('a1', { songId: '1' }), row('a2', { songId: '2' })] }],
+  });
+  const c2 = createController(clean.ctx);
+  c2.activate();
+  const got = await c2.repairStoredQueue();
+  assert.equal(got.skipped, 'clean');
+  assert.equal(got.checked, 2);
+  assert.equal(clean.kugouCalls.length, 0, '全都带号时不该问');
+  assert.equal(clean.calls.length, 0, '不该写');
+});
+
+test('the repair gives up instead of rewriting when a query cannot resolve any id', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    stored: [{ rows: [row('a2')] }],
+    kugou: () => {
+      return { __fail: 'kugou busy' };
+    },
+  });
+  const controller = createController(state.ctx);
+  controller.activate();
+  const got = await controller.repairStoredQueue();
+  assert.equal(got.skipped, 'unresolved');
+  assert.equal(got.fixed, 0);
+  assert.equal(state.calls.length, 0, '一行都补不到就不重投 —— 重写队列必须有净收益');
+});
+
+test('the repair stands down when the queue was rewritten while it was asking', async () => {
+  const box = [{ title: 'AI · 老单子', rows: storedRows, revision: '1' }];
+  const state = fullHost({
+    settings: KEYED,
+    stored: box,
+    kugou: (method, args) => {
+      if (method === 'songPrivileges') {
+        // 问号的网络往返期间用户点了新的一单：宿主整条换掉 temp 队列、代次前进。
+        box[0] = { title: 'AI · 新单子', rows: [row('zz', { songId: '999' })], revision: '2' };
+        return args.resources.map((res) => ({ hash: res.hash, song_id: '777001' }));
+      }
+      return { items: [] };
+    },
+  });
+  const controller = createController(state.ctx);
+  controller.activate();
+  const got = await controller.repairStoredQueue();
+  assert.equal(got.skipped, 'changed');
+  assert.equal(got.fixed, 0, '没落地就不算修好，别报一个用不上的数字');
+  assert.equal(state.calls.length, 0, '旧名单绝不能盖掉刚点的新单——那比不修严重得多');
+});
+
+test('the repair reports a host rejection without claiming rows were fixed', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    stored: [{ rows: storedRows }],
+    kugou: (method, args) =>
+      method === 'songPrivileges'
+        ? args.resources.map((res) => ({ hash: res.hash, song_id: '777001' }))
+        : { items: [] },
+    replaceFail: 'InvalidArgument: tracks count exceeds limit',
+  });
+  const controller = createController(state.ctx);
+  controller.activate();
+  const got = await controller.repairStoredQueue();
+  assert.equal(got.skipped, '', '确实试过一次重投，不是「没写」');
+  assert.equal(state.calls.length, 1);
+  assert.equal(got.fixed, 0, '被拒就等于一行没改，不许报一个没发生的数字');
+  assert.match(got.error, /exceeds limit/, '宿主原话要留给排障的人看');
+});
+
+test('two repair asks at once share one run instead of rewriting the queue twice', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    stored: [{ rows: storedRows }],
+    kugou: (method, args) =>
+      method === 'songPrivileges'
+        ? args.resources.map((res) => ({ hash: res.hash, song_id: '777001' }))
+        : { items: [] },
+  });
+  const controller = createController(state.ctx);
+  controller.activate();
+  const first = controller.repairStoredQueue();
+  const second = controller.repairStoredQueue();
+  assert.equal(first, second, '在途时第二次调用拿同一次结论，不许另起一轮');
+  await first;
+  assert.equal(state.calls.length, 1, '同一份载荷重投两遍 = 宿主队列代次白翻一次');
+  assert.equal(
+    state.kugouCalls.filter((c) => c.method === 'songPrivileges').length,
+    1,
+    '更不该把同一批 hash 问两遍',
+  );
+});
+
+test('the repair gives up when a stored row cannot be re-sent, rather than dropping it', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    // 非法 hash 的行：宿主 parse 会整批拒收，插件也不该偷偷删掉用户队列里的一行。
+    stored: [{ rows: [row('a2'), row('bad', { hash: 'nothex' })] }],
+    kugou: (method, args) =>
+      method === 'songPrivileges'
+        ? args.resources.map((res) => ({ hash: res.hash, song_id: '5' }))
+        : [],
+  });
+  const controller = createController(state.ctx);
+  controller.activate();
+  const got = await controller.repairStoredQueue();
+  assert.match(got.skipped, /blocked/);
+  assert.equal(state.calls.length, 0);
+});
+
+test('activate kicks the stored-queue repair without waiting for it', async () => {
+  const state = fullHost({ settings: KEYED, stored: [{ rows: storedRows }] });
+  await activate(state.ctx);
+  assert.deepEqual(
+    state.readCalls.map((c) => c.key),
+    ['plugin/ai-picks/temp'],
+    '装载时必须真的看过一次自家队列（读回是本地同步调用，不靠 await 也能观察到）',
+  );
+});
+
+/** 点歌那一刻才补号：升级前生成、且生成那一轮 privilege 失败的单子，点它还能救。 */
+test('clicking a row without a songId backfills it right before the queue write', async () => {
+  let priv = 0;
+  const state = fullHost({
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":""}'),
+    kugou: (method, args) => {
+      if (method === 'search' && args.kind === 'artist')
+        return { kind: 'artists', page: { items: [{ id: '7', name: 'Beyond' }] } };
+      if (method === 'artistSongs')
+        return {
+          items: [kugouRow('a1', '海阔天空', 'Beyond'), kugouRow('a2', '光辉岁月', 'Beyond')],
+        };
+      if (method === 'songPrivileges') {
+        priv += 1;
+        // 生成那一轮整个服务没答（真机上就是酷狗没启动），点播这一轮才活过来。
+        if (priv === 1) return { __fail: 'kugou busy' };
+        return args.resources.map((res) => ({ hash: res.hash, song_id: '654321' }));
+      }
+      return { items: [] };
+    },
+  });
+  await state.ready();
+  const before = state.kugouCalls.filter((c) => c.method === 'songPrivileges').length;
+  assert.equal(before, 1, '生成轮的补号问了一次并失败');
+  await state.commands['ai.playOne']({ index: 1 });
+  const write = state.calls[0];
+  assert.equal(write.tracks[1].songId, '654321', '点的那行必须在写入前拿到号');
+  assert.equal(write.tracks[0].songId, undefined, '没点的行不在这一刻补，别把一次点击变成整单重查');
+  assert.equal(
+    state.kugouCalls.filter((c) => c.method === 'songPrivileges').length,
+    2,
+    '只多问一次，且只问被点那行',
+  );
+});
+
+test('a click still plays when the lazy backfill cannot find an id', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":""}'),
+    kugou: (method, args) => {
+      if (method === 'search' && args.kind === 'artist')
+        return { kind: 'artists', page: { items: [{ id: '7', name: 'Beyond' }] } };
+      if (method === 'artistSongs') return { items: [kugouRow('a1', '海阔天空', 'Beyond')] };
+      return [];
+    },
+  });
+  await state.ready();
+  const got = await state.commands['ai.playAll']({});
+  assert.deepEqual(got, { ok: true, error: '', code: '' });
+  assert.equal(state.calls.length, 1, '补不到号也要照常入队：漏一行只是那一行可能转圈');
+  assert.equal('songId' in state.calls[0].tracks[0], false);
+});
+
+/* ==================== R57 第三件：点了却一直转圈的兜底一句实话 ==================== */
+
+import {
+  STUCK_TEXT,
+  WATCH_ID,
+  createStuckWatchdog,
+  shouldWatch,
+} from '../plugins/ai-picks/src/player.ts';
+
+/**
+ * 一张「两行都补不到歌曲号」的单子：`beyondKugou` 的 songPrivileges 只答语种、不给 `song_id`，
+ * 于是生成轮与点播轮的补号都拿不到可用号 —— 正是真机上那条死局的入口条件。
+ */
+const stuckHost = (over) =>
+  fullHost(
+    Object.assign(
+      {
+        settings: KEYED,
+        ai: aiResponse('{"artists":["Beyond"],"lang":""}'),
+        kugou: beyondKugou,
+      },
+      over,
+    ),
+  );
+
+test('a click that stays stuck for the whole window says it once and only once', async () => {
+  const state = stuckHost();
+  await state.ready();
+  await state.commands['ai.playOne']({ index: 1 });
+  assert.equal(state.timers.length, 1, '缺号的行点下去就该挂一条等待');
+  assert.equal(state.timers[0].id, WATCH_ID);
+  assert.equal(state.timers[0].ms, 15000, '阈值刻意取大：误报一次故障比漏报更糟');
+  assert.equal(state.timers[0].repeat, false, '重复定时器会每隔十几秒刷一次 toast');
+  // 到点仍停在同一行、仍缺号、仍在加载：这才是证据。hash 从写入载荷里取，因为打散器
+  // (`picker.ts:161` 的 random) 决定行序，「第 2 行是谁」每次跑都可能不同。
+  const clicked = state.calls[0].tracks[1].hash;
+  state.playerBox = { loading: true, hash: clicked, songId: '0' };
+  state.fireTimer();
+  const stuck = state.toasts.filter((t) => t[0] === 'danger');
+  assert.deepEqual(stuck, [['danger', STUCK_TEXT]]);
+  // 措辞本身也要钉住，因为它比「有没有出声」更容易在改动里悄悄跑偏：
+  // 只说确知的事（这一行缺号、停在加载），只承诺验过的退路（重新生成）。
+  assert.match(stuck[0][1], /没带上可用歌曲号/, '别把根因说成用户能操作的东西');
+  assert.match(stuck[0][1], /重新生成/, '要给一条一定兑现得了的退路');
+  assert.doesNotMatch(stuck[0][1], /音质/, '没在真机上验过的退路不许写进提示');
+  state.fireTimer();
+  assert.equal(
+    state.toasts.filter((t) => t[1] === STUCK_TEXT).length,
+    1,
+    '同一行只说一次：再说一遍是刷打断，用户已经知道这首歌不响了',
+  );
+});
+
+test('a row that recovers inside the window is disarmed, not toasted', async () => {
+  const state = stuckHost();
+  await state.ready();
+  await state.commands['ai.playOne']({ index: 1 });
+  const clicked = state.calls[0].tracks[1].hash;
+  state.playerBox = { loading: true, hash: clicked, songId: '0' };
+  state.signals.loadingChanged.emit();
+  assert.equal(state.timers[0].disposed, false, '前置条件：还在加载，仍盯着这一行');
+  state.playerBox = { loading: false, hash: clicked, songId: '777001' };
+  state.signals.loadingChanged.emit();
+  assert.equal(state.timers[0].disposed, true, '起来就收工，不许留一条待触发的等待');
+  state.fireTimer();
+  assert.equal(state.toasts.filter((t) => t[0] === 'danger').length, 0);
+});
+
+test('a row that carried a songId arms nothing even if the host reads back zero', async () => {
+  const state = stuckHost({
+    kugou: (method, args) => {
+      if (method === 'search' && args.kind === 'artist')
+        return { kind: 'artists', page: { items: [{ id: '7', name: 'Beyond' }] } };
+      if (method === 'artistSongs')
+        return {
+          items: [
+            kugouRow('a1', '海阔天空', 'Beyond', '12345678'),
+            kugouRow('a2', '光辉岁月', 'Beyond', '87654321'),
+          ],
+        };
+      return [];
+    },
+  });
+  await state.ready();
+  await state.commands['ai.playOne']({ index: 0 });
+  assert.equal(
+    state.timers.length,
+    0,
+    '带号的行卡住不是本插件欠的号，慢网络与别的歌都不该由我们下判断',
+  );
+});
+
+test('a refused timer registration degrades to silence instead of an error', async () => {
+  const state = stuckHost({ noTimer: true });
+  await state.ready();
+  const got = await state.commands['ai.playOne']({ index: 1 });
+  assert.deepEqual(got, { ok: true, error: '', code: '' }, '看门狗失效不许牵连点播本身');
+  assert.equal(state.timers.length, 0);
+  assert.equal(state.toasts.filter((t) => t[0] === 'danger').length, 0);
+});
+
+test('disposal takes the watchdog ears and its pending wait with it', async () => {
+  const state = stuckHost();
+  await state.ready();
+  await state.commands['ai.playOne']({ index: 1 });
+  assert.equal(state.signals.loadingChanged.listeners.length, 1);
+  assert.equal(state.signals.currentTrackChanged.listeners.length, 1);
+  // 两条钩子各管一摊：断信号耳朵（只在宿主真有该信号时挂）与收表（disposed + watchdog.stop）。
+  // 收表那条不许再依附信号分支，否则旧宿主上卸载后就只剩一条孤儿定时器。
+  assert.equal(state.disposeHooks.length, 2, '前置条件：断连与收表各一条，谁也不许顶替谁');
+  state.disposeHooks.forEach((fn) => fn());
+  assert.deepEqual(state.signals.loadingChanged.listeners, []);
+  assert.deepEqual(state.signals.currentTrackChanged.listeners, []);
+  assert.equal(state.timers[0].disposed, true, '卸载后回调不许留在待触发队列里');
+  state.playerBox = { loading: true, hash: state.calls[0].tracks[1].hash, songId: '0' };
+  state.fireTimer();
+  assert.equal(state.toasts.filter((t) => t[0] === 'danger').length, 0);
+});
+
+test('dispose revokes the pending wait even on a host without the player signals', async () => {
+  const state = stuckHost({ noPlayerSignals: true });
+  await state.ready();
+  await state.commands['ai.playOne']({ index: 1 });
+  assert.equal(state.timers.length, 1, '前置条件：这一枪确实挂上了待触发的等待');
+  assert.equal(state.disposeHooks.length, 1, '没有信号可断，钩子就只剩收表那一条 —— 它必须还在');
+  state.disposeHooks.forEach((fn) => fn());
+  assert.equal(
+    state.timers[0].disposed,
+    true,
+    '宿主没有那两个信号时，卸载仍须撤掉定时器，否则它会在插件死后自己响',
+  );
+  state.playerBox = { loading: true, hash: state.calls[0].tracks[1].hash, songId: '0' };
+  state.fireTimer();
+  assert.equal(state.toasts.filter((t) => t[0] === 'danger').length, 0, '撤掉的等待不该还能出声');
+});
+
+test('shouldWatch points only at rows we sent without a usable songId', () => {
+  assert.equal(shouldWatch({ hash: 'A2', songId: '0' }), 'a2');
+  assert.equal(shouldWatch({ hash: 'A2', songId: '' }), 'a2');
+  assert.equal(shouldWatch({ hash: 'A2', songId: '12345678' }), '', '补到号就不该盯');
+  assert.equal(shouldWatch(undefined), '');
+});
+
+test('the watchdog keeps quiet when the loading track actually has a songId', () => {
+  const spoken = [];
+  let fire = null;
+  const wd = createStuckWatchdog({
+    loading: () => true,
+    current: () => ({ hash: hex('a2'), songId: '777001' }),
+    setTimer: (delayMs, callback) => {
+      fire = callback;
+      return { dispose() {} };
+    },
+    speak: (text) => spoken.push(text),
+  });
+  wd.watch(hex('a2'));
+  fire();
+  assert.deepEqual(spoken, [], '这一行有号，卡住就不是我们造成的');
+  assert.equal(wd.pending(), '', '判清之后连盯也撤了');
+});
+
+test('switching to another row drops the watch instead of toasting about the old one', () => {
+  const spoken = [];
+  let fire = null;
+  const box = { loading: true, hash: hex('a2'), songId: '0' };
+  const wd = createStuckWatchdog({
+    loading: () => box.loading,
+    current: () => ({ hash: box.hash, songId: box.songId }),
+    setTimer: (delayMs, callback) => {
+      fire = callback;
+      return { dispose() {} };
+    },
+    speak: (text) => spoken.push(text),
+  });
+  wd.watch(hex('a2'));
+  box.hash = hex('b7');
+  wd.observe();
+  assert.equal(wd.pending(), '');
+  fire();
+  assert.deepEqual(spoken, [], '盯的对象已经不在这一刻了，说它是撒谎');
+});
+
+test('a second click retakes the watch instead of leaving a stale wait behind', async () => {
+  const state = stuckHost();
+  await state.ready();
+  await state.commands['ai.playOne']({ index: 0 });
+  await state.commands['ai.playOne']({ index: 1 });
+  assert.equal(state.timers.length, 2, '每次点击都登记一条新的（同一个 id 顶掉上一条）');
+  assert.equal(state.timers[0].disposed, true, '旧那条必须作废，否则两行会在同一刻叠出两条 toast');
+  const first = state.calls[0].tracks[0].hash;
+  state.playerBox = { loading: true, hash: first, songId: '0' };
+  // 真宿主不会跑已 dispose 的注册；这里偏要跑一次，钉住「到点仍认得自己盯的是谁」——
+  // 少了那条守卫，一条被顶掉的旧等待就能在用户改点第二行后替第一行喊卡住。
+  // 顺序不能倒：`fireTimer()` 走的是正常收工路径，会把 `watching` 清空，把这条探针洗平。
+  state.timers[0].callback();
+  state.fireTimer();
+  assert.equal(
+    state.toasts.filter((t) => t[0] === 'danger').length,
+    0,
+    '已经改盯第二行了，别再为被放弃的那一行发声',
+  );
+});
+
+test('the wait re-checks its evidence at fire time, not at click time', () => {
+  const rig = (box) => {
+    const spoken = [];
+    let fire = null;
+    const wd = createStuckWatchdog({
+      loading: () => box.loading,
+      current: () => ({ hash: box.hash, songId: box.songId }),
+      setTimer: (delayMs, callback) => {
+        fire = callback;
+        return { dispose() {} };
+      },
+      speak: (text) => spoken.push(text),
+    });
+    wd.watch(hex('a2'));
+    return { box, spoken, fire };
+  };
+  // 两条都不发 `loadingChanged`（宿主压根没觉得变过），只有到点取证能看见事实已经不同。
+  const switched = rig({ loading: true, hash: hex('a2'), songId: '0' });
+  switched.box.hash = hex('b7');
+  switched.fire();
+  assert.deepEqual(switched.spoken, [], '已经在播别的行了，说它卡在加载是撒谎');
+
+  const played = rig({ loading: true, hash: hex('a2'), songId: '0' });
+  played.box.loading = false;
+  played.fire();
+  assert.deepEqual(played.spoken, [], '已经不在加载了，就不叫「一直停在加载」');
+});
+
+// ── T1：跳转与评论页（ai.openDetail / ai.openComments）───────────────────────────
+// 路由名与载荷形状的权威来源是宿主自己那两条：ShellController.cpp:294-297（歌手/专辑）与
+// :494-530（歌曲页 query）。插件侧的白名单与校验见 EchoPluginNavigation.cpp:12-17、:48-73。
+
+/**
+ * 一份「生成好三行」的宿主，专给 T1 用：0 是全字段行、1 只有歌名与歌手、2 出生时没数字歌曲号
+ * （artistSongs 把 id 回填成 hash 那种，artist_audios_new.rs:300-304）。行序按 fixture 原样 ——
+ * `composeCandidates` 的洗牌要钉住 Math.random 才成立，口径同 `readyWithRandom`。
+ */
+async function readyHost(extra) {
+  const conf = Object.assign({ privilege: undefined }, extra || {});
+  // 收藏三面桩的默认盒子。`lists` 为空 = 问不出「我喜欢的音乐」，预读停在 failed、心形一律不画，
+  // 这正是那些不关心收藏的用例的既有行为；`trackPages` 按页号取（缺页给空表）；`addOutcomes`
+  // 是酷狗加歌回包里的 outcomes 数组。三者都用 `=== undefined` 判缺省，空数组是真值要认。
+  const lists = conf.lists === undefined ? [] : conf.lists;
+  const trackPages = conf.trackPages === undefined ? [] : conf.trackPages;
+  const addOutcomes =
+    conf.addOutcomes === undefined ? [{ resource_code: 1, file_id: '77001' }] : conf.addOutcomes;
+  const rows = [
+    {
+      id: '72771',
+      hash: hex32('a1'),
+      title: '海阔天空',
+      artists: [{ name: 'Beyond', id: '9527' }],
+      album_title: '惊喜',
+      album_id: '5566',
+      duration_ms: 326000,
+      cover_url: 'https://c/1',
+    },
+    {
+      id: '8899',
+      hash: hex32('a2'),
+      title: '真的爱你',
+      artists: [{ name: 'Beyond' }],
+      duration_ms: 290000,
+    },
+    {
+      id: hex32('a3'),
+      hash: hex32('a3'),
+      title: '光辉岁月',
+      artists: [{ name: 'Beyond' }],
+      duration_ms: 280000,
+    },
+  ];
+  // 第 3 行的号「第一次问不给、再问才给」，模拟真机上 privilege 漏一片。判据不能是「单行问才答」：
+  // 生成后的 `backfillSongIds` 只问缺号那几行（kugou.ts:210-215），本例恰好只有第 3 行缺号，
+  // 那一问本身就是单行问，开评论时压根不再发问 —— 2026-12-24 写这版桩时就是这样一路绿的。
+  const once = new Set();
+  const privileges = [
+    { hash: hex32('a1'), language: '', song_id: '72771' },
+    { hash: hex32('a2'), language: '', song_id: '8899' },
+    { hash: hex32('a3'), language: '', song_id: '12345' },
+  ];
+  const state = fullHost(
+    Object.assign({}, conf, {
+      settings: KEYED3,
+      ai: AI3,
+      kugou: (method, args) => {
+        if (method === 'search' && args.kind === 'artist') {
+          return {
+            kind: 'artists',
+            page: { items: [{ id: '9527', name: 'Beyond', avatar_url: 'https://a/9527' }] },
+          };
+        }
+        if (method === 'artistSongs') return { items: rows };
+        if (method === 'songPrivileges') {
+          if (conf.privilege === null) return [];
+          // holdPrivilege：把补号那趟停在未决态。这些旗都在**调用时**读 `conf`（就是用例传进来那个
+          // 对象），所以用例可以先让生成轮的补号跑完，ready 之后再举旗去卡点播/开评论那一趟往返。
+          if (conf.holdPrivilege) return { __hold: true };
+          return (args.resources || []).map((res) => {
+            const key = String((res && res.hash) || '').toLowerCase();
+            const fresh = !once.has(key);
+            once.add(key);
+            const hit = privileges.find((row) => row.hash === key);
+            if (!hit) return { hash: key, language: '', song_id: '' };
+            return fresh && key === hex32('a3') ? { hash: key, language: '', song_id: '' } : hit;
+          });
+        }
+        // T4/T5 的收藏三面。缺省「一页歌单里没有收藏表」—— 于是预读停在 failed、心形一律不画，
+        // 那批不关心收藏的用例保持原样；要铺收藏的用例传 `lists` / `trackPages` / `addOutcomes`。
+        if (method === 'userPlaylists') return { page: { total: lists.length, items: lists } };
+        if (method === 'cloudPlaylistTracks') {
+          if (conf.failTracks) return { __fail: String(conf.failTracks) };
+          const page = trackPages[Number(args.page) - 1];
+          return page === undefined ? { page: { total: 0, items: [] } } : page;
+        }
+        if (method === 'addPlaylistTracks') {
+          // `holdAdd`：加歌那趟停在未决态。「在途又点一颗心被拒」与「往返期间清空」这两条闸
+          // 只有在途才测得到，同步落定的桩会让它们假绿。
+          if (conf.holdAdd) return { __hold: true };
+          // failAdd：宿主**连单都不接**（InvalidArgument / Unavailable）—— 与「接了但回包逐项拒」
+          // 是两条路，后者走 addOutcomes 的 resource_code。前一条在旧桩里压根发不出来。
+          if (conf.failAdd) return { __fail: String(conf.failAdd) };
+          return { outcomes: addOutcomes };
+        }
+        if (method === 'removePlaylistTracks') {
+          // failRemove：撤销那笔写一直成功的话，「请求没落地也报已取消收藏」就测不出来。
+          if (conf.failRemove) return { __fail: String(conf.failRemove) };
+          return { outcomes: [] };
+        }
+        return { items: [] };
+      },
+    }),
+  );
+  const real = Math.random;
+  Math.random = () => 0.9;
+  try {
+    await activate(state.ctx);
+    await state.commands['ai.generate']({ prompt: '来点粤语摇滚' });
+  } finally {
+    Math.random = real;
+  }
+  assert.equal(state.ui.count, 3, '桩没铺对，下面的位次断言全是空的');
+  // 等 T4 的收藏预读落地再把这个宿主交出去。桩回不出「我喜欢的音乐」，预读只有 `userPlaylists`
+  // 一次往返、一页就停，但读完仍会补一帧 publish —— 不排干它，「这条命令不许重投载荷」那类
+  // 前后比对会被这帧无关的刷新打成红。fixture 该是静的。
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // 桩是在**每次调用时**读 `conf` 的，而这些旗要卡在 ready 之后那一趟往返上。`conf` 是本函数自己
+  // `Object.assign` 新建的对象（不是用例传进来的 `extra`），所以把它挂在 state 上递出去 —— 直接改
+  // `extra` 不生效（第一版就是这么写完发现 failAdd 举不起来旗的）。
+  state.conf = conf;
+  return state;
+}
+
+test('ai.openDetail opens the artist page with the bare numeric id', async () => {
+  const state = fullHost({});
+  await activate(state.ctx);
+  const result = await state.commands['ai.openDetail']({
+    name: 'artist-detail',
+    resourceId: '9527',
+  });
+  assert.deepEqual(
+    state.navigations,
+    [{ name: 'artist-detail', resourceId: '9527' }],
+    '必须是裸数字串：目标页自己 toULongLong（ArtistDetailContext.cpp:391），带前缀就是「歌手标识无效」',
+  );
+  assert.deepEqual(result, { ok: true, error: '' });
+  assert.deepEqual(
+    state.toasts,
+    [],
+    '跳转成功不弹 toast（与播放成功同一条口径，用户 2026-12-24 第二项）',
+  );
+});
+
+test('ai.openDetail opens the album page the same way', async () => {
+  const state = fullHost({});
+  await activate(state.ctx);
+  await state.commands['ai.openDetail']({ name: 'album-detail', resourceId: '5566' });
+  assert.deepEqual(state.navigations, [{ name: 'album-detail', resourceId: '5566' }]);
+});
+
+test('ai.openDetail refuses any route it has no business opening', async () => {
+  for (const name of [
+    'song-detail',
+    'mv-detail',
+    'playlist-detail',
+    'search',
+    'artist',
+    '',
+    undefined,
+    42,
+    'main/settings',
+  ]) {
+    const state = fullHost({});
+    await activate(state.ctx);
+    const result = await state.commands['ai.openDetail']({ name, resourceId: '9527' });
+    assert.equal(
+      result.ok,
+      false,
+      '只放歌手页与专辑页：白名单外的名字宿主一律 InvalidArgument（EchoPluginNavigation.cpp:12-17）',
+    );
+    assert.deepEqual(state.navigations, [], '被拒的一律不许摸到宿主');
+    assert.equal(state.toasts.length, 1, '拒绝要发声：页面不读返回值，静默等于菜单坏了');
+  }
+});
+
+test('ai.openDetail refuses ids the target page cannot read', async () => {
+  // 十进制、非零、≤19 位：沿用 queue.ts 的 isUsableSongId 那条形状闸（宿主三处目标页都是
+  // toULongLong 判零），差别只在这是歌手号/专辑号。前导零不在拒绝名单里，且是有意的：
+  // '007' 宿主 parse 得 7，与入队侧同一条闸（本文件 :2595 钉过 songId '007' 进键），
+  // 这里收紧只会造出「行内点得动、队列里算有效、跳转却说无效」的第三种口径。
+  for (const resourceId of [
+    '',
+    '0',
+    '000',
+    'kugou:' + 'b'.repeat(32),
+    'b'.repeat(32),
+    '1'.repeat(20),
+    '9527abc',
+    undefined,
+    null,
+    9527,
+    {},
+  ]) {
+    const state = fullHost({});
+    await activate(state.ctx);
+    const result = await state.commands['ai.openDetail']({ name: 'artist-detail', resourceId });
+    assert.equal(result.ok, false);
+    assert.deepEqual(state.navigations, [], `${String(resourceId)} 当不了歌手号`);
+  }
+  const state = fullHost({});
+  await activate(state.ctx);
+  const kept = await state.commands['ai.openDetail']({
+    name: 'artist-detail',
+    resourceId: ' 007 ',
+  });
+  assert.deepEqual(kept, { ok: true, error: '' }, '两侧空白吃掉后照样是有效号');
+  assert.deepEqual(state.navigations, [{ name: 'artist-detail', resourceId: '007' }]);
+});
+
+test('ai.openDetail reports a host rejection without inventing a success', async () => {
+  const state = fullHost({ navigateFail: 'Plugin is not allowed to open host pages' });
+  await activate(state.ctx);
+  const result = await state.commands['ai.openDetail']({
+    name: 'album-detail',
+    resourceId: '5566',
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /not allowed/);
+  assert.equal(state.navigations.length, 1, '这条测的是「被宿主拒了」，所以宿主必须真被摸到');
+  assert.equal(state.toasts.length, 1, '失败要落一条 toast，页面读不到命令返回值');
+});
+
+test('ai.openComments routes the row through the host comments page', async () => {
+  const state = await readyHost();
+  const result = await state.commands['ai.openComments']({ index: 0 });
+  assert.deepEqual(result, { ok: true, error: '' });
+  assert.equal(state.navigations.length, 1);
+  const target = state.navigations[0];
+  assert.equal(
+    target.name,
+    'song-detail',
+    '路由白名单里没有 song-comments，只能用 song-detail 落评论态',
+  );
+  assert.deepEqual(
+    Object.keys(target).sort(),
+    ['name', 'query', 'resourceId'],
+    'navigate 的入参只有四个键（EchoPluginNavigation.cpp:48-56），少传 replace 就别带',
+  );
+  assert.equal(
+    target.resourceId,
+    '72771',
+    'resourceId 是歌曲号，与壳层同形（ShellController.cpp:524）',
+  );
+  assert.deepEqual(
+    target.query,
+    {
+      type: 'song',
+      hash: hex32('a1'),
+      mixSongId: '72771',
+      albumId: '5566',
+      album: '惊喜',
+      title: '海阔天空',
+      artist: 'Beyond',
+      artistId: '9527',
+      cover: 'https://c/1',
+    },
+    '键名与取值逐条对齐 openSongPage（:498-519）；type 不能是 music，否则落在信息页而不是评论页' +
+      '（SongDetailPage.qml:14-15 与 SongDetailContext.cpp:568-572）',
+  );
+  assert.deepEqual(state.toasts, [], '成功不弹 toast');
+});
+
+test('ai.openComments leaves out the facts the row does not have', async () => {
+  const state = await readyHost();
+  await state.commands['ai.openComments']({ index: 1 });
+  assert.deepEqual(state.navigations[0].query, {
+    type: 'song',
+    hash: hex32('a2'),
+    mixSongId: '8899',
+    title: '真的爱你',
+    artist: 'Beyond',
+  });
+});
+
+test('ai.openComments backfills a missing song id before asking to open', async () => {
+  // artistSongs 那一路的行可能压根没有数字歌曲号（id 被回填成 hash）。没有号，宿主评论页
+  // 只能拿 "0" 去问（SongDetailContext.cpp:598-602），开出来是个空壳 —— 所以先补一次再说。
+  const state = await readyHost();
+  state.kugouCalls.length = 0;
+  await state.commands['ai.openComments']({ index: 2 });
+  const asked = state.kugouCalls.map((call) => call.method);
+  assert.deepEqual(
+    asked,
+    ['songPrivileges'],
+    '只问被点这一行：一次点击不该变成整单重查（与点播那条惰性补号同一条原则）',
+  );
+  assert.equal(state.navigations[0].resourceId, '12345', '补到的号要用上');
+});
+
+test('ai.openComments says so when a row cannot be given a song id', async () => {
+  const state = await readyHost({ privilege: null });
+  const result = await state.commands['ai.openComments']({ index: 2 });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /歌曲号/);
+  assert.deepEqual(state.navigations, [], '没号就别开：开出来是空的评论页，比不开更误导');
+  assert.equal(state.toasts.length, 1);
+});
+
+test('row navigation commands guard the list the same way playback does', async () => {
+  const empty = fullHost({});
+  await activate(empty.ctx);
+  for (const args of [{}, { index: 99 }, { index: 'x' }]) {
+    const result = await empty.commands['ai.openComments'](args);
+    assert.equal(result.ok, false);
+    assert.deepEqual(empty.navigations, []);
+  }
+  // 空列表先判：三行都没有，「不在当前歌单里」是假话。与 ai.playOne / ai.queue.insert 的
+  // 守卫顺序同形（entry.ts:420-427 对照 :576-587），所以这里三种入参都只会得到那一句。
+  assert.deepEqual(
+    empty.toasts.map((entry) => entry[1]),
+    ['歌单是空的，先生成一份。', '歌单是空的，先生成一份。', '歌单是空的，先生成一份。'],
+    '同一个状态在三条命令里必须说同一句话（与 ai.playOne / ai.queue.insert 同形）',
+  );
+  const filled = await readyHost();
+  for (const args of [{}, { index: 99 }, { index: 'x' }, { index: -1 }]) {
+    filled.kugouCalls.length = 0;
+    filled.toasts.length = 0;
+    const result = await filled.commands['ai.openComments'](args);
+    assert.equal(result.ok, false, JSON.stringify(args) + ' 不该跳出任何页');
+    assert.deepEqual(filled.navigations, [], '越界位次连宿主都不该摸到');
+    assert.deepEqual(
+      filled.toasts.map((entry) => entry[1]),
+      ['这一行不在当前歌单里。'],
+      '有列表时越界要说越界，非数字位次折成 -1 也走同一句（与 ai.playOne 的 NaN 分支同形）',
+    );
+    assert.deepEqual(
+      filled.kugouCalls,
+      [],
+      '越界的位次连一次补号往返都不该花 —— 守卫必须排在 await 之前',
+    );
+  }
+});
+
+test('navigation commands publish no state frame', async () => {
+  const state = await readyHost();
+  const before = state.ui;
+  await state.commands['ai.openDetail']({ name: 'artist-detail', resourceId: '9527' });
+  await state.commands['ai.openComments']({ index: 0 });
+  assert.equal(state.ui, before, '跳转既不排队也不改视图，就不该重投整包载荷');
+});
+
+test('the ready payload carries the artist ids the row chips need', async () => {
+  // 端到端一条：DTO → toCandidate → projectRows → publicRow → ui.state。中间任何一层把 id 掉了，
+  // 页面拿到的就还是那颗点不动的 chip，而单测两层各自都可能是绿的。
+  const state = await readyHost();
+  assert.deepEqual(state.ui.rows[0].artistLinks, [{ name: 'Beyond', id: '9527' }]);
+  assert.deepEqual(
+    state.ui.rows[1].artistLinks,
+    [{ name: 'Beyond', id: '' }],
+    '没 id 的歌手照样发这颗 chip：宿主读的是 .id 字段本身，缺键会抛（空串则只是不可点）',
+  );
+  assert.deepEqual(
+    Object.keys(state.ui.rows[0]).sort(),
+    [...HOST_ROW_KEYS].sort(),
+    '加了链接字段不许把 artistRefs 本身漏进载荷',
+  );
+});
+// ── T2/T3 补充：评论态载荷的纯函数闸 ────────────────────────────────────────
+// 上面几条走的是整条命令，测的是「行有这个号就带上」。这一条测的是另一半：行里的号是脏的
+// （`album_id` 可能是 MixSongID 那种带字母的串，`artists[].id` 同理）时必须**不带上**，
+// 因为宿主评论页拿这些值只做显示与二次跳转，脏值传过去就是点不动的链接（数字闸在
+// ShellController.cpp:512-517，「Author and album IDs come from metadata, never from name guesses」
+// 那句注释在 SongDetailContext.cpp:656）。命令层的 fixture 全给的是
+// 干净号，这一层不单独钉就没人拦 —— 变异探针 D4 就是这么漏过去的（见 dist/r61-mutate.mjs）。
+
+import { canOpenComments, songCommentsTarget } from '../plugins/ai-picks/src/detail.ts';
+
+test('songCommentsTarget drops ids that are not decimal instead of passing them through', () => {
+  const dirty = songCommentsTarget({
+    songId: '72771',
+    hash: hex32('a1'),
+    albumId: 'kugou:' + 'b'.repeat(32),
+    album: '惊喜',
+    title: '海阔天空',
+    artist: 'Beyond',
+    artistRefs: [{ name: 'Beyond', id: '9527abc' }],
+    cover: 'https://c/1',
+  });
+  assert.equal(dirty.name, 'song-detail', '白名单里没有 song-comments，只能靠 type 落评论态');
+  assert.equal(dirty.resourceId, '72771', 'resourceId 是歌曲号，与壳层同形（:524）');
+  assert.deepEqual(
+    dirty.query,
+    {
+      type: 'song',
+      hash: hex32('a1'),
+      mixSongId: '72771',
+      album: '惊喜',
+      title: '海阔天空',
+      artist: 'Beyond',
+      cover: 'https://c/1',
+    },
+    '脏专辑号与脏歌手号都不许进 query：留下就是开出一页点不动的链接',
+  );
+  const clean = songCommentsTarget({
+    songId: '72771',
+    hash: hex32('a1'),
+    albumId: '5566',
+    artistRefs: [{ name: 'Beyond', id: '9527' }],
+  });
+  assert.deepEqual(
+    [clean.query.albumId, clean.query.artistId],
+    ['5566', '9527'],
+    '判过型的号要带上，评论页因此立刻有专辑/歌手可跳',
+  );
+  // navigate 的 query 每值 ≤4096（EchoPluginNavigation.cpp:48-73），越界是**整条**被拒，
+  // 表现成「点了没反应」，所以钳长度而不是原样发。
+  const long = songCommentsTarget({
+    songId: '72771',
+    cover: 'x'.repeat(5000),
+    title: 'y'.repeat(5000),
+  });
+  assert.equal(long.query.cover.length, 4096, '封面按宿主上限截断');
+  assert.equal(long.query.title.length, 4096);
+  assert.deepEqual(
+    Object.keys(songCommentsTarget({ songId: '72771' })).sort(),
+    ['name', 'query', 'resourceId'],
+    '没有的字段就不进键：空串与缺键在宿主 hydrate 里同判（SongDetailContext.cpp:126-136）',
+  );
+});
+
+test('canOpenComments refuses the ids the comments page turns into 0', () => {
+  for (const songId of ['', '0', '000', hex32('a3'), '1'.repeat(20), undefined, null]) {
+    assert.equal(
+      canOpenComments({ songId }),
+      false,
+      `${String(songId)} 到了评论页会被 toULongLong 折成 0，开出来是一页空评论（比不开更误导）`,
+    );
+  }
+  // 前导零有效、两侧空白无效：`clip` 不 trim，而行上的 songId 早在 `kugou.ts` 的 `clampText`
+  // 里 trim 过，所以这里不必再宽一道（与入队侧同一条闸，收紧只会多出第三种口径）。
+  assert.equal(canOpenComments({ songId: '007' }), true, '前导零宿主 parse 得 7，不算脏号');
+  assert.equal(canOpenComments({ songId: ' 007 ' }), false, '带空白的是没钳过的形状，宁可不开');
+  assert.equal(canOpenComments(null), false);
+});
+
+// ── T4/T5：收藏（写「我喜欢的音乐」云歌单）────────────────────────────────
+// 三面往返的权威形状：`userPlaylists`（找表）→ `cloudPlaylistTracks`（读表）→
+// `addPlaylistTracks` / `removePlaylistTracks`（写表），判据对得上
+// PlaybackLibraryActions.cpp:341-376、:605-616 与 UserPlaylistModel::likedRow :158-178。
+
+import {
+  canFavorite,
+  createFavoriteIndex,
+  favoriteFileId,
+  favoriteKeys,
+  favoriteOn,
+  favoriteRead,
+  favoriteShown,
+  likedPlaylistId,
+  loadFavorites,
+  markFavorite,
+  mergeTrackPage,
+  trackInput,
+} from '../plugins/ai-picks/src/favorite.ts';
+
+/** 收藏侧的一条候选。默认取值把三面硬闸全过：32 位十六进制 hash、十进制非零歌曲号、非空歌名。 */
+const pick = (over) =>
+  Object.assign(
+    {
+      hash: hex32('a1'),
+      title: '海阔天空',
+      artist: 'Beyond',
+      album: '惊喜',
+      albumId: '5566',
+      songId: '72771',
+      cover: '',
+      artistRefs: [],
+      durationMs: 326000,
+    },
+    over || {},
+  );
+
+/**
+ * 「我喜欢的音乐」那一行（`userPlaylists` 的行形状）。三条归属字段是宿主 `cloudIdAt`（:254-263）
+ * 的硬判据：`kind:'owned'`、`source_code:1`、`creator_id` 等于当前账号（`fullHost` 默认 `'42'`）。
+ * 用例要测「不是我的那张」时逐条覆盖它们，别指望缺省。
+ */
+const likedList = (over) =>
+  Object.assign(
+    {
+      cloud_list_id: '1001',
+      title: '我喜欢的音乐',
+      default_kind: 2,
+      kind: 'owned',
+      source_code: 1,
+      creator_id: '42',
+    },
+    over || {},
+  );
+
+/** 收藏表里的一行（`cloudPlaylistTracks`：`file_id` 在外层，`song.id` 就是 mixsongid）。 */
+const likedTrack = (hash, fileId) => ({
+  file_id: fileId === undefined ? '9001' : fileId,
+  sort_index: 1,
+  song: { id: '', hash: hash },
+});
+
+/** 互不相同的合法 hash：整页桩要用它造出几千行而不塌成一个键。 */
+const hashAt = (n) => n.toString(16).padStart(32, '0');
+const pageOf = (count, base) =>
+  Array.from({ length: count }, (_, i) => likedTrack(hashAt(base + i), String(7000 + base + i)));
+
+test('likedPlaylistId walks the host ladder and only trusts rows with a cloud id', () => {
+  assert.equal(likedPlaylistId([], '42'), '');
+  assert.equal(
+    likedPlaylistId(
+      [
+        likedList({ cloud_list_id: '2', default_kind: 0 }),
+        likedList({ cloud_list_id: '1', title: '随手收藏' }),
+      ],
+      '42',
+    ),
+    '1',
+    '第一级认的是提供方显式标的默认收藏，优先级高于任何按名字的猜测',
+  );
+  assert.equal(
+    likedPlaylistId(
+      [
+        likedList({ cloud_list_id: '3', title: '喜欢的英文', default_kind: 0 }),
+        likedList({ cloud_list_id: '4', title: '我喜欢的音乐', default_kind: 0 }),
+      ],
+      '42',
+    ),
+    '4',
+    '没有 kind==2 才按名字，且精确等于赢过包含',
+  );
+  assert.equal(
+    likedPlaylistId(
+      [
+        likedList({ cloud_list_id: '5', title: '收藏的歌', default_kind: 0 }),
+        likedList({ cloud_list_id: '6', title: '随手喜欢', default_kind: 0 }),
+      ],
+      '42',
+    ),
+    '6',
+    '第三级只要标题含「喜欢」，与宿主同一条宽松判据',
+  );
+  assert.equal(
+    likedPlaylistId(
+      [
+        likedList({ cloud_list_id: '7', title: '通勤', default_kind: 0 }),
+        likedList({ cloud_list_id: '8', title: '稍后再听', default_kind: 1 }),
+      ],
+      '42',
+    ),
+    '8',
+    '名字都不沾才退到 default_kind==1',
+  );
+  assert.equal(
+    likedPlaylistId([likedList({ cloud_list_id: '9', title: '默认收藏', default_kind: 0 })], '42'),
+    '9',
+    '最后一级才是「默认收藏」这个标题',
+  );
+  // 每一级都只认带可用云歌单号的行：没有号就写不进去（宿主 cloudIdAt 同判）。
+  assert.equal(
+    likedPlaylistId([likedList({ cloud_list_id: '0' }), likedList({ cloud_list_id: '' })], '42'),
+    '',
+  );
+  assert.equal(
+    likedPlaylistId([likedList({ cloud_list_id: '1e9' })], '42'),
+    '',
+    '脏歌单号不许发给宿主的 number 闸',
+  );
+  assert.equal(
+    likedPlaylistId(null, '42'),
+    '',
+    '非数组入参折成空表而不是抛：调用方是「让不让点心形」，不是「会不会崩」',
+  );
+  assert.equal(
+    likedPlaylistId([likedList()], ''),
+    '',
+    '没有账号号（未登录）时一张都不认：宿主 `creatorId != currentAccountUserId()` 在同处判死',
+  );
+  assert.equal(
+    likedPlaylistId([likedList()], '0'),
+    '',
+    '宿主未登录给的是字符串 "0"（EchoPluginKugou.cpp:117-118），它不等于任何 creator_id',
+  );
+});
+
+test('likedPlaylistId only trusts playlists the host itself would accept', () => {
+  // 三条归属判据逐字来自宿主 `UserPlaylistModel::cloudIdAt`（:254-263）：`kind=='owned'`、
+  // `sourceCode==1`、`creatorId==当前账号`。少任一条宿主自己都不认这张表，我们若照旧按名字
+  // 命中，就是把收藏写进**陌生人的**歌单 —— 别人的分享列表里叫「我喜欢的音乐」的多了去了。
+  const mine = likedList({ cloud_list_id: '9' });
+  assert.equal(likedPlaylistId([mine], '42'), '9', '基线：三条都齐就认');
+  assert.equal(likedPlaylistId([likedList({ kind: 'collected' })], '42'), '', '收藏来的不是自己的');
+  assert.equal(
+    likedPlaylistId([likedList({ kind: 'unknown' })], '42'),
+    '',
+    '宿主认不出的 kind 一律不赌',
+  );
+  assert.equal(likedPlaylistId([likedList({ kind: undefined })], '42'), '', '缺 kind 也不放宽');
+  assert.equal(
+    likedPlaylistId([likedList({ source_code: 2 })], '42'),
+    '',
+    'source_code 非 1 不是同一套收藏',
+  );
+  assert.equal(
+    likedPlaylistId([likedList({ source_code: null })], '42'),
+    '',
+    '缺 source_code 同判',
+  );
+  assert.equal(likedPlaylistId([likedList({ creator_id: '43' })], '42'), '', '别人的号建的表不写');
+  assert.equal(likedPlaylistId([likedList({ creator_id: null })], '42'), '', '读不出归属就不动手');
+  // 排序不被归属判据破坏：脏的那张即使叫得再像也要让位给属于我的那张。
+  assert.equal(
+    likedPlaylistId(
+      [likedList({ cloud_list_id: '11', kind: 'collected' }), likedList({ cloud_list_id: '12' })],
+      '42',
+    ),
+    '12',
+    '第一张是别人的同名收藏表：宁可跳过去认领第二张，也不写别人的',
+  );
+  assert.equal(
+    likedPlaylistId([mine], ' 42 '),
+    '9',
+    '账号号两端留白不影响比对（宿主给的是 QString::number，我们只 trim 自己这份）',
+  );
+});
+
+test('canFavorite refuses exactly the three things the host cannot write', () => {
+  assert.equal(canFavorite(pick()), '');
+  assert.match(canFavorite(pick({ hash: 'zz' })), /音频指纹/);
+  assert.match(canFavorite(pick({ songId: '0' })), /歌曲号/);
+  assert.match(
+    canFavorite(pick({ songId: hex32('a1') })),
+    /歌曲号/,
+    'artistSongs 回填成 hash 的那个 id 不是歌曲号（artist_audios_new.rs:300-304）',
+  );
+  assert.match(canFavorite(pick({ title: '   ' })), /歌名/);
+  // `cloudlist::text` 的 `is_ascii_control()` 连 `\0` 一起挡（cloudlist.rs:27-31），而 `trim()` 不剥它：
+  // 一条带 NUL 的歌名会让**整批** `addPlaylistTracks` 被 InvalidArgument 判死，所以在这里就拒。
+  assert.match(
+    canFavorite(pick({ title: '海\u0000阔天空' })),
+    /歌名/,
+    'NUL 不是空白，是宿主直接拒收的字符',
+  );
+  assert.equal(
+    canFavorite(pick({ albumId: '' })),
+    '',
+    '专辑号缺失不拦：trackInput 会发 0，收藏侧 0 只是「不知道哪张专辑」',
+  );
+});
+
+test('trackInput sends the four required keys, all of them host-readable', () => {
+  assert.deepEqual(trackInput(pick({ hash: hex32('a1').toUpperCase() })), {
+    title: '海阔天空',
+    hash: hex32('a1'),
+    albumId: '5566',
+    songId: '72771',
+  });
+  // hash 一律小写：候选层的 hash 可能带大写，而收藏索引与酷狗比对用的都是小写十六进制。
+  assert.equal(
+    trackInput(pick({ albumId: 'abc' })).albumId,
+    '0',
+    '脏专辑号折成 0：原样递过去会被宿主 number 闸判 InvalidArgument，整笔写就被拒',
+  );
+  assert.deepEqual(
+    Object.keys(trackInput(pick())).sort(),
+    ['albumId', 'hash', 'songId', 'title'],
+    '多一个键都不行：宿主 EchoPluginBusinessArguments 对读不到的入参直接判死',
+  );
+});
+
+test('the liked index keys by hash and by song id, and keeps file ids in all three states', () => {
+  const index = createFavoriteIndex();
+  assert.deepEqual(favoriteKeys(pick({ songId: '' })), ['hash:' + hex32('a1')]);
+  assert.deepEqual(
+    favoriteKeys(pick()).sort(),
+    ['hash:' + hex32('a1'), 'mx:72771'],
+    '前缀与宿主 FavoriteSongIndex::keys 同形（:399-411），排障时两边能对同一份键',
+  );
+  const merged = mergeTrackPage(index, {
+    revision: 'r7',
+    page: {
+      total: 3,
+      items: [
+        likedTrack(hex32('a1'), '9001'),
+        { file_id: '0', song: { id: '72771', hash: hex32('a2') } },
+        { file_id: '9003', song: { id: '', hash: 'not-a-hash' } },
+      ],
+    },
+  });
+  assert.deepEqual(
+    merged,
+    {
+      filled: 3,
+      total: 3,
+      keys: ['hash:' + hex32('a1'), 'hash:' + hex32('a2'), 'mx:72771'],
+    },
+    'filled 是本页行数，keys 是本页真正落下的键 —— 整表重读收尾要靠它挑出「这页没见过」的旧落账，' +
+      '所以脏 hash 那行既不计键也不许漏进键表',
+  );
+  assert.equal(favoriteOn(index, pick({ songId: '' })), true);
+  assert.equal(favoriteFileId(index, pick({ songId: '' })), '9001');
+  assert.equal(
+    favoriteOn(index, pick({ hash: hex32('a2'), songId: '72771' })),
+    true,
+    '收藏行的 song.id 就是候选的 songId：mixsongid 同一个号',
+  );
+  assert.equal(
+    favoriteFileId(index, pick({ hash: hex32('a2'), songId: '72771' })),
+    '',
+    '命中但没有文件号 = 撤不了，调用方必须能分辨这一格',
+  );
+  assert.equal(
+    favoriteOn(index, pick({ hash: 'not-a-hash', songId: '' })),
+    false,
+    '脏 hash 的行不并进来（32 位十六进制之外的都不是同一首歌）',
+  );
+});
+
+test('a heart only appears when that row has actually been judged', () => {
+  const index = createFavoriteIndex();
+  const item = pick();
+  assert.equal(favoriteShown(index, item), false, '什么都没读：不画');
+  assert.equal(favoriteRead(index), false, '表还没在读、也没读过 —— 这一行什么都说不出口');
+  index.status = 'ready';
+  index.complete = true;
+  assert.equal(
+    favoriteShown(index, item),
+    true,
+    '读到底了，没收藏也要画空心（空心才是这句判断的形状）',
+  );
+  assert.equal(favoriteOn(index, item), false);
+  index.complete = false;
+  assert.equal(
+    favoriteShown(index, item),
+    false,
+    '没读到底时不敢断言「没收藏」：半截表里的未命中既可能在前页也可能在后页',
+  );
+  markFavorite(index, item, '9001');
+  assert.equal(favoriteShown(index, item), true, '命中那一侧不需要读到底也敢画');
+  assert.equal(favoriteOn(index, item), true);
+  const loading = createFavoriteIndex();
+  loading.loading = Promise.resolve();
+  markFavorite(loading, item, '9001');
+  assert.equal(
+    favoriteShown(loading, item),
+    true,
+    '在途也算「读到过」：几千首的收藏表要逐页亮起心形，不能等整表读完',
+  );
+  assert.equal(
+    favoriteShown(index, pick({ songId: '0' })),
+    true,
+    '补不到歌曲号的行加不了歌，但它就是那一首已收藏的歌 —— 撤销只要文件号（add_playlist_tracks ' +
+      '与 remove 的入参面不同），画灰心不给撤等于把歌锁在收藏夹里',
+  );
+  assert.equal(
+    favoriteShown(index, pick({ hash: hex32('ff'), songId: '0' })),
+    false,
+    '没命中又补不到歌曲号才是真的画不了：加要三闸、撤要落账，一条都不占',
+  );
+});
+
+test('loadFavorites reads the liked list to the bottom and stops where the host stops', async () => {
+  const host = fullHost({
+    kugou: (method, args) => {
+      if (method === 'userPlaylists') return { page: { total: 1, items: [likedList()] } };
+      if (Number(args.page) === 1) {
+        return { revision: 'r7', page: { total: 4, items: pageOf(2, 0) } };
+      }
+      return { revision: 'r7', page: { total: 4, items: pageOf(2, 2) } };
+    },
+  });
+  const index = createFavoriteIndex();
+  const frames = [];
+  await loadFavorites(host.ctx, index, () => frames.push(Object.keys(index.files).length));
+  assert.equal(index.listId, '1001');
+  assert.equal(index.status, 'ready');
+  assert.equal(index.complete, true);
+  assert.deepEqual(frames, [2, 4], '每落一页回一次：心形逐页亮起来');
+  assert.deepEqual(
+    host.kugouCalls.map((call) => [call.method, call.args]),
+    [
+      ['userPlaylists', { page: 1, pageSize: 200 }],
+      ['cloudPlaylistTracks', { id: '1001', page: 1, pageSize: 300 }],
+      ['cloudPlaylistTracks', { id: '1001', page: 2, pageSize: 300 }],
+    ],
+    'pageSize 逐字对齐两道硬闸（user_playlist.rs:234 的 1..=200、playlist_track_all_new.rs:226 的 1..=300），且 total 一到就收手',
+  );
+});
+
+test('a 50-page scan marks itself unread-to-the-bottom instead of guessing', async () => {
+  const host = fullHost({
+    kugou: (method) => {
+      if (method === 'userPlaylists') return { page: { items: [likedList()] } };
+      return { page: { items: pageOf(300, (host.kugouCalls.length - 2) * 300) } };
+    },
+  });
+  const index = createFavoriteIndex();
+  await loadFavorites(host.ctx, index);
+  assert.equal(
+    host.kugouCalls.filter((call) => call.method === 'cloudPlaylistTracks').length,
+    50,
+    '整页即「可能还有」，问到上限为止 —— 与宿主 FavoriteSongIndex 的 50 页同判（:598）',
+  );
+  assert.equal(index.status, 'ready');
+  assert.equal(index.complete, false);
+  assert.equal(
+    favoriteOn(index, pick({ hash: hashAt(0), songId: '5' })),
+    true,
+    '第 1 页读到的命中照样算数',
+  );
+  assert.equal(favoriteShown(index, pick({ hash: hashAt(0), songId: '5' })), true);
+  assert.equal(
+    favoriteShown(index, pick({ hash: hashAt(20000), songId: '5' })),
+    false,
+    '没读到底的行不许断言「没收藏」：上限之外那首歌可能就在收藏夹里',
+  );
+});
+
+test('a revision change mid-scan keeps the hits and drops the rest of the snapshot', async () => {
+  const host = fullHost({
+    kugou: (method, args) => {
+      if (method === 'userPlaylists') return { page: { items: [likedList()] } };
+      const page = Number(args.page);
+      return {
+        revision: page === 1 ? 'r1' : 'r2',
+        page: { items: pageOf(300, (page - 1) * 300) },
+      };
+    },
+  });
+  const index = createFavoriteIndex();
+  await loadFavorites(host.ctx, index);
+  assert.equal(
+    host.kugouCalls.filter((call) => call.method === 'cloudPlaylistTracks').length,
+    2,
+    '两页都是整页，翻页本不会停 —— 打断它的是 revision 变了',
+  );
+  assert.equal(index.status, 'ready');
+  assert.equal(
+    index.complete,
+    false,
+    '半截表不再自洽，别拿它断言「没收藏」（FavoriteSongIndex.cpp:580-585）',
+  );
+  assert.equal(favoriteOn(index, pick({ hash: hashAt(1), songId: '5' })), true, '已读到的命中保留');
+  assert.equal(
+    favoriteOn(index, pick({ hash: hashAt(300), songId: '5' })),
+    false,
+    '变号那一页不并进来',
+  );
+});
+
+test('two reads opened at once share one scan', async () => {
+  const host = fullHost({
+    kugou: (method) => {
+      if (method === 'userPlaylists') return { page: { items: [likedList()] } };
+      return { page: { total: 0, items: [] } };
+    },
+  });
+  const index = createFavoriteIndex();
+  await Promise.all([loadFavorites(host.ctx, index), loadFavorites(host.ctx, index)]);
+  assert.deepEqual(
+    host.kugouCalls.map((call) => call.method),
+    ['userPlaylists', 'cloudPlaylistTracks'],
+    '打开页面、点开每一行、并发点击都共用一次整表扫描，不该变成 N 次',
+  );
+});
+
+test('a failed liked-list read hides every heart and never throws', async () => {
+  const host = fullHost({ kugou: () => ({ __fail: 'kugou is not running' }) });
+  const index = createFavoriteIndex();
+  await loadFavorites(host.ctx, index);
+  assert.equal(index.status, 'failed');
+  assert.match(index.error, /收藏状态没读到/);
+  assert.equal(index.loading, null, '失败也要把单飞闸打开，下一次点击才补得动这次读');
+  assert.equal(favoriteShown(index, pick()), false);
+});
+
+test('no liked list in the account is "don\'t draw", not "not liked"', async () => {
+  const host = fullHost({
+    kugou: () => ({ page: { items: [{ cloud_list_id: '20', title: '通勤' }] } }),
+  });
+  const index = createFavoriteIndex();
+  await loadFavorites(host.ctx, index);
+  assert.equal(index.status, 'failed');
+  assert.match(index.error, /我喜欢的音乐/);
+  assert.deepEqual(
+    host.kugouCalls.map((call) => call.method),
+    ['userPlaylists'],
+    '问不出歌单号就不该去读曲目',
+  );
+});
+
+test('the favorites band judges every row of the list', async () => {
+  const state = await readyHost({
+    lists: [likedList()],
+    trackPages: [{ revision: 'r1', page: { total: 1, items: [likedTrack(hex32('a2'), '9002')] } }],
+  });
+  assert.deepEqual(
+    state.ui.favorites,
+    [
+      { id: 'kugou:' + hex32('a1'), on: false, shown: true },
+      { id: 'kugou:' + hex32('a2'), on: true, shown: true },
+      { id: 'kugou:' + hex32('a3'), on: false, shown: false },
+    ],
+    '读到底之后：命中的亮、没命中的画空心、补不到歌曲号的第三行连心形都不画（fixture 的既定形状，见 readyHost 的 once）。心形走侧带而不占 rows 的 13 列，键是 resourceId',
+  );
+});
+
+test('the liked-list preload runs after the list is on screen and once per session', async () => {
+  const state = await readyHost({ lists: [likedList()] });
+  assert.deepEqual(
+    state.kugouCalls.map((call) => call.method),
+    ['search', 'artistSongs', 'songPrivileges', 'userPlaylists', 'cloudPlaylistTracks'],
+    '预读排在补号之后：先出列表再扫收藏表，用户不该为了看歌单等几千行读完',
+  );
+  state.kugouCalls.length = 0;
+  await state.commands['ai.generate']({ prompt: '同一句再来一轮' });
+  assert.deepEqual(
+    state.kugouCalls.filter(
+      (call) => call.method === 'userPlaylists' || call.method === 'cloudPlaylistTracks',
+    ),
+    [],
+    '收藏是账号级事实，换一批候选只需重投影，不该再扫一遍表',
+  );
+});
+
+test('ai.toggleFavorite writes the liked row and takes it back out', async () => {
+  const state = await readyHost({ lists: [likedList()] });
+  state.kugouCalls.length = 0;
+  state.toasts.length = 0;
+  assert.deepEqual(
+    state.ui.favorites.map((row) => row.shown),
+    [true, true, false],
+  );
+  const added = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.deepEqual(added, { ok: true, error: '', favorite: true });
+  assert.deepEqual(
+    state.kugouCalls.map((call) => [call.method, call.args]),
+    [
+      [
+        'addPlaylistTracks',
+        {
+          id: '1001',
+          tracks: [{ title: '海阔天空', hash: hex32('a1'), albumId: '5566', songId: '72771' }],
+        },
+      ],
+    ],
+    '索引已就绪时点一颗心只花一笔写，四键逐字对齐宿主 parsePlaylistTrackInput',
+  );
+  assert.deepEqual(state.toasts, [['success', '已加入收藏']]);
+  assert.deepEqual(state.ui.favorites[0], { id: 'kugou:' + hex32('a1'), on: true, shown: true });
+  state.toasts.length = 0;
+  const removed = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.deepEqual(removed, { ok: true, error: '', favorite: false });
+  assert.deepEqual(
+    state.kugouCalls[1],
+    { method: 'removePlaylistTracks', args: { id: '1001', files: ['77001'] } },
+    '撤销发的是加歌回包给的云歌单文件号，不是歌曲号（宿主 removePlaylistTracks 收的是 files）',
+  );
+  assert.deepEqual(state.toasts, [['success', '已取消收藏']]);
+  assert.deepEqual(state.ui.favorites[0], { id: 'kugou:' + hex32('a1'), on: false, shown: true });
+});
+
+test('a duplicate add is a success that explains itself, not a failure', async () => {
+  const state = await readyHost({
+    lists: [likedList()],
+    addOutcomes: [{ resource_code: 206, file_id: 0 }],
+  });
+  state.toasts.length = 0;
+  const result = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(result.ok, true, '206 是「本就在收藏夹里」，报失败就是把事实说反');
+  assert.equal(result.favorite, true);
+  assert.deepEqual(state.toasts, [['info', '这首歌已经在收藏夹里了。']]);
+  assert.equal(state.ui.favorites[0].on, true);
+  assert.equal(
+    state.kugouCalls.filter((call) => call.method === 'removePlaylistTracks').length,
+    0,
+    'fileid=0 不是文件号，不能拿它发一笔注定被 cloudlist::id 判死的撤销',
+  );
+});
+
+test('a rejected song code is reported verbatim and leaves the heart alone', async () => {
+  const state = await readyHost({
+    lists: [likedList()],
+    addOutcomes: [{ resource_code: 501, file_id: 0 }],
+  });
+  state.toasts.length = 0;
+  const result = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.deepEqual(result, { ok: false, error: '收藏失败（歌曲错误码 501）。', favorite: false });
+  assert.deepEqual(state.toasts, [['danger', '收藏失败（歌曲错误码 501）。']]);
+  assert.equal(
+    state.ui.favorites[0].on,
+    false,
+    '被拒的写不许在本地落账：心形亮着而库里没有，比不亮更难发现',
+  );
+});
+
+test('undoing a hit without a file id reloads the list first, then removes', async () => {
+  const pages = [];
+  const state = await readyHost({
+    lists: [likedList()],
+    trackPages: pages,
+    addOutcomes: [{ resource_code: 206, file_id: 0 }],
+  });
+  await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(state.ui.favorites[0].on, true, '206 之后：在收藏夹里，但没有文件号');
+  state.kugouCalls.length = 0;
+  pages.push({ revision: 'r2', page: { total: 1, items: [likedTrack(hex32('a1'), '9123')] } });
+  const removed = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.deepEqual(removed, { ok: true, error: '', favorite: false });
+  assert.deepEqual(
+    state.kugouCalls.map((call) => call.method),
+    ['cloudPlaylistTracks', 'removePlaylistTracks'],
+    '缺文件号先补读一遍（宿主 toggleFavoriteTrack :356-361 的 ensureLoaded(true) 同一条绕路）；歌单号已经知道就不再问 userPlaylists',
+  );
+  assert.deepEqual(
+    state.kugouCalls[1].args,
+    { id: '1001', files: ['9123'] },
+    '补到号之后撤的是真文件号，不是本地猜的',
+  );
+});
+
+test('when a reload still cannot undo it the command says so instead of pretending', async () => {
+  const gone = [];
+  const first = await readyHost({
+    lists: [likedList()],
+    trackPages: gone,
+    addOutcomes: [{ resource_code: 206, file_id: 0 }],
+  });
+  await first.commands['ai.toggleFavorite']({ index: 0 });
+  first.toasts.length = 0;
+  gone.push({ revision: 'r2', page: { total: 0, items: [] } });
+  const removed = await first.commands['ai.toggleFavorite']({ index: 0 });
+  assert.deepEqual(
+    removed,
+    { ok: true, error: '这首歌已经不在收藏夹里了。', favorite: false },
+    '重读之后它不在了 = 已经取消过，是成功不是失败',
+  );
+  assert.deepEqual(first.toasts, [['info', '这首歌已经不在收藏夹里了。']]);
+  assert.deepEqual(first.ui.favorites[0], { id: 'kugou:' + hex32('a1'), on: false, shown: true });
+
+  const stuck = [];
+  const second = await readyHost({
+    lists: [likedList()],
+    trackPages: stuck,
+    addOutcomes: [{ resource_code: 206, file_id: 0 }],
+  });
+  await second.commands['ai.toggleFavorite']({ index: 0 });
+  second.toasts.length = 0;
+  stuck.push({ revision: 'r2', page: { total: 1, items: [likedTrack(hex32('a1'), '0')] } });
+  const result = await second.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /没有文件号/);
+  assert.equal(result.favorite, true, '撤不掉就还是已收藏，别把心形说成已经取消');
+  assert.equal(
+    second.kugouCalls.filter((call) => call.method === 'removePlaylistTracks').length,
+    0,
+    '拿不到号就不发注定无效的撤销',
+  );
+});
+
+/**
+ * 加歌**成功**却拿回 `file_id: 0`（重复添加那一族形状在 `resource_code:1` 下也会出现）。这个 0 要是
+ * 被当成「可撤销的号」存进索引，下一笔撤销就注定被 `cloudlist::id` 判死（cloudlist.rs:20-26）——
+ * 用户听到的是「取消不了」，而真相是「这条记录压根没有号，得重读」。所以写进去之前也过同一道闸，
+ * 走的是上面那条「强制重读再判」的路。变异探针 F7（`usableId` 换成 `asId`）就钉在这条上。
+ */
+test('a successful add with file_id 0 is stored as no-file-id, never as a removal target', async () => {
+  const pages = [];
+  const state = await readyHost({
+    lists: [likedList()],
+    trackPages: pages,
+    addOutcomes: [{ resource_code: 1, file_id: '0' }],
+  });
+  const added = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.deepEqual(added, { ok: true, error: '', favorite: true }, '写入本身是成功的，别报成失败');
+  pages.push({ revision: 'r1', page: { total: 1, items: [likedTrack(hex32('a1'), '0')] } });
+  state.kugouCalls.length = 0;
+  state.toasts.length = 0;
+  const again = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(again.ok, false);
+  assert.match(again.error, /没有文件号/);
+  assert.equal(again.favorite, true, '撤不掉就还是已收藏，不许把心形说成已经取消');
+  assert.deepEqual(
+    state.kugouCalls.map((call) => call.method),
+    ['cloudPlaylistTracks'],
+    '要的是「重读一遍再判」，不是把 0 当文件号发给宿主',
+  );
+  assert.deepEqual(state.toasts, [['danger', again.error]]);
+});
+
+test('an account without a liked list keeps the hearts off and says why on click', async () => {
+  const state = await readyHost();
+  assert.deepEqual(
+    state.ui.favorites.map((row) => row.shown),
+    [false, false, false],
+    '没登录、没有收藏表都不画心形：猜错的方向是「已收藏」却显示成空心',
+  );
+  state.toasts.length = 0;
+  state.kugouCalls.length = 0;
+  const result = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /我喜欢的音乐/);
+  assert.deepEqual(state.toasts, [['danger', result.error]]);
+  assert.deepEqual(
+    state.kugouCalls.map((call) => call.method),
+    ['userPlaylists'],
+    '停在 failed 不是终态：点击会补问一次，用户在宿主里刷新歌单之后这里就通了',
+  );
+});
+
+test('a row that can never be favorited never shows a heart and never reaches the host', async () => {
+  const state = await readyHost({ lists: [likedList()] });
+  assert.deepEqual(
+    state.ui.favorites.map((row) => row.shown),
+    [true, true, false],
+    '第 3 行出生时没数字歌曲号、补号那一问又不给（readyHost 的 once），没号的行画不出心形',
+  );
+  state.kugouCalls.length = 0;
+  state.toasts.length = 0;
+  const result = await state.commands['ai.toggleFavorite']({ index: 2 });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /歌曲号/);
+  assert.deepEqual(state.kugouCalls, [], '硬闸排在所有往返之前，连补读都不触发');
+  assert.deepEqual(state.toasts, [['danger', result.error]]);
+});
+
+test('ai.toggleFavorite guards the index exactly like the other row commands', async () => {
+  const empty = fullHost({});
+  await activate(empty.ctx);
+  for (const args of [{}, { index: 0 }, { index: 'x' }]) {
+    const result = await empty.commands['ai.toggleFavorite'](args);
+    assert.equal(result.ok, false, JSON.stringify(args));
+  }
+  assert.deepEqual(
+    empty.toasts.map((entry) => entry[1]),
+    ['歌单是空的，先生成一份。', '歌单是空的，先生成一份。', '歌单是空的，先生成一份。'],
+    '同一个状态在三条命令里必须说同一句话（与 ai.playOne / ai.openComments 同形）',
+  );
+  assert.deepEqual(empty.kugouCalls, [], '空列表连一次收藏往返都不该花');
+  const filled = await readyHost({ lists: [likedList()] });
+  for (const args of [{}, { index: 99 }, { index: 'x' }, { index: -1 }]) {
+    filled.kugouCalls.length = 0;
+    filled.toasts.length = 0;
+    const result = await filled.commands['ai.toggleFavorite'](args);
+    assert.equal(result.ok, false, JSON.stringify(args) + ' 不该被当成第 0 行');
+    assert.deepEqual(filled.kugouCalls, [], '越界位次一次往返都不该花');
+    assert.deepEqual(
+      filled.toasts.map((entry) => entry[1]),
+      ['这一行不在当前歌单里。'],
+    );
+  }
+});
+
+test('one favorite at a time: a second click while the write is in flight is refused', async () => {
+  const state = await readyHost({ lists: [likedList()], holdAdd: true });
+  state.toasts.length = 0;
+  const pending = state.commands['ai.toggleFavorite']({ index: 0 });
+  const second = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.deepEqual(
+    second,
+    { ok: false, error: '上一次收藏还没落地，等它一下。', favorite: false },
+    'add / remove 交叉之后，回包就不对应任何一颗心了',
+  );
+  assert.equal(
+    state.kugouCalls.filter((call) => call.method === 'addPlaylistTracks').length,
+    1,
+    '连点不许排出一串写',
+  );
+  assert.equal(state.ui.favorites[0].on, false, '在途那笔还没落账，心形不该先亮');
+  state.heldKugou[0].settle({ outcomes: [{ resource_code: 1, file_id: '9100' }] });
+  assert.deepEqual(await pending, { ok: true, error: '', favorite: true });
+  assert.deepEqual(state.ui.favorites[0], { id: 'kugou:' + hex32('a1'), on: true, shown: true });
+  const third = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(third.favorite, false, '放行之后写闸要重新打开，否则一颗心一辈子只点得动一次');
+});
+
+test('a favorite that lands after the list was cleared keeps quiet', async () => {
+  const state = await readyHost({ lists: [likedList()], holdAdd: true });
+  const pending = state.commands['ai.toggleFavorite']({ index: 0 });
+  state.commands['ai.reset']({});
+  state.toasts.length = 0;
+  state.heldKugou[0].settle({ outcomes: [{ resource_code: 1, file_id: '9100' }] });
+  assert.deepEqual(await pending, { ok: false, error: '这一轮已经作废。' });
+  assert.deepEqual(
+    state.toasts,
+    [],
+    '用户已经看不见那一行了，此时报「已加入收藏」就是在说一件看不见的事',
+  );
+  assert.deepEqual(state.ui.favorites, [], '清空之后的载荷不该还挂着上一批行的标记');
+  await state.commands['ai.generate']({ prompt: '同一句再来一轮' });
+  assert.equal(
+    state.ui.favorites.filter((row) => row.on).length,
+    1,
+    '作废的是这一轮的回声，不是那笔写：收藏是账号级事实，重新生成时它该亮着',
+  );
+});
+
+/* ==================== R61 交叉审查后的补牙（第二轮） ==================== */
+
+test('a write the host refuses to even run comes back as a danger toast, not a rejected promise', async () => {
+  // 分两条路：`addOutcomes` 的 resource_code 是「接了单、逐项拒」；这一条是宿主连单都不接
+  // （InvalidArgument / Unavailable），`awaitOperation` 直接抛。旧实现全程无 catch，
+  // 这个 rejection 会一路抛回 QML —— 用户面对静默，页面也不重投影。
+  const state = await readyHost({ lists: [likedList()] });
+  state.conf.failAdd = '业务通道不可用';
+  state.toasts.length = 0;
+  const result = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.favorite, false, '没写成的收藏不许反过来报状态');
+  assert.match(result.error, /收藏没写成：业务通道不可用/);
+  assert.deepEqual(
+    state.toasts.map((entry) => entry[1]),
+    ['收藏没写成：业务通道不可用'],
+    '这一条必须有声：命令回执页面不弹，静默就等于按钮坏了',
+  );
+  assert.equal(state.ui.favorites[0].on, false, '被拒的写不许在本地落账');
+  state.conf.failAdd = undefined;
+  const retry = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(retry.ok, true, '抛出去那一趟必须把写闸放开，否则一颗心一辈子只点得动一次');
+});
+
+test('a refused undo keeps the heart lit instead of pretending it worked', async () => {
+  const state = await readyHost({ lists: [likedList()] });
+  await state.commands['ai.toggleFavorite']({ index: 0 });
+  state.conf.failRemove = '账号掉线';
+  state.toasts.length = 0;
+  const result = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.favorite, true, '撤销没落地，这一行就还在收藏夹里');
+  assert.equal(
+    state.ui.favorites[0].on,
+    true,
+    '请求没落地就先把心熄灭，是拿一次失败改写了用户的事实',
+  );
+  assert.deepEqual(
+    state.toasts.map((entry) => entry[1]),
+    ['收藏没写成：账号掉线'],
+  );
+});
+
+test('a reload that cannot answer during an undo says so instead of flipping the verdict', async () => {
+  // 撤销「命中却没文件号」那一格要先重读整表。旧实现读完不看脸色：重读失败（`files` 已空、
+  // `status='failed'`）时它照样回 ok:true +「已经不在收藏夹里了」—— 一次网络抖动把取消收藏
+  // 翻成了重新收藏。
+  const state = await readyHost({
+    lists: [likedList()],
+    addOutcomes: [{ resource_code: 206, file_id: 0 }],
+  });
+  await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(state.ui.favorites[0].on, true, '206 之后：在收藏夹里，但没有文件号');
+  state.conf.failTracks = '接口超时';
+  const result = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.favorite, true, '问不到就不许改口');
+  assert.match(result.error, /收藏状态没读到/);
+  assert.equal(state.ui.favorites[0].on, true, '读失败那一趟不许把落账一起清掉');
+});
+
+test('the host total outranks a full page when deciding whether to keep paging', async () => {
+  // 判停顺序与宿主 `acceptCachedPage`（FavoriteSongIndex.cpp:599）一致：`total` 说话优先，
+  // 「本页满了」只是没有 total 时的回落。这条桩是 total 说「就 3 首」而回包塞满 300 行 ——
+  // 顺序写反（先看整页）就会一路翻到 50 页上限，然后把一页都没有的页当成读到底。
+  const host = fullHost({
+    kugou: (method) => {
+      if (method === 'userPlaylists') return { page: { items: [likedList()] } };
+      return { revision: 'r7', page: { total: 3, items: pageOf(300, 0) } };
+    },
+  });
+  const index = createFavoriteIndex();
+  await loadFavorites(host.ctx, index);
+  assert.equal(
+    host.kugouCalls.filter((call) => call.method === 'cloudPlaylistTracks').length,
+    1,
+    'total 到了就该收手，300 行的整页不算「还有下一页」',
+  );
+  assert.equal(index.complete, true);
+  assert.equal(index.status, 'ready');
+});
+
+test('a second scan never blanks the hearts it already lit', async () => {
+  // 旧实现一进门就 `files = {}` 并落下 `complete`：强制重读那几十页往返里整片心形一起熄灭。
+  // 现在读期间只并不改、收尾才裁 —— 但收尾必须照旧裁（`dist/r61-mutate.mjs` 的 F10 钉的就是
+  // 「重读结束时旧落账要被回包覆盖」），所以在途帧与收尾帧要一起断。
+  const host = fullHost({
+    kugou: (method) => {
+      if (method === 'userPlaylists') return { page: { items: [likedList()] } };
+      return { __hold: true };
+    },
+  });
+  const index = createFavoriteIndex();
+  index.status = 'ready';
+  index.complete = true;
+  markFavorite(index, pick(), '9001');
+  const second = loadFavorites(host.ctx, index);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(index.listId, '1001', '前置条件：这一趟已经解出表、停在第一页往返上');
+  assert.equal(favoriteOn(index, pick()), true, '第二趟在途时旧账不许先抹掉');
+  assert.equal(favoriteShown(index, pick()), true, '投影必须单调：点亮过的心不能在往返里塌一片');
+  assert.equal(index.complete, true, '半截表说不出口，也不许把上一趟「读到底」的结论抹掉');
+  host.heldKugou[host.heldKugou.length - 1].settle({
+    revision: 'r7',
+    page: { total: 0, items: [] },
+  });
+  await second;
+  assert.equal(favoriteOn(index, pick()), false, '读到底的回包说它不在库里，这时才裁');
+  assert.equal(index.complete, true);
+});
+
+test('numeric host payloads still drive the favorites chain', async () => {
+  // 宿主把 `id`/`*_id`/`*_ids` 的整数折成串递给插件（EchoPluginKugou.cpp:34-38），但 `revision`
+  // 不在这三个键名里 —— Rust 侧它是 `Option<u64>`（playlist_track_all_new.rs:87），到插件手上就是
+  // JS number。`asId` 的 number 支是唯一的接头：删掉它整表换代判定永久失效（:392 两边都空），
+  // 245 条用例一条都不红。
+  const host = fullHost({
+    kugou: (method, args) => {
+      if (method === 'userPlaylists')
+        return { page: { items: [likedList({ cloud_list_id: 1001 })] } };
+      const page = Number(args.page);
+      return page === 1
+        ? { revision: 7, page: { total: 2, items: [likedTrack(hex32('a1'), 9100)] } }
+        : { revision: 8, page: { total: 2, items: [likedTrack(hex32('a2'), 9101)] } };
+    },
+  });
+  const index = createFavoriteIndex();
+  await loadFavorites(host.ctx, index);
+  assert.equal(index.listId, '1001', '数字云单号也接得住（宿主会串化，这里是不赌形状）');
+  assert.equal(index.complete, false, '第 2 页 revision 从 7 变 8：快照不再自洽，不许说读到底');
+  assert.equal(favoriteFileId(index, pick({ hash: hex32('a1'), songId: '72771' })), '9100');
+  assert.equal(
+    favoriteOn(index, pick({ hash: hex32('a2'), songId: '8899' })),
+    false,
+    '换代那一页整页作废（break 在并表之前，与宿主同判），第 2 页的 a2 落不进来',
+  );
+});
+
+test('an undo built from numeric host ids still sends strings', async () => {
+  const state = await readyHost({
+    lists: [likedList({ cloud_list_id: 1001 })],
+    trackPages: [{ revision: 7, page: { total: 1, items: [likedTrack(hex32('a1'), 9100)] } }],
+  });
+  const result = await state.commands['ai.toggleFavorite']({ index: 0 });
+  assert.deepEqual(result, { ok: true, error: '', favorite: false });
+  assert.deepEqual(
+    state.kugouCalls
+      .filter((call) => call.method === 'removePlaylistTracks')
+      .map((call) => call.args),
+    [{ id: '1001', files: ['9100'] }],
+    '数字表号与数字文件号都得串化后再发：宿主 parse 侧收的是 cloudlist::id 认得的十进制串',
+  );
+});
+
+test('an account switch re-resolves the liked list instead of writing into the old one', async () => {
+  // 换号是收藏这条链上唯一「静默写错地方」的入口：`ctx.kugou.account` 是每次现取的值
+  // （EchoPluginKugou.cpp:115-120），宿主自己那侧靠 `sessionRevision` 兜（UserPlaylistModel.cpp:255），
+  // 我们读不到它，只能在解表号时按账号自证。
+  const state = await readyHost({ lists: [likedList()], userId: '42' });
+  assert.equal(state.ctx.kugou.account.userId, '42');
+  const other = fullHost({
+    kugou: (method) =>
+      method === 'userPlaylists' ? { page: { items: [likedList({ creator_id: '77' })] } } : {},
+    userId: '77',
+  });
+  const index = createFavoriteIndex();
+  await loadFavorites(other.ctx, index);
+  assert.equal(index.listId, '1001', '换号后按新账号重新解表');
+  assert.equal(index.status, 'ready');
+  // 宿主在退出登录时把 userId 直接给成 "0"（EchoPluginKugou.cpp:115-120），而 `loggedIn` 不是同一处
+  // 算出来的 —— 老宿主或只报号不报旗标的形态都可能「旗标说在线、号却是 0」。这张表不属于任何人，
+  // 解出号来就是往陌生人的「我喜欢的音乐」里写。`accountUserId` 那三条判死缺一条都会漏。
+  for (const account of [
+    { userId: '0', loggedIn: false },
+    { userId: '0', loggedIn: true },
+    { userId: 0 },
+    { userId: '' },
+  ]) {
+    const loggedOut = createFavoriteIndex();
+    await loadFavorites(
+      Object.assign({}, other.ctx, {
+        kugou: Object.assign({}, other.ctx.kugou, { account: account }),
+      }),
+      loggedOut,
+    );
+    assert.equal(
+      loggedOut.status,
+      'failed',
+      '账号号是 0 / 空时不许猜任何一张表：' + JSON.stringify(account),
+    );
+    assert.match(loggedOut.error, /没登录/);
+  }
+});
+
+test('openComments refuses to jump when the list changed while it was fetching the id', async () => {
+  // 这条守卫挡的不是脏状态而是跳错页：补号往返期间用户清空或换单，手上这个 candidate 已经不
+  // 在屏幕上了，照旧 navigate 就是把宿主路由开到一页看不见评论的页面上。
+  const state = await readyHost({ lists: [] });
+  state.conf.holdPrivilege = true;
+  state.navigations.length = 0;
+  const pending = state.commands['ai.openComments']({ index: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  state.commands['ai.reset']({});
+  const held = state.heldKugou[state.heldKugou.length - 1];
+  assert.ok(held, '前置条件：补号那趟确实停在未决态');
+  held.settle([{ hash: hex32('a3'), language: '粤语', song_id: '12345' }]);
+  assert.deepEqual(
+    await pending,
+    { ok: false, error: '这一轮已经作废。' },
+    '作废的一轮不许再报成功',
+  );
+  assert.deepEqual(
+    state.navigations,
+    [],
+    '清空之后的迟到回包不许把宿主路由跳走（用户此刻看的是空页）',
+  );
+});
+
+test('a play whose late id lands after the list was reset never sends a holed queue', async () => {
+  // `play()` 的注释承诺「换单那一枪由 epoch 闸兜住」，写回与整队都在闸之前就是空话：那一趟会把
+  // 带着洞的数组整批发给宿主，新表当场被上一批候选覆盖。
+  const state = await readyHost({ lists: [] });
+  state.conf.holdPrivilege = true;
+  const pending = state.commands['ai.playOne']({ index: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  state.commands['ai.reset']({});
+  state.calls.length = 0;
+  const held = state.heldKugou[state.heldKugou.length - 1];
+  assert.ok(held, '前置条件：补号那趟确实停在未决态');
+  held.settle([{ hash: hex32('a3'), language: '粤语', song_id: '12345' }]);
+  assert.deepEqual(await pending, { ok: false, error: '这一轮已经作废。', code: '' });
+  assert.equal(state.calls.length, 0, '作废的一轮一次整队都不许发');
+  assert.deepEqual(state.ui.rows, [], '清空之后的载荷也不该被迟到回包重新填满');
+  assert.equal(state.ui.count, 0);
+});
+
+test('an undo does not have to pass the gates that adding needs', async () => {
+  // 加歌要 32 位十六进制 hash + 可用十进制歌曲号 + 非空歌名（`playlist_tracks_add.rs:103` 那三条），
+  // 撤销发的却是 `files`（云歌单文件号），候选本身够不够格与它无关。两条闸一旦合写一处，
+  // 真机表现就是「红心亮着、点下去回一句『这首歌没有可用的歌曲号』，歌永远撤不掉」。
+  const state = await readyHost({
+    lists: [likedList()],
+    trackPages: [{ revision: 'r1', page: { total: 1, items: [likedTrack(hex32('a3'), '9300')] } }],
+  });
+  assert.deepEqual(
+    state.ui.favorites[2],
+    { id: 'kugou:' + hex32('a3'), on: true, shown: true },
+    '补不到歌曲号的行，账上有文件号就该点亮且点得动',
+  );
+  state.kugouCalls.length = 0;
+  const result = await state.commands['ai.toggleFavorite']({ index: 2 });
+  assert.deepEqual(result, { ok: true, error: '', favorite: false });
+  assert.deepEqual(
+    state.kugouCalls.map((call) => [call.method, call.args]),
+    [['removePlaylistTracks', { id: '1001', files: ['9300'] }]],
+    '撤销只花一笔 remove，不该先撞加歌闸再回一句拒绝',
+  );
+});
+
+test('a write that lands mid-scan survives the closing prune', async () => {
+  // 收尾那一刀（:409-411）裁的是「本轮回包没出现的键」。若扫描途中插进一笔本地写，那行往往
+  // 还没被酷狗回进表里，旧快照把它当「不在库里」裁掉 → 刚 toast 完「已加入收藏」的红心自己熄灭。
+  // 判据是 `index.localSeq` 没动过；改成不看（F10c）这条必须红。
+  const host = fullHost({
+    kugou: (method) => {
+      if (method === 'userPlaylists') return { page: { items: [likedList()] } };
+      return { __hold: true };
+    },
+  });
+  const index = createFavoriteIndex();
+  index.status = 'ready';
+  const scan = loadFavorites(host.ctx, index);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(index.listId, '1001', '前置条件：这一趟已经解出表、停在第一页往返上');
+  markFavorite(index, pick({ hash: hex32('a9'), songId: '60001' }), '9500');
+  host.heldKugou[host.heldKugou.length - 1].settle({
+    revision: 'r1',
+    page: { total: 1, items: [likedTrack(hex32('a1'), '9100')] },
+  });
+  await scan;
+  assert.equal(index.complete, true, '这一趟本身是读到底了');
+  assert.equal(
+    favoriteFileId(index, pick({ hash: hex32('a9'), songId: '60001' })),
+    '9500',
+    '扫描期间落账的那颗心不能被扫描前的旧快照抹灭',
+  );
+  assert.equal(
+    favoriteOn(index, pick({ hash: hex32('a2'), songId: '60002' })),
+    false,
+    '没写过的空键照旧要裁 —— 这条闸不是「干脆别裁」的挡箭牌',
+  );
+});
+
+test('a write landing after disposal leaves the page alone', async () => {
+  // 回收之后 `publish` 第一句就该回：宿主那侧页面可能已经拆了，整包 setState 只会白跑一趟
+  // 1 MiB 预算，甚至把载荷推给一个正在销毁的 QML 根。
+  const state = await readyHost({ lists: [likedList()], holdAdd: true });
+  const pending = state.commands['ai.toggleFavorite']({ index: 0 });
+  const frame = state.ui;
+  state.disposeHooks.forEach((fn) => fn());
+  state.heldKugou[0].settle({ outcomes: [{ resource_code: 1, file_id: '9100' }] });
+  await pending;
+  assert.equal(state.ui, frame, '插件已经回收，回包之后不该再发一整包 setState');
+});
+
+test('a heart lit by a page that arrived mid-scan is clickable before the scan ends', async () => {
+  // 收藏表几千首时是逐页读回来的（最多 50 页）。若「读到过」只认 `status === 'ready'`，
+  // 整趟往返里所有行都是灰心，读完才一次性点亮 —— 用户第一分钟点每一颗都点不动。
+  // `favoriteRead` 的 `index.loading !== null` 那一支就是为这一刻写的（favorite.ts:177）。
+  const host = fullHost({
+    kugou: (method) => {
+      if (method === 'userPlaylists') return { page: { items: [likedList()] } };
+      return { __hold: true };
+    },
+  });
+  const index = createFavoriteIndex();
+  const scan = loadFavorites(host.ctx, index);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const hit = pick({ hash: hex32('a1'), songId: '72771' });
+  host.heldKugou[host.heldKugou.length - 1].settle({
+    revision: 'r1',
+    page: { total: 2, items: [likedTrack(hex32('a1'), '9100')] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.notEqual(index.status, 'ready', '前置条件：这一趟还在途（第 2 页仍挂在未决往返上）');
+  assert.equal(index.loading !== null, true, '前置条件：索引自己承认「有一趟在读」');
+  assert.equal(favoriteRead(index), true, '在途也算读到 —— 命中的行此刻就能举手');
+  assert.equal(favoriteOn(index, hit), true, '第一页并进来的命中立刻算数');
+  assert.equal(favoriteShown(index, hit), true, '侧带此刻就该把这颗心交给页面点亮');
+  host.heldKugou[host.heldKugou.length - 1].settle({
+    revision: 'r1',
+    page: { total: 2, items: [] },
+  });
+  await scan;
+  assert.equal(index.status, 'ready');
 });

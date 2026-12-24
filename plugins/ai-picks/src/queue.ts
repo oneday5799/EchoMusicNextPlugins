@@ -1,4 +1,9 @@
-import { awaitOperation, type EchoPluginContext, type QueueTrack } from 'echo:plugin-sdk';
+import {
+  awaitOperation,
+  type EchoPluginContext,
+  type JsonValue,
+  type QueueTrack,
+} from 'echo:plugin-sdk';
 import type { AiPlan } from './ai.ts';
 import type { Candidate } from './picker.ts';
 
@@ -32,9 +37,50 @@ export function queueTitleFor(plan: AiPlan, fallback: string): string {
  * ULLONG_MAX = 18446744073709551615 本身就是 20 位，更大的 20 位串 Qt 判溢出 → ok=false，
  * 同样是整批拒收 —— 「看着像十进制却被宿主判死」的载荷正是要在这层挡掉的；19 位（≤ 9999999999999999999）则恒在 ULL 范围内。
  * 20 位里落在 [10^19, ULLONG_MAX] 的合法值被一并省略 —— 宁可少写一键，不拿整单 replace 冒险。
- * 与测试桩 hostPlaylist 同源。
+ * 交叉审查（R55）提过「songId 现在漏一键的代价从『详情页少一项』变成『这一行可能转圈』，该不该按
+ * 值大小放行 20 位」：结论是不改。酷狗 MixSongID 现役量级只有 8 位（宿主仓库两处真值：
+ * `crates/echo-api/tests/contracts.rs:927` 的 `song_id` 与 `:1179` 搜索行 `id` 同为 `32042818`，
+ * `tests/qt/LibraryPagesTest.cpp:4328` 的 `album_audio_id` 为 `32100650`），要触到 10^19 得再涨十一个数量级；
+ * 为一个不存在的形状在身份键上引入数值比较，
+ * 换来的只是「理论上少丢一行」，代价是这条闸多一个可能写错的分支。真出现时再按数值上界放宽。
+ * 与测试桩 hostPlaylist 同源（桩里同一个 19 位十进制闸，见 tests/ai-picks.test.mjs 的 decimalId）。
  */
 const DECIMAL_ID = /^\d{1,19}$/;
+/** 宿主 `toULongLong` 后 `songId == 0` 就是「没有歌曲号」（PlaybackTrack.h:56-63 的第一手判据）。 */
+const ALL_ZERO = /^0+$/;
+
+/**
+ * 「这个字符串能不能当酷狗歌曲号发给宿主」——入队闸与 `kugou.ts` 的补全判定共用这一条规则，
+ * 两处口径必须一致：一旦放宽（比如去掉 19 位上界或全零判定），这里判「能用」的 id 到了下一层
+ * 又会被省略，那一行就带着「有歌曲号却发不出去」的形状入队，等于回到漏发 songId 的老问题。
+ * 全零单独排除：`'0'` 是十进制串，宿主 `parse` 收得下，但 `toULongLong()` 之后就是 0，
+ * `stableKey()` 照旧走 `unmatched:` 分支 —— 写它和不写完全等价，还会挡住 privilege 侧真正可用的号。
+ * 专辑号没这个负担（宿主只用它显示，不参与身份键），仍走裸 `DECIMAL_ID`。
+ */
+export const isUsableSongId = (value: string | undefined): boolean =>
+  DECIMAL_ID.test(value || '') && !ALL_ZERO.test(value || '');
+
+/**
+ * 为什么 songId 必须有（真机 2026-12-24：点歌后一直转圈，封面与歌词都正常）。宿主侧链路，逐条核对过：
+ * 1. `PlaybackTrack::stableKey()`（services/library/PlaybackTrack.h:56-63）先看本地路径，在线曲目
+ *    路径为空才继续：`songId == 0` 且有 hash 时返回 `"unmatched:" + hash`，否则返回 `id + "/" + hash`
+ *    —— 它是宿主认「这还是刚才那首歌」的身份键。
+ * 2. 我们不写 songId，宿主 parse 用缺省 `"0"`（modules/EchoMusic/PluginSdk/EchoPluginPlaylist.cpp:111-121），
+ *    于是入队曲目以 `"unmatched:" + hash` 这个形状出生。写 `'0'` 与不写等价，都落到同一个分支。
+ * 3. 取地址时 `PlaybackSourceRequest` 复制了这份曲目，拿到 privilege_lite 后把 songId 改成真实歌曲号
+ *    （services/playback/PlaybackSourceRequest.cpp:445-446），然后才带着**改过的**曲目发
+ *    `privilegesReady`（:464、:543）与 `resolved`（:434、:641、:949）。
+ * 4. `PlaybackService` 两个处理器开头都是
+ *    `if (m_closing || track.stableKey() != m_track.stableKey()) return;`
+ *    （services/playback/PlaybackService.cpp:279、:293）——键已经从 unmatched 变成 `id/hash`，
+ *    两边对不上，**改写就发生在被丢弃的这条信号上**，永远不会重来。
+ * 结果：解析到的 URL 从不交给播放器，`m_loading` 只有失败/停止路径会清（无看门狗），界面就一直转圈。
+ * 我们这份载荷是唯一踩中的形状：宿主自己曲库的行 id 就是十进制 MixSongID，
+ * `t.songId = t.id.toULongLong()`（services/library/PlaybackTrack.cpp:98）出生即非零，所以从不翻转；
+ * 云盘走 startCloud（不经 privilege_lite），本地曲目同步就发 resolved。这也是宿主自己没暴露它的原因。
+ * 已知残留：`toCatalog()` 不输出 song_id，`fromDomain()` 又从 id 重算，经这两道投影重建的曲目会退回
+ * songId=0（当前插件队列直链不经它们）——修在宿主侧才是终局，值得单独报上游。
+ */
 
 /**
  * 只输出宿主 EchoPluginPlaylist.cpp `parse` 白名单内的字段（:57-58）。
@@ -43,7 +89,10 @@ const DECIMAL_ID = /^\d{1,19}$/;
  * - 纯文本字段（title/artist/album/cover）空串宿主照单收下，只校验类型与长度；
  * - id 类字段（albumId/songId）按十进制串校验（:111-121），非十进制必须**整键省略** ——
  *   宿主对缺省键用默认值 `"0"`（合法），省略比写 `'0'` 更诚实，也不污染「专辑未知」。
- * 仍未写的 songId / sourceId / data 保持不写：宿主对每个字符串字段都要校验，少一处少一处能错的地方。
+ *   songId 另加「非全零」判定（`isUsableSongId`）：宿主拿它做身份键，`'0'` 等于没有。
+ * songId 不只是「详情页要显示」：漏了它会让宿主在解析到播放地址之后把自己那份曲目判成另一首歌，
+ * 整批可用音源被丢掉、界面永远转圈。断点与推导见上面的块注释。
+ * 仍未写的 sourceId / data 保持不写：宿主对每个字符串字段都要校验，少一处少一处能错的地方。
  */
 export function toQueueTrack(candidate?: Candidate | null): QueueTrack {
   const box: Partial<Candidate> = candidate || {};
@@ -51,15 +100,18 @@ export function toQueueTrack(candidate?: Candidate | null): QueueTrack {
   const raw = typeof box.durationMs === 'number' ? box.durationMs : 0;
   const duration = isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
   const albumId = clip(box.albumId, 64);
+  const songId = clip(box.songId, 64);
   return {
     id: 'kugou:' + hash,
     hash: hash,
     title: clip(box.title, 1024),
     artist: clip(box.artist, 1024),
     album: clip(box.album, 1024),
-    // 条件展开只在真十进制时进键；esbuild 按 es2016 把产物里的展开降级，源码层无碍
-    // （`entry.ts` 的 `{ ...DEFAULT_VIEW }` 是同形先例）。
+    // 条件展开只在 id「发给宿主还有意义」时进键；esbuild 按 es2016 把产物里的展开降级，源码层无碍
+    // （`entry.ts` 的 `{ ...DEFAULT_VIEW }` 是同形先例）。两键口径不同：albumId 只要合法十进制，
+    // songId 还要非零 —— 写 `'0'` 与漏键在宿主侧是同一个 unmatched 死局，省略更诚实。
     ...(DECIMAL_ID.test(albumId) ? { albumId: albumId } : {}),
+    ...(isUsableSongId(songId) ? { songId: songId } : {}),
     cover: clip(box.cover, 16384),
     durationMs: duration > 86400000 ? 0 : duration,
   };
@@ -124,6 +176,194 @@ export async function insertInto(
   if (!tracks || !tracks.length) return { ok: false, error: '歌单是空的，先生成一份。', code: '' };
   try {
     await awaitOperation(ctx.playlist.append(queueKeyFor(ctx), tracks, placement));
+  } catch (error) {
+    return {
+      ok: false,
+      error: String((error as Error).message || error),
+      code: String((error as any).code || ''),
+    };
+  }
+  return { ok: true, error: '', code: '' };
+}
+
+/* ============================ 旧队列读回与歌曲号修复（R57 Task 9） ============================ */
+
+/** 宿主 `tracks(key, offset=0, limit=100)` 的默认只给 100 行；500 是它接受的上界（:41-42）。 */
+const READ_PAGE = 500;
+/** 宿主 parse 的单批行数上界（:65-66），读满就停 —— 分页失控在 QuickJS 里是整页冻死，不是稍后报错。 */
+const READ_MAX = 10000;
+/** `parse` 对 id 的正则（:60）：读回的行要能原样重投，先按同一条自检。 */
+const HOST_ID = /^[A-Za-z0-9_.:-]{1,512}$/;
+const HOST_HASH = /^[A-Fa-f0-9]{32}$/;
+
+export interface StoredQueue {
+  exists: boolean;
+  active: boolean;
+  key: string;
+  title: string;
+  count: number;
+  /** 宿主 `QString::number(model->revision())`（`EchoPluginPlaylist.cpp:33`）——逐字比对的代次串。 */
+  revision: string;
+}
+
+/**
+ * 从 `ctx.playlist.snapshot` 里认出自家那条队列。
+ * 为什么必须认 `active`：`replace(..., -1)` 走 `queueCatalog()->retain`，而 retain 在
+ * 「这个 model 正是活动队列」时会先 `model->clear()`（`PlaybackQueueCatalog.cpp:434-447`），
+ * `clear()` = `replace({})` + `currentRemoved()` —— 等于把用户正在听的那一首连传输一起停掉。
+ * 所以装载期的修复只在**非活动**队列上做；活动队列交给看门狗那条「先清再重播」的显式路径。
+ */
+export function findStoredQueue(ctx: EchoPluginContext): StoredQueue {
+  const key = queueKeyFor(ctx);
+  const empty: StoredQueue = {
+    exists: false,
+    active: false,
+    key: key,
+    title: '',
+    count: 0,
+    revision: '',
+  };
+  const list = ctx.playlist && ctx.playlist.snapshot;
+  if (!list || typeof (list as { length?: number }).length !== 'number') return empty;
+  for (let i = 0; i < (list as unknown as Array<Record<string, JsonValue>>).length; i += 1) {
+    const box = (list as unknown as Array<Record<string, JsonValue>>)[i];
+    if (!box || box.key !== key) continue;
+    return {
+      exists: true,
+      active: box.active === true,
+      key: key,
+      title: typeof box.title === 'string' ? box.title : '',
+      count: typeof box.count === 'number' && isFinite(box.count) ? box.count : 0,
+      revision: typeof box.revision === 'string' ? box.revision : '',
+    };
+  }
+  return empty;
+}
+
+/**
+ * 读回宿主队列行。显式带 limit 且分页到底：漏了 limit 就只能拿回前 100 行，
+ * 而修复是**整单重写**，读漏等于把后面的行悄悄删掉 —— 那比不修更伤。
+ */
+export function readQueueRows(ctx: EchoPluginContext, key: string): QueueTrack[] {
+  const out: QueueTrack[] = [];
+  if (!ctx.playlist || typeof ctx.playlist.tracks !== 'function') return out;
+  for (let offset = 0; offset < READ_MAX; offset += READ_PAGE) {
+    let page: QueueTrack[];
+    try {
+      page = ctx.playlist.tracks(key, offset, READ_PAGE) || [];
+    } catch (error) {
+      console.warn('ai-picks: 读回队列失败，跳过旧载荷修复', error);
+      return out;
+    }
+    if (!page || !page.length) return out;
+    for (const item of page) out.push(item);
+    if (page.length < READ_PAGE) return out;
+  }
+  return out;
+}
+
+/**
+ * 读回行 → 可安全重投的载荷，形状与 `toQueueTrack` 同一条口径。
+ * 不输出 sourceId / data：宿主对**带 hash** 的行根本不读 sourceId（parse 的 sourceId 分支
+ * 只在 `track.hash` 为空时才进，:121-142），而本插件从不写 data —— 传回去只是多两处以出错的地方。
+ * 返回 null = 这行重投不出去（id 或 hash 不合宿主正则），调用方必须放弃整单而不是丢掉这一行：
+ * 少一行就是改了用户的队列内容，而宿主对非法载荷本来就是整批拒收。
+ */
+function toSendableRow(input?: QueueTrack | null): QueueTrack | null {
+  const box: Partial<QueueTrack> = input || {};
+  const id = typeof box.id === 'string' ? box.id : '';
+  const hash = typeof box.hash === 'string' ? box.hash : '';
+  if (!HOST_ID.test(id) || !HOST_HASH.test(hash)) return null;
+  const raw = typeof box.durationMs === 'number' ? box.durationMs : 0;
+  const duration = isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
+  const albumId = clip(box.albumId, 64);
+  const songId = clip(box.songId, 64);
+  return {
+    id: id,
+    hash: hash.toLowerCase(),
+    title: clip(box.title, 1024),
+    artist: clip(box.artist, 1024),
+    album: clip(box.album, 1024),
+    ...(DECIMAL_ID.test(albumId) && !ALL_ZERO.test(albumId) ? { albumId: albumId } : {}),
+    ...(isUsableSongId(songId) ? { songId: songId } : {}),
+    cover: clip(box.cover, 16384),
+    durationMs: duration > 86400000 ? 0 : duration,
+  };
+}
+
+export interface RepairPlan {
+  tracks: QueueTrack[];
+  /** 这次真正补上歌曲号的行数。 */
+  fixed: number;
+  /** 问了也没问出号的行数 —— 原样保留，删行不是插件的权利。 */
+  unresolved: number;
+  /** 非空 = 整单不许重投，值是原因。 */
+  blocked: string;
+}
+
+/**
+ * 把「读回来的队列 + 一轮 hash→歌曲号 查询结果」合成一份待重投载荷。
+ * 纯函数，异步编排（谁去问、问完写不写）在 `repair.ts`：这样宿主读回的形状变了，
+ * 这一层的用例仍然说得出「哪些行被补、哪些行保持原样」。
+ */
+export function planQueueRepair(rows: QueueTrack[], idsByHash: Record<string, string>): RepairPlan {
+  const tracks: QueueTrack[] = [];
+  let fixed = 0;
+  let unresolved = 0;
+  const list = rows || [];
+  for (let i = 0; i < list.length; i += 1) {
+    const sendable = toSendableRow(list[i]);
+    if (!sendable)
+      return {
+        tracks: [],
+        fixed: 0,
+        unresolved: 0,
+        blocked: 'row ' + i + ' cannot be re-sent to the host',
+      };
+    if (isUsableSongId(sendable.songId)) {
+      tracks.push(sendable);
+      continue;
+    }
+    const key = String(sendable.hash || '').toLowerCase();
+    const got = typeof idsByHash[key] === 'string' ? idsByHash[key] : '';
+    if (isUsableSongId(got)) {
+      tracks.push({ ...sendable, songId: got });
+      fixed += 1;
+    } else {
+      tracks.push(sendable);
+      unresolved += 1;
+    }
+  }
+  return { tracks: tracks, fixed: fixed, unresolved: unresolved, blocked: '' };
+}
+
+/** 需要问一次歌曲号的 hash（小写、去重）。 */
+export function hashesNeedingIds(rows: QueueTrack[]): string[] {
+  const seen: Record<string, boolean> = {};
+  const out: string[] = [];
+  const list = rows || [];
+  for (const item of list) {
+    if (isUsableSongId(item && item.songId)) continue;
+    const hash = clip((item && item.hash) || '', 64).toLowerCase();
+    if (!hash || seen[hash]) continue;
+    seen[hash] = true;
+    out.push(hash);
+  }
+  return out;
+}
+
+/**
+ * 整单重写宿主已有的队列但**不起播**（`startIndex = -1` → 宿主 retain 分支）。
+ * 与 `enqueue` 同一份返回契约；调用方拿到 ok 只代表「宿主接受了命令」，不代表效果。
+ */
+export async function retainQueue(
+  ctx: EchoPluginContext,
+  title: string,
+  tracks: QueueTrack[],
+): Promise<QueueWriteResult> {
+  if (!tracks || !tracks.length) return { ok: false, error: '队列是空的，不必修。', code: '' };
+  try {
+    await awaitOperation(ctx.playlist.replace(QUEUE_ID, clip(title, 1024), tracks, -1));
   } catch (error) {
     return {
       ok: false,

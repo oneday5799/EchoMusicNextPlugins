@@ -31,13 +31,16 @@ export interface SongRow {
   durationText: string;
   extraText: string;
   albumId: string;
-  /** 宿主 EchoArtistLinks 逐委托读 `.id.length`，缺 id 会在每次重评估时抛。 */
+  /** 宿主 EchoArtistLinks 逐委托读 `.id.length`，缺 id 会在每次重评估时抛；id 是真数字才点得动
+   *  （`EchoArtistLinks.qml:39-41` 的 `navigable` = `Number(id) > 0`），来源见 `linksOf`。 */
   artistLinks: { name: string; id: string }[];
   original: boolean;
   privilegeTags: JsonValue[];
   qualityLabel: string;
   /** 只给装配层排序用，不进 ui.state（见 `publish`）。 */
   durationMs: number;
+  /** 该行来自哪位歌手的搜索槽，头像由 `kugou.ts` 盖章；只喂歌手卡片墙，同样不进 ui.state。 */
+  artistCover: string;
 }
 
 /** 文本钳制：与 `kugou.ts` 的 `clampText` 同口径 —— 先 trim 再截，纯空白落成空串（即「无专辑」）。 */
@@ -113,6 +116,42 @@ export function mergeView(current: ViewQuery, patch: Record<string, JsonValue>):
   return next;
 }
 
+/**
+ * chip 条的上限。宿主那侧不裁（`catalogArtistLinks` 有多少画多少），本插件裁一刀的理由是载荷预算：
+ * 一行是 chip 条不是名单，而整包 `ui.state` 要留给 setState 的 1 MiB 静默上限（见 `entry.ts` publish 头注）。
+ */
+const ARTIST_LINK_MAX = 4;
+
+/**
+ * 行内歌手链接。优先级与宿主 `catalogArtistLinks`（`PlaybackTrack.cpp:44-59`）逐条同形：
+ * 有 refs 一律按 refs 走，refs 空了才拿点名字串按 `[/,，]` 拆（宿主 :54 那个正则），
+ * 每颗各钳 `LIMITS.artistText`（不是整串钳 —— 整串钳会把后面的歌手连名字一起削掉）。
+ * 名字为空的条目丢掉：芯片画出来是颗点得动的空白。
+ * 每颗都必须带 `id` 键，空串也要 —— 宿主 `EchoArtistLinks` 逐委托读 `.id`，缺字段每次重评估都抛。
+ */
+function linksOf(refs: unknown, fallback: string): { name: string; id: string }[] {
+  const out: { name: string; id: string }[] = [];
+  const push = (name: string, id: string): boolean => {
+    out.push({ name: name, id: id });
+    return out.length >= ARTIST_LINK_MAX;
+  };
+  const list = Array.isArray(refs) ? refs : [];
+  for (const value of list) {
+    const ref = (value || {}) as Record<string, JsonValue>;
+    const name = cut(typeof ref.name === 'string' ? ref.name : '', LIMITS.artistText);
+    const id = typeof ref.id === 'string' ? ref.id : '';
+    if (!name) continue;
+    if (push(name, id)) return out;
+  }
+  if (out.length) return out;
+  for (const piece of (fallback || '').split(/[/,，]/)) {
+    const name = cut(piece, LIMITS.artistText);
+    if (!name) continue;
+    if (push(name, '')) return out;
+  }
+  return out;
+}
+
 /** 投影成宿主 SongRow 认的键名；`durationMs` 只在装配层内部参与排序。 */
 export function projectRows(candidates: Candidate[]): SongRow[] {
   const rows: SongRow[] = [];
@@ -133,10 +172,11 @@ export function projectRows(candidates: Candidate[]): SongRow[] {
       durationText: durationText(item.durationMs),
       extraText: '',
       albumId: cut(item.albumId || '', 64),
-      artistLinks: artist ? [{ name: cut(artist, LIMITS.artistText), id: '' }] : [],
+      artistLinks: linksOf(item.artistRefs, artist),
       original: false,
       privilegeTags: [],
       qualityLabel: '',
+      artistCover: cut(item.artistCover || '', LIMITS.coverUrl),
       durationMs:
         typeof item.durationMs === 'number' && isFinite(item.durationMs)
           ? Math.max(0, Math.round(item.durationMs))
@@ -186,7 +226,7 @@ export function applyView(rows: SongRow[], view: ViewQuery): SongRow[] {
   return kept.map((entry) => entry.row);
 }
 
-/** ui.state 只发宿主 SongRow 认得的 13 个键；durationMs 留在装配层内部。 */
+/** ui.state 只发宿主 SongRow 认得的 13 个键；durationMs 与 artistCover 留在装配层内部。 */
 const ROW_KEYS = [
   'index',
   'resourceId',
@@ -213,12 +253,26 @@ export function publicRow(row: SongRow): Record<string, JsonValue> {
   return box;
 }
 
-/** 歌手聚合：多歌手行按 ` / ` 拆开各记一票；顺序按首次出现，不做字母序（用户认的是"哪几位先出现"）。 */
-export function aggregateArtists(
-  rows: SongRow[],
-): { name: string; count: number; sample: string }[] {
+/** 歌手卡片墙的一张卡。键名逐字对齐宿主 `Music/ContentCard.qml:14-19` 的 6 个 required string 角色，
+ *  页面把 `ui.state.artists` 原样递给 `ContentGrid.sourceModel` —— 与 rows 走 `publicRow` 同一条口径：
+ *  装配层发的是「宿主界面部件能直接吃的投影」，不是领域对象。 */
+export interface ArtistCard {
+  title: string;
+  artistText: string;
+  extraText: string;
+  coverUrl: string;
+  durationText: string;
+  resourceId: string;
+}
+
+/**
+ * 歌手聚合：多歌手行按 ` / ` 拆开各记一票；顺序按首次出现，不做字母序（用户认的是"哪几位先出现"）。
+ * 封面随首次出现那一行定格：优先 `artistCover`（那位自己的头像），点名列那批没有头像就退回该行
+ * 的专辑封面，两处都空交给 `EchoCover` 占位。副标题只报「N 首」—— 卡片宽约 160，代表曲名必被削尾。
+ */
+export function aggregateArtists(rows: SongRow[]): ArtistCard[] {
   const order: string[] = [];
-  const byName: Record<string, { name: string; count: number; sample: string }> = {};
+  const byName: Record<string, { count: number; cover: string }> = {};
   for (const row of rows) {
     const names = (row.artistText || '')
       .split(' / ')
@@ -226,14 +280,25 @@ export function aggregateArtists(
       .filter(Boolean);
     for (const name of names) {
       if (!byName[name]) {
-        byName[name] = { name: name, count: 0, sample: row.title };
+        byName[name] = { count: 0, cover: row.artistCover || row.coverUrl };
         order.push(name);
       }
       byName[name].count += 1;
     }
   }
-  const out: { name: string; count: number; sample: string }[] = [];
-  for (const name of order) out.push(byName[name]);
+  const out: ArtistCard[] = [];
+  for (const name of order) {
+    out.push({
+      title: name,
+      artistText: '',
+      extraText: byName[name].count + ' 首',
+      coverUrl: byName[name].cover,
+      durationText: '',
+      // resourceId 用艺人名而非歌手号：点击要落回既有的 ai.view{tab:'songs',query:<名>} 通路，
+      // 宿主卡片只认它非空（ContentCard.qml:24 的 navigationAllowed）。
+      resourceId: name,
+    });
+  }
   return out;
 }
 

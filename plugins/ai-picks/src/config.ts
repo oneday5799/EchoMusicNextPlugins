@@ -6,7 +6,6 @@ export interface AiSettings {
   model: string;
   temperature: number;
   size: number;
-  filterLanguage: boolean;
 }
 
 export const SETTINGS_KEY = 'settings';
@@ -17,7 +16,6 @@ export const DEFAULT_SETTINGS: AiSettings = {
   model: 'gpt-4o-mini',
   temperature: 0.6,
   size: 30,
-  filterLanguage: true,
 };
 
 const MAX_SIZE = 100;
@@ -25,7 +23,6 @@ const MODEL_TEXT = 'Model 不能为空。';
 const BASE_TEXT = 'API Base 不能为空。';
 const SIZE_TEXT = '数量需要在 1 到 ' + MAX_SIZE + ' 之间。';
 const TEMP_TEXT = '温度要填数字。';
-const LANG_TEXT = '语种开关要填 true 或 false。';
 /** 只有真正的回环 host 才允许明文；IPv6 字面量在解析时先脱掉方括号。 */
 const LOOPBACK = ['127.0.0.1', 'localhost', '::1'];
 
@@ -101,6 +98,11 @@ export function chatEndpoint(apiBase: string): string | null {
   return base + suffix + query;
 }
 
+/**
+ * 只重建已知字段，不原样透传存储对象。上一版存过、这一版已删的键（语种开关 `filterLanguage`，
+ * 它已从设置里移除、收窄语种改为无条件行为）因此在这里被丢掉：装载时不再生效，下一次保存时
+ * 从存储里消失。命令层再送这个键也只是「送了一个没人读的字段」，不会退回旧的关闭语义。
+ */
 export function normalizeSettings(raw: JsonValue | undefined): AiSettings {
   const box =
     raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, JsonValue>) : {};
@@ -110,7 +112,6 @@ export function normalizeSettings(raw: JsonValue | undefined): AiSettings {
     model: text(box.model) || DEFAULT_SETTINGS.model,
     temperature: num(box.temperature, DEFAULT_SETTINGS.temperature, 0, 2),
     size: Math.round(num(box.size, DEFAULT_SETTINGS.size, 1, MAX_SIZE)),
-    filterLanguage: typeof box.filterLanguage === 'boolean' ? box.filterLanguage : true,
   };
 }
 
@@ -139,15 +140,18 @@ export function validateSettings(value: AiSettings): string {
 
 /**
  * 只在**调用方实际提交的字段**上做「不许静默改写」判定。`normalizeSettings` 会把空的 apiBase/model
- * 回填成默认值、把越界数量钳平（`Number('') === 0` → 1）、把非数字的温度换成 0.6、把非布尔的
- * filterLanguage 一律当成开，设置页因此能在用户看不见任何原因的情况下换掉他的模型、把「取 30 首」
- * 变成「取 1 首」、或把他刚关掉的语种开关悄悄打开。缺键（没提交）照旧交给默认值兜底；提交了但类型
- * 不对（字符串数字、null、NaN）算「填了但填坏了」，同样拒绝 —— 命令是注册给外部可调的，静默修好
- * 只会让调用方以为生效了。
+ * 回填成默认值、把越界数量钳平（`Number('') === 0` → 1）、把非数字的温度换成 0.6，设置页因此能在
+ * 用户看不见任何原因的情况下换掉他的模型、把「取 30 首」变成「取 1 首」。缺键（没提交）照旧交给
+ * 默认值兜底；提交了但类型不对（字符串数字、null、NaN）算「填了但填坏了」，同样拒绝 ——
+ * 命令是注册给外部可调的，静默修好只会让调用方以为生效了。
  *
- * 数值范围仍归 `normalizeSettings` 钳制（温度按 0–2），这里拦的是「根本不是一个数/不是一个开关」。
+ * 数值范围仍归 `normalizeSettings` 钳制（温度按 0–2），这里拦的是「根本不是一个数」。
  * 数量是唯一的例外：它是表单可见字段，越界与填坏都当场拒（`SIZE_TEXT` 一句覆盖两者），非整数也拒，
  * 否则用户写 1.5 拿到 2 首同样是静默改写。
+ *
+ * 语种开关（`filterLanguage`）不在这张表里，这是有意的：设置项已删、收窄语种改为无条件行为，
+ * 没有任何读取方，所以送什么都只是被 `normalizeSettings` 重建时丢掉，够不上「静默改写」。
+ * 别为它补一条校验，那只会把已删的概念留在守卫里。
  *
  * `apiKey` 的口径与 base/model 不同，这是有意的，别当不一致抹平：Key 不回显，密码框里的空与空格在
  * 界面上是同一个「我没输入」，静默清空等于一次误触丢密钥，所以 null / 纯空白都算没提供；base 与
@@ -173,7 +177,6 @@ export function rawInputProblem(raw: JsonValue | undefined): string {
   const temperature = box.temperature;
   if ('temperature' in box && (typeof temperature !== 'number' || !isFinite(temperature)))
     return TEMP_TEXT;
-  if ('filterLanguage' in box && typeof box.filterLanguage !== 'boolean') return LANG_TEXT;
   return '';
 }
 
