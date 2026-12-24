@@ -6,12 +6,18 @@ import EchoMusic.Controls
 import EchoMusic.PluginSdk
 import EchoMusic.Theme
 
+// 宿主把本页装进 PluginSettingsDialog：弹窗 preferredWidth 640、左内边距 24 且右内边距 0
+// （EchoDialog.qml:73/203），正文 Loader 再减 24 → 可用宽度约 592。Loader 显式设了 width，
+// 按 Qt 的 Loader 定尺规则本页会被拉成那个宽度，所以正文一律 Layout.fillWidth 吃满，
+// 不再给 maximumWidth 上限 —— 早先那两处 460 的上限就是右侧大片空白的成因。
+// 配色走弹窗那套（Theme.floating*）：宿主这个弹窗的底是 Theme.floating.elevated，
+// 裸 Text 的默认色是纯黑，深色主题下会几乎看不见。
 ColumnLayout {
     id: settingsRoot
 
     required property EchoPluginContext plugin
 
-    spacing: 12
+    spacing: 14
 
     readonly property var s: plugin.ui.state
 
@@ -51,97 +57,114 @@ ColumnLayout {
 
     Text {
         Layout.fillWidth: true
-        Layout.maximumWidth: 460
         wrapMode: Text.WordWrap
-        opacity: 0.66
+        color: Theme.floatingSecondaryText
         font: Theme.font(12, Theme.regularWeight)
         text: "需要一个 OpenAI 兼容的对话接口。Key 只存在本插件的私有数据里，不进界面状态，也不随生成结果外泄。"
     }
 
     ColumnLayout {
         Layout.fillWidth: true
-        Layout.maximumWidth: 460
-        spacing: 8
+        spacing: 12
 
         ColumnLayout {
             Layout.fillWidth: true
             spacing: 3
+
             Text {
                 text: "API Base"
+                color: Theme.floatingText
                 font: Theme.font(11, Theme.semiboldWeight)
             }
             EchoTextField {
                 id: baseField
                 Layout.fillWidth: true
+                colors: Theme.floating
                 placeholderText: "https://api.openai.com/v1"
             }
         }
 
-        ColumnLayout {
+        RowLayout {
             Layout.fillWidth: true
-            spacing: 3
-            Text {
-                text: "Model"
-                font: Theme.font(11, Theme.semiboldWeight)
-            }
-            EchoTextField {
-                id: modelField
+            spacing: 12
+
+            ColumnLayout {
                 Layout.fillWidth: true
-                placeholderText: "gpt-4o-mini"
+                spacing: 3
+
+                Text {
+                    text: "Model"
+                    color: Theme.floatingText
+                    font: Theme.font(11, Theme.semiboldWeight)
+                }
+                EchoTextField {
+                    id: modelField
+                    Layout.fillWidth: true
+                    colors: Theme.floating
+                    placeholderText: "gpt-4o-mini"
+                }
+            }
+
+            ColumnLayout {
+                Layout.preferredWidth: 96
+                spacing: 3
+
+                Text {
+                    text: "取歌数量"
+                    color: Theme.floatingText
+                    font: Theme.font(11, Theme.semiboldWeight)
+                }
+                EchoTextField {
+                    id: countField
+                    Layout.fillWidth: true
+                    colors: Theme.floating
+                    validator: IntValidator { bottom: 1; top: 100 }
+                }
             }
         }
 
         ColumnLayout {
             Layout.fillWidth: true
             spacing: 3
+
             Text {
                 text: "API Key"
+                color: Theme.floatingText
                 font: Theme.font(11, Theme.semiboldWeight)
             }
             EchoTextField {
                 id: keyField
                 Layout.fillWidth: true
+                colors: Theme.floating
                 echoMode: TextInput.Password
                 placeholderText: settingsRoot.s && settingsRoot.s.hasKey
                                  ? "已保存，留空即不修改" : "sk-..."
             }
         }
-
-        ColumnLayout {
-            Layout.topMargin: 4
-            spacing: 3
-
-            Text {
-                text: "取歌数量"
-                font: Theme.font(11, Theme.semiboldWeight)
-            }
-            EchoTextField {
-                id: countField
-                Layout.preferredWidth: 72
-                validator: IntValidator { bottom: 1; top: 100 }
-            }
-        }
     }
 
     RowLayout {
-        Layout.topMargin: 4
-        spacing: 10
-
-        EchoSoftButton {
-            text: "保存设置"
-            accent: true
-            onClicked: settingsRoot.save()
-        }
+        Layout.fillWidth: true
+        Layout.topMargin: 2
+        spacing: 12
 
         Text {
             Layout.fillWidth: true
-            elide: Text.ElideRight
-            opacity: 0.7
-            font: Theme.font(12, Theme.regularWeight)
+            Layout.alignment: Qt.AlignTop
+            wrapMode: Text.WordWrap
             color: settingsRoot.s && settingsRoot.s.errorText
-                   ? Theme.colors.danger : Theme.colors.text
+                   ? Theme.floating.dangerText : Theme.floatingSecondaryText
+            font: Theme.font(12, Theme.regularWeight)
             text: settingsRoot.plugin.ui.state && settingsRoot.plugin.ui.state.errorText
                   ? settingsRoot.plugin.ui.state.errorText : "留空 API Key 即不修改已存密钥"
+        }
+
+        EchoSoftButton {
+            Layout.alignment: Qt.AlignTop
+            text: "保存设置"
+            accent: true
+            colors: Theme.floating
+            onClicked: settingsRoot.save()
         }
     }
 }

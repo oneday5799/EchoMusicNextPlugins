@@ -12,6 +12,7 @@ const PAGE = new URL('../plugins/ai-picks/qml/PicksPage.qml', import.meta.url);
 const SETTINGS = new URL('../plugins/ai-picks/qml/Settings.qml', import.meta.url);
 const SETTINGS_DIALOG = new URL('../plugins/ai-picks/qml/SettingsDialog.qml', import.meta.url);
 const ENTRY = new URL('../plugins/ai-picks/src/entry.ts', import.meta.url);
+const ICON = new URL('../plugins/ai-picks/icon.svg', import.meta.url);
 
 // 与 tests/helpers/qml-lint.mjs:16 同一口径：只有这两类是宿主直接判加载失败的必炸项。
 const FATAL = [/Could not find property/, /Syntax error/i, /Expected token/];
@@ -1736,6 +1737,136 @@ test('settings page never reads or writes the key through ui.state', async () =>
   assert.doesNotMatch(source, /savedText/);
   assert.doesNotMatch(source, /highlighted:\s*true/);
   assert.doesNotMatch(source, /:\s*undefined\b/);
+});
+
+/**
+ * R64（用户真机截图）：宿主把本页装进 `PluginSettingsDialog` —— 弹窗 `preferredWidth: 640`、
+ * `padding: 24` 且 `rightPadding: 0`、`flushBody: true`（宿主 `PluginSettingsDialog.qml:16-19` +
+ * `EchoDialog.qml:73/203`），正文 Loader 再减 24 → 可用约 592；Loader 显式设了 `width`，按 Qt 的
+ * Loader 定尺规则（"the loaded item will be resized to the size of the Loader"）本页就是那个宽度。
+ * 早先两处 `Layout.maximumWidth: 460` 于是白留了右侧 132px 空白。这条钉的是「别再往回加宽度上限」，
+ * 不钉具体数值 —— 宿主哪天改了 preferredWidth，吃满仍然是对的。
+ */
+test('settings page fills the host dialog and speaks the floating palette', async () => {
+  const source = codeOf(await readFile(SETTINGS, 'utf8'));
+  assert.doesNotMatch(
+    source,
+    /Layout\.maximumWidth\s*:/,
+    '设置页又给正文加了宽度上限，宿主弹窗右侧会重新空出一片',
+  );
+  assert.doesNotMatch(
+    source,
+    /Layout\.preferredWidth:\s*\d{3,}/,
+    '设置页把某个字段钉成 ≥100 的定宽 —— 短控件该占住自己那一列，由列宽决定',
+  );
+  // 四个输入位逐个钉「吃满整列 + 弹窗配色」：漏一个就是一条不跟着窗口走的窄栏
+  for (const id of ['baseField', 'modelField', 'keyField', 'countField']) {
+    assert.match(
+      source,
+      new RegExp(
+        `id: ${id}\\s*\\n\\s*Layout\\.fillWidth: true\\s*\\n\\s*colors: Theme\\.floating\\b`,
+      ),
+      `${id} 不再吃满整列，或配色退回页面态`,
+    );
+  }
+  // 这个弹窗的底是 Theme.floating.elevated，而裸 Text 的默认色是纯黑 —— 深色主题下混进页面态
+  // token（或干脆不给色）都会让标签与介绍句糊在底上。
+  assert.doesNotMatch(source, /Theme\.colors\./, '设置页混用了页面配色 token');
+  assert.match(source, /color: Theme\.floatingSecondaryText/);
+  assert.match(source, /Theme\.floating\.dangerText/);
+  // 页脚顺序：提示文案在前、「保存设置」在后 —— 右侧那段由按钮占住，读起来才像一条页脚
+  const hint = source.indexOf('留空 API Key 即不修改已存密钥');
+  const button = source.indexOf('EchoSoftButton {');
+  assert.ok(hint > 0 && button > hint, '「保存设置」又回到行首，页脚右侧重新空出来');
+});
+
+/**
+ * 包内图标只在两处渲染：宿主 `PluginCard.qml:219-229`（44×44，遮罩 `Theme.cardRadius`，且图 ready 时
+ * 卡片自己那块底板转透明）与 `PluginShareResolvePage.qml:173-186`（56×56，遮罩 `Theme.controlRadius`）。
+ * 两处都由宿主决定最终圆角，所以插件侧的底板必须满幅 —— 留透明边就是在深色主题下露出一圈卡片底。
+ * 形态按用户 2026-12-25 的裁定：音符放大、星星缩小放进符头那个圈里、外加一层圆角矩形白底。
+ */
+test('package icon is a full-bleed plate with the star inside the note head', async () => {
+  const svg = await readFile(ICON, 'utf8');
+  const box = svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/);
+  assert.ok(box, 'icon.svg 缺 viewBox');
+  const size = Number(box[1]);
+  assert.equal(box[2], box[1], '图标视口必须是正方形（宿主按方形格子摆它）');
+  // 属性名允许连字符：`stroke-width` 用 `\w+` 会被从中间切开，把 4.6 读成 `width`。
+  const attrs = (tag) =>
+    Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map((hit) => [hit[1], hit[2]]));
+
+  const plate = svg.match(/<rect\b[^>]*>/);
+  assert.ok(plate, '图标没有底板矩形：图 ready 时宿主卡片不画自己的底');
+  const plateAttrs = attrs(plate[0]);
+  assert.equal(Number(plateAttrs.width), size, '底板没铺满画布宽度，边缘会透出卡片底色');
+  assert.equal(Number(plateAttrs.height), size, '底板没铺满画布高度，边缘会透出卡片底色');
+  assert.ok(Number(plateAttrs.rx) > 0, '底板没有圆角，成不了圆角矩形');
+  assert.match(plateAttrs.fill, /^#(ffffff|FFFFFF)$/u, '底板不是白色');
+
+  const head = svg.match(/<circle\b[^>]*>/);
+  assert.ok(head, '图标没有符头圆');
+  const headAttrs = attrs(head[0]);
+  const cx = Number(headAttrs.cx);
+  const cy = Number(headAttrs.cy);
+  const radius = Number(headAttrs.r);
+  const stroke = Number(headAttrs['stroke-width']);
+  assert.ok((radius + stroke / 2) * 2 >= size * 0.35, '符头没放大：整颗音符仍只占画布小半');
+
+  // 实心填充、不带描边的唯一那条 path 就是星星（符杆与符尾都是描边线）
+  const solid = [...svg.matchAll(/<path\b[^>]*>/g)]
+    .map((hit) => attrs(hit[0]))
+    .filter((a) => a.d && !a.stroke && a.fill !== 'none');
+  assert.equal(solid.length, 1, `星星应当是唯一一条实心 path，实测 ${solid.length} 条`);
+  const nums = solid[0].d.match(/-?\d+(?:\.\d+)?/g).map(Number);
+  assert.ok(nums.length >= 6 && nums.length % 2 === 0, '星星 path 必须是成对的绝对坐标顶点');
+  const offsets = [];
+  for (let i = 0; i < nums.length; i += 2) {
+    offsets.push(Math.hypot(nums[i] - cx, nums[i + 1] - cy));
+  }
+  const reach = Math.max(...offsets);
+  assert.ok(reach <= radius - stroke / 2, '星星顶到符头环上了，没落在圈里');
+  assert.ok(reach <= radius * 0.6, '星星没缩小，仍然占满符头');
+  const avgX = nums.filter((_, i) => i % 2 === 0).reduce((a, b) => a + b, 0) / (nums.length / 2);
+  const avgY = nums.filter((_, i) => i % 2 === 1).reduce((a, b) => a + b, 0) / (nums.length / 2);
+  assert.ok(
+    Math.abs(avgX - cx) <= size * 0.03 && Math.abs(avgY - cy) <= size * 0.03,
+    '星星偏心：它应当坐在符头那个圈的中心，而不是挨在边上',
+  );
+
+  // 墨色必须是蓝紫渐变（用户点名），白底板除外不许再有裸 hex。
+  const grad = svg.match(/<linearGradient\b[^>]*>([\s\S]*?)<\/linearGradient>/);
+  assert.ok(grad, '音符墨色退回单色了：这个图标的识别特征是蓝紫渐变');
+  assert.match(
+    grad[0],
+    /gradientUnits="userSpaceOnUse"/u,
+    '渐变退回 objectBoundingBox：符杆 M39 41V12 包围盒零宽，渐变会退化成单色',
+  );
+  const gid = (grad[0].match(/\bid="([^"]+)"/u) || [])[1];
+  assert.ok(gid, '渐变没有 id，四段墨色挂不上去');
+  const stops = [...grad[1].matchAll(/<stop\b[^>]*>/g)].map((hit) => attrs(hit[0])['stop-color']);
+  assert.ok(stops.length >= 3, `渐变至少三个色标，实测 ${stops.length}`);
+  const hue = (hex) => {
+    assert.match(hex, /^#[0-9a-f]{6}$/u, '渐变色标必须是六位小写 hex');
+    const [r, g, b] = [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16) / 255);
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    if (max === min) return -1;
+    const d = max - min;
+    const raw = max === r ? (g - b) / d : max === g ? 2 + (b - r) / d : 4 + (r - g) / d;
+    return (((raw * 60) % 360) + 360) % 360;
+  };
+  const headHue = hue(stops[0]);
+  const tailHue = hue(stops[stops.length - 1]);
+  assert.ok(headHue >= 190 && headHue <= 250, `渐变起色不是蓝：色相 ${headHue.toFixed(0)}`);
+  assert.ok(tailHue >= 255 && tailHue <= 300, `渐变止色不是紫：色相 ${tailHue.toFixed(0)}`);
+
+  const glyphs = [head[0], ...[...svg.matchAll(/<path\b[^>]*>/g)].map((hit) => hit[0])];
+  assert.equal(glyphs.length, 4, '音符应当由符头 + 符杆 + 符尾 + 星星四段墨色组成');
+  for (const glyph of glyphs) {
+    assert.ok(glyph.includes(`url(#${gid})`), `有一段墨色没挂渐变：${glyph.slice(0, 48)}`);
+    assert.doesNotMatch(glyph, /#[0-9a-f]{6}/u, '有一段墨色还写着裸 hex，会盖掉渐变');
+  }
 });
 
 /**
