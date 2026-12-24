@@ -665,7 +665,10 @@ test('syncState 收到序列对象状态时要真的填出 30 行', async () => 
         loading: false,
         hasKey: true,
         errorText: '',
-        statusText: '按「Queen」找到 30 首 · 英语',
+        // 这份桩里的 statusText 只是把载荷补全：`syncState()` 不拷它（只拷 loading/hasKey/
+        // errorText 折成的 hasError/totals/view/favorites/rows…，见 PicksPage.qml:88-117），
+        // 顶部那一行是绑定现读 `plugin.ui.state`，它的判序闸在「the header subtitle …」那条里。
+        statusText: '为您推荐「Queen」30首。',
         totals: { shown: 30, total: 30 },
         view: { tab: 'songs' },
         rowsToken: '7|songs|score|desc|',
@@ -1199,9 +1202,37 @@ test('the footer carries the four empty states and the header carries the totals
     /readonly property string songCountLabel: \(root\.totals \? Number\(root\.totals\.total\) : root\.rows\.length\) \+ " 首歌曲"/,
   );
   // 页头不再报歌手数与总时长（2026-12-23 用户定的观感）：两个标签属性与那两串文案都不许回到
-  // 页面里。模型载荷仍下发 artistCount / durationText —— ui.state 是宿主界面检查器要原样导出的
-  // 诊断面，删字段要连动 view.ts 的 deepEqual 断言与发布清单，代价与观感无关。
+  // 页面里。模型载荷仍下发 artistCount / durationText —— 留着只是因为删它要连动 `view.ts` 的键表
+  // 与逻辑套件里那组 deepEqual 断言，换来的只是载荷少两个没人读的字段，与观感无关。
+  // （此前这句写的是「宿主界面检查器要原样导出 ui.state」，2026-12-25 逐字核宿主后作废：
+  // 那个检查器列的是界面贡献项的 key/owner/label，见宿主 `PluginUiInspectorModel.cpp:98-104`。）
   assert.doesNotMatch(source, /artistCountLabel|durationLabel|位歌手|总时长/);
+});
+
+/**
+ * 页头副标题自 2026-12-25 起固定两态（用户定）：装配层写了那一行就报「为您推荐「提示词」N首。」，
+ * 没写就落问候语，错误与忙态照样占住同一行。这里只能源码级钉（页面是内联绑定，没有可抽取的函数），
+ * 判序因此要看 **return 语句的先后**，不是条件里两个字段名谁先出现 —— 2026-12-25 复审 D-C1 实测：
+ * 按「首次出现次序」判，把这段写成「errorText 里再套一层 statusText 优先」的嵌套反转照样绿。
+ */
+test('the header subtitle is the fixed line with the greeting as its only fallback', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  // 实测 368 → 预算 500（量的是 codeOf 之后的源码，页面注释不进这个数）
+  const sub = slice(source, 'subtitle: {', 'playable: root.hasRows', 'header subtitle', 500);
+  assert.match(sub, /const state = root\.plugin\.ui\.state;/);
+  assert.doesNotMatch(sub, /root\.s\b/, '副标题改读页面自己拷的镜像：换单之外的一帧刷不出来');
+  // 错误优先于列表文案，且这条优先级是「谁占住顶部那行」的唯一排序，两处判序而不是两条独立断言。
+  const errRet = sub.indexOf('return String(state.errorText)');
+  const statusRet = sub.indexOf('return String(state.statusText)');
+  assert.ok(
+    errRet >= 0 && statusRet > errRet,
+    '错误必须先落地：嵌套改写把 statusText 塞进错误分支也算反转',
+  );
+  assert.match(sub, /return String\(state\.statusText\);/);
+  // 问候语是唯一的第三种说法，逐字钉（改了字面就等于改了用户定的那句）。
+  assert.match(sub, /return "今天想听什么类型的歌曲呢？AI帮你推荐哦~";/);
+  // 页面不许自己拼第四种：旧的两句提示语（空态那句留在页脚、播放回执那句已删）都不该回到这一行。
+  assert.doesNotMatch(sub, /说一句想听什么|想从中间某首开始|找到 /);
 });
 
 /**

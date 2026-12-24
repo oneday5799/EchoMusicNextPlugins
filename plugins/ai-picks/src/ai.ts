@@ -16,9 +16,9 @@ export interface AiPlan {
  * 上限来自本插件自己的请求预算：Task 6 每位歌手要发 1~2 次搜索，12 位已经够凑出 30 首歌，
  * 再多只会让「等待时间」变长而不会更准。SYSTEM_PROMPT 要的目标是 8 位，12 是容错天花板。
  */
-const MAX_ARTISTS = 12;
+export const MAX_ARTISTS = 12;
 /** 点名的歌是「用户说了哪首」的兜底，正常需求里只有个位数；10 足够，再多就是模型在自行加歌。 */
-const MAX_SONGS = 10;
+export const MAX_SONGS = 10;
 /** 只在前 4000 字里找结构：模型跑飞时的长篇胡话不该整段喂给 JSON.parse。 */
 const SCAN_LIMIT = 4000;
 /** 回显给用户的片段统一截到 200 字，与 http 错误的快照口径一致。 */

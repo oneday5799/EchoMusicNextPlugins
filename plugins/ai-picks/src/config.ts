@@ -18,7 +18,7 @@ export const DEFAULT_SETTINGS: AiSettings = {
   size: 30,
 };
 
-const MAX_SIZE = 100;
+export const MAX_SIZE = 100;
 const MODEL_TEXT = 'Model 不能为空。';
 const BASE_TEXT = 'API Base 不能为空。';
 const SIZE_TEXT = '数量需要在 1 到 ' + MAX_SIZE + ' 之间。';

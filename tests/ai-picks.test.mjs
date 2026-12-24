@@ -53,11 +53,7 @@ test('manifest pins the plan-bound values exactly', () => {
   assert.equal(MANIFEST.id, 'ai-picks');
   assert.equal(MANIFEST.name, 'AI 推歌');
   assert.equal(MANIFEST.version, '1.0.0');
-  assert.equal(
-    MANIFEST.description,
-    '说一句话描述想听什么，AI 负责挑歌手、搜歌、去重打散成一队连播。队列只写临时播放队列，' +
-      '收藏写进「我喜欢的音乐」，不建新歌单。自备 API Key。',
-  );
+  assert.equal(MANIFEST.description, '今天想听什么心情的歌呢？一句话描述，AI帮你推荐哦~');
   assert.equal(MANIFEST.author, 'Oneday5799');
   assert.equal(MANIFEST.license, 'MIT');
   assert.equal(MANIFEST.icon, 'icon.svg');
@@ -2951,10 +2947,18 @@ function fullHost(script) {
     readCalls: [],
     netCalls: [],
     ioWrites: [],
+    // R62 起存储面有两个键（settings / picks-cache），单值 `ioKey` 只看得到最后一次读的键，
+    // 装载顺序与「读没读缓存」都得靠这份按序记账的清单来钉。
+    ioKeys: [],
+    ioRemoves: [],
+    // 三种存储操作按发出时刻混记一条流水，专门用来钉「写在删之前」这类顺序契约。
+    ioLog: [],
     heldWrites: [],
     heldAppends: [],
     heldReplaces: [],
     heldKugou: [],
+    // readHold 用得上：把「读缓存」这一趟停在未决态，钉启动回填与用户点生成抢屏的那条时序。
+    heldReads: [],
     timers: [],
     signals: {},
     disposeHooks: [],
@@ -2974,10 +2978,43 @@ function fullHost(script) {
     io: {
       readValue: (key) => {
         state.ioKey = key;
-        return conf.readFail ? failOp(conf.readFail) : opOk(conf.settings);
+        state.ioKeys.push(key);
+        state.ioLog.push('read:' + key);
+        if (conf.readFail) return failOp(conf.readFail);
+        // readHold：只把**缓存**那一趟停在未决态（设置照常落定，否则装载走不到回填）。
+        // 钉的是 R62 启动回填与用户点生成的抢屏次序：`restoreCache` 的 `run !== epoch || busy`
+        // 两道让路闸只有在读盘在途时才可能被抓到（形状照 holdWrites）。settle(value) 决定这份
+        // 回什么，不带参数就回 `conf.cache`。
+        if (conf.readHold && key === 'picks-cache') {
+          const listeners = [];
+          const op = {
+            state: 1,
+            result: undefined,
+            completed: {
+              connect: (fn) => listeners.push(fn),
+              disconnect: (fn) => {
+                const at = listeners.indexOf(fn);
+                if (at >= 0) listeners.splice(at, 1);
+              },
+            },
+            settle: (value) => {
+              op.state = 2;
+              op.result =
+                value === undefined ? (conf.cache === undefined ? null : conf.cache) : value;
+              listeners.slice().forEach((fn) => fn());
+            },
+          };
+          state.heldReads.push(op);
+          return op;
+        }
+        // 按 key 分桩值：缓存键读 `conf.cache`，其余（settings）读 `conf.settings`。
+        // 默认 `conf.cache` 为空 → 返回 null，形状上就是「库里没这个键」，与宿主一致。
+        if (key === 'picks-cache') return opOk(conf.cache === undefined ? null : conf.cache);
+        return opOk(conf.settings);
       },
       writeValue: (key, value) => {
         state.ioWrites.push({ key, value });
+        state.ioLog.push('write:' + key);
         if (conf.writeFail) return failOp(conf.writeFail);
         // holdWrites：把写盘 promise 停在未决态，用来钉「写往返期间又来了一条错误」的时序。
         // settle() 由用例显式调用，形状照 SDK 桩的 awaitOperation 协议（state<2 等 completed）。
@@ -3003,7 +3040,13 @@ function fullHost(script) {
         }
         return opOk(undefined);
       },
-      removeValue: () => opOk(true),
+      removeValue: (key) => {
+        // R62：「清空」要把磁盘副本一起抹掉，用例得看见这条删除落在哪个键上（以及有没有落）。
+        state.ioRemoves.push(key);
+        state.ioLog.push('remove:' + key);
+        if (conf.removeFail) return failOp(conf.removeFail);
+        return opOk(true);
+      },
     },
     net: {
       request: (options) => {
@@ -3076,7 +3119,7 @@ function fullHost(script) {
         if (conf.replaceFail) return failOp(conf.replaceFail);
         // replaceHold：把 replace 的回包停在未决态、由用例显式放行（形状照下面的 appendHold），
         // 钉的是「宿主写往返期间点了清空」这条时序。settle 默认落**成功** —— 最伤的一种正是
-        // 成功回包：它会把 queueLive 抬回 true、给已回 idle 的页面刷一句「已播放整单」。
+        // 成功回包：它会把 queueLive 抬回 true、给已回 idle 的页面重刷顶部那行。
         if (conf.replaceHold) {
           const listeners = [];
           const op = {
@@ -3245,6 +3288,20 @@ function fullHost(script) {
  */
 const drainMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
 
+/**
+ * 把 `__hold` 停在未决态的酷狗往返一路放行成空结果，直到这一轮自己走完。
+ * 一次 `forEach` 不够：放行会引出下一趟往返（search → artistSongs → songPrivileges），
+ * 而那些同样命中 `__hold`，用例等 promise 时会卡在第二趟上。下标游标每轮重读 `length`，
+ * 新登记的挂起自然被接住。
+ */
+async function releaseHeldKugou(state, value) {
+  const box = value === undefined ? { items: [] } : value;
+  for (let i = 0; i < state.heldKugou.length; i += 1) {
+    state.heldKugou[i].settle(box);
+    await drainMicrotasks();
+  }
+}
+
 const KEYED = {
   apiKey: 'sk-secret',
   apiBase: 'https://api.example.com/v1',
@@ -3380,7 +3437,9 @@ test('activate registers the page, the sidebar entry and the command set', async
 test('activate backfills persisted settings without publishing the key', async () => {
   const state = fullHost({ settings: KEYED });
   await activate(state.ctx);
-  assert.equal(state.ioKey, 'settings');
+  // 装载顺序：先设置、后缓存（R62）。顺序错了这一帧就带着默认 size/hasKey 出去，
+  // 恢复出来的名单会按错的口径渲染，所以下面这个三元组是「顺序 + 两个键都读了」。
+  assert.deepEqual(state.ioKeys, ['settings', 'picks-cache']);
   assert.equal(state.ui.hasKey, true);
   assert.equal(state.ui.apiBase, 'https://api.example.com/v1');
   assert.equal(state.ui.model, 'gpt-mini');
@@ -3460,8 +3519,9 @@ test('generate publishes ready state with the resolved songs', async () => {
     state.ui.rows.map((s) => s.index),
     [0, 1],
   );
-  assert.match(state.ui.statusText, /Beyond/);
-  assert.match(state.ui.statusText, /2 首/);
+  // 顶部那行自 2026-12-25 起固定成「为您推荐「提示词」N首。」：主语是用户原话，不再是 AI 挑的歌手，
+  // 语种尾巴也拿掉了（副标题只有一行，歌手名与语种都退到队列标题里）。
+  assert.equal(state.ui.statusText, '为您推荐「来点粤语摇滚」2首。');
   assert.equal(state.ui.loading, false);
   // 末尾那条 `userPlaylists` 是 T4 的收藏索引预读（单子一成就读「我喜欢的音乐」）。它排在生成
   // 自己的往返之后，是因为 `loadFavorites` 在成功落地的 `publish()` 之后才点火；这里不裁掉它是
@@ -3613,11 +3673,42 @@ test('a rejected view patch flags the command without wrecking the healthy list'
   assert.equal(bad.ok, false);
   assert.match(bad.error, /搜索词/);
   assert.equal(state.ui.phase, 'ready', '被拒的视图补丁不许把列表写成错误态');
-  assert.equal(state.ui.statusText, beforeStatus, '「找到 3 首」这类列表状态文案不许被抹');
+  assert.equal(state.ui.statusText, beforeStatus, '「为您推荐…」这行列表文案不许被抹');
   assert.equal(state.ui.errorText, bad.error, '拒绝本身要看得见');
   assert.deepEqual(state.ui.view, beforeView, '视图键一个都不许动');
   assert.equal(state.ui.rowsToken, beforeToken, '被拒的补丁不许留下半套状态');
   assert.equal(state.ui.rows.length, 3, '行还是那三行');
+});
+
+test('a view patch that works clears the complaint the view itself raised', async () => {
+  // R63 把顶部那行固定成两态、又让被拒的 ai.view 占住它之后，这条抱怨在列表侧没有任何复位入口：
+  // 用户把搜索框改对、再点一次排序，视图照常落地成功，横幅还挂着上一句「搜索词不合法」（复审 C-I1）。
+  const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3 });
+  await readyWithRandom(state);
+  const bad = await state.commands['ai.view']({ query: null });
+  assert.equal(state.ui.errorText, bad.error, '前置：抱怨已经挂在屏上');
+  const beforeToken = state.ui.rowsToken;
+  const ok = await state.commands['ai.view']({ sortField: 5, sortDirection: 2 });
+  assert.equal(ok.ok, true);
+  assert.equal(state.ui.errorText, '', '成功的视图补丁要抹掉视图那一层自己写的抱怨');
+  assert.notEqual(state.ui.rowsToken, beforeToken, '抹错误是一次真实的载荷变化，不算空转');
+  assert.equal(state.ui.phase, 'ready', '抹错误不许顺手改 phase');
+});
+
+test('a real failure is not erased by clicking a column header', async () => {
+  // 上一条的判据靠 phase 撑起区分度：`fail()` 写错误时一定同时把 phase 切成 error，所以「成功分支
+  // 抹错误」只会抹掉视图那一层的抱怨，生成失败这种真失败点多少次表头都还在。
+  const box = { settings: KEYED3, ai: AI3, kugou: beyond3 };
+  const state = fullHost(box);
+  await readyWithRandom(state);
+  box.netFail = 'socket closed';
+  await state.commands['ai.generate']({ prompt: '换点别的听' });
+  assert.equal(state.ui.phase, 'error', '前置：这是一次真失败');
+  const kept = state.ui.errorText;
+  assert.ok(kept);
+  await state.commands['ai.view']({ sortField: 5, sortDirection: 2 });
+  assert.equal(state.ui.errorText, kept, '点表头不许把生成失败抹成看不见');
+  assert.equal(state.ui.phase, 'error');
 });
 
 test('a filtered row still asks for its own song', async () => {
@@ -3855,7 +3946,7 @@ test('a host timeout reaches the page as the 45-second text', async () => {
   assert.equal(down.ui.errorText, 'AI 接口没接通，核对 API Base 有没有填错、本机代理在不在跑');
 });
 
-test('generate clears the previous result before searching again', async () => {
+test('a regeneration that finds nothing keeps the previous batch on screen and playable', async () => {
   const state = fullHost({
     settings: KEYED,
     ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
@@ -3874,34 +3965,584 @@ test('generate clears the previous result before searching again', async () => {
       items: [{ id: 'x', hash: 'zzzz', title: '脏行', artists: [{ name: '查无此人' }] }],
     });
   };
-  await state.commands['ai.generate']({ prompt: '换个口味' });
-  assert.equal(state.ui.count, 0);
+  await dirty({ prompt: '换个口味' });
+  // 用户裁定「落地成功才顶掉旧列表」：这一轮没成形，屏上仍是上一批，错误文案负责把这件事说明白。
+  assert.equal(state.ui.count, 2);
   assert.equal(state.ui.phase, 'error');
   assert.match(state.ui.errorText, /没搜到歌/);
+  assert.match(state.ui.errorText, /（上一份 2 首还在）/);
   await state.commands['ai.playAll']({});
-  // 旧队列不能复活：清空之后点播放只剩提示，不会把上一批歌写回宿主。
-  assert.equal(state.calls.length, 0);
-  assert.equal(
-    state.toasts.some((t) => t[0] === 'danger'),
-    true,
+  // 留下的不是装饰：点播放就把那一批整单写进宿主，否则「留着」等于骗人。
+  assert.equal(state.calls.length, 1);
+  // 播的就是留下的那两首（打散会换位次，所以按集合比）。
+  assert.deepEqual(
+    state.calls[0].tracks.map((row) => row.id).sort(),
+    ['kugou:' + hex32('a1'), 'kugou:' + hex32('a2')].sort(),
   );
+  // 队列标题说的还是上一份的来历：这一轮没落地，它的计划不许贴到旧名单上。
+  assert.equal(state.calls[0].title, 'AI · Beyond · 粤语');
 });
 
-test('a failed regeneration empties the list instead of leaving the old rows', async () => {
+test('a failed regeneration does not relabel the old rows with the plan that failed', async () => {
   const state = fullHost({
     settings: KEYED,
     ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
     kugou: beyondKugou,
   });
   await state.ready();
-  assert.equal(state.ui.count, 2);
   state.ctx.net.request = () => failOp('Connection refused', 'Network');
   await state.commands['ai.generate']({ prompt: '换个口味' });
   assert.equal(state.ui.phase, 'error');
-  assert.equal(state.ui.count, 0);
-  assert.deepEqual(state.ui.rows, []);
+  assert.equal(state.ui.count, 2);
+  assert.deepEqual(state.ui.rows.map((row) => row.title).sort(), ['光辉岁月', '海阔天空']);
   await state.commands['ai.playAll']({});
+  // `plan` / `lastPrompt` 都留在上一轮，所以队列标题说的还是那份名单的来历。
+  assert.equal(state.calls.length, 1);
+  assert.equal(state.calls[0].title, 'AI · Beyond · 粤语');
+  assert.doesNotMatch(state.calls[0].title, /换个口味/);
+});
+
+test('the cache copy survives a failed round untouched and is not treated as cleared', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
+    kugou: beyondKugou,
+  });
+  await state.ready();
+  const landed = state.ioWrites.filter((entry) => entry.key === CACHE_KEY);
+  assert.equal(landed.length, 1);
+  const stored = JSON.stringify(landed[0].value);
+  state.ctx.net.request = () => failOp('Connection refused', 'Network');
+  await state.commands['ai.generate']({ prompt: '换个口味' });
+  // 失败那一轮既不许覆盖已存的那份，也不许顺手删掉它 —— 覆盖会把「重启还能播」播撒成「重启没了」。
+  assert.equal(state.ioWrites.filter((entry) => entry.key === CACHE_KEY).length, 1);
+  assert.equal(JSON.stringify(state.ioWrites.find((e) => e.key === CACHE_KEY).value), stored);
+  assert.deepEqual(state.ioRemoves, []);
+});
+
+import {
+  buildCacheBox,
+  CACHE_KEY,
+  clearCache,
+  normalizeCache,
+  readCache,
+  utf8Length,
+  writeCache,
+} from '../plugins/ai-picks/src/cache.ts';
+
+/** 一份「上一轮已经落好号」的名单，R62 全部回填用例的输入。 */
+const CACHE_BOX = {
+  v: 1,
+  prompt: '来点粤语摇滚',
+  plan: { artists: ['Beyond'], songs: [], lang: '粤语' },
+  rows: [
+    {
+      hash: hex32('a1'),
+      title: '海阔天空',
+      artist: 'Beyond',
+      artistRefs: [{ name: 'Beyond', id: '6' }],
+      cover: 'https://c/1',
+      album: '',
+      albumId: '',
+      songId: '611315678',
+      durationMs: 326000,
+      language: '粤语',
+      artistHint: '',
+      artistCover: '',
+    },
+    {
+      hash: hex32('a2'),
+      title: '光辉岁月',
+      artist: 'Beyond',
+      artistRefs: [],
+      cover: '',
+      album: '',
+      albumId: '',
+      songId: '611315679',
+      durationMs: 296000,
+      language: '粤语',
+      artistHint: '',
+      artistCover: '',
+    },
+  ],
+  savedAt: 1700000000000,
+};
+
+test('a landed generation writes the cache copy and toasts how many it brought', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
+    kugou: beyondKugou,
+  });
+  await state.ready();
+  const writes = state.ioWrites.filter((entry) => entry.key === CACHE_KEY);
+  assert.equal(writes.length, 1);
+  const box = writes[0].value;
+  assert.equal(box.v, 1);
+  assert.equal(box.prompt, '来点粤语摇滚');
+  assert.deepEqual(box.plan, { artists: ['Beyond'], songs: [], lang: '粤语' });
+  assert.equal(box.rows.length, 2);
+  // 落盘顺序 = 屏上顺序，而屏上顺序过一遍打散（`Math.random`），所以这里按集合比，不钉位次。
+  assert.deepEqual(box.rows.map((row) => row.hash).sort(), [hex32('a1'), hex32('a2')].sort());
+  assert.equal(typeof box.savedAt, 'number');
+  // 落盘的只有歌曲事实。密钥与接口地址留在 `settings` 键，绝不能跟着名单进这份明文副本。
+  const dump = JSON.stringify(box);
+  assert.doesNotMatch(dump, /sk-secret/);
+  assert.doesNotMatch(dump, /apiKey/);
+  assert.doesNotMatch(dump, /apiBase/);
+  // 回执（用户 2026-12-24 明确要的那句）：这一帧之前屏上一直是上一份，不报数字用户分不清哪份是新的。
+  assert.equal(
+    state.toasts.some((t) => t[0] === 'success' && t[1] === '已为您新推荐 2 首歌曲'),
+    true,
+  );
+});
+
+test('activate restores the cached batch and one click plays it without asking anyone again', async () => {
+  const state = fullHost({ settings: KEYED, cache: CACHE_BOX });
+  await activate(state.ctx);
+  // 回填不挂在 activate 的 promise 上（宿主对生命周期 promise 只给 5 秒，见 entry.ts 的 activate），
+  // 所以用例要把微任务排空才算「装载那一瞬之后」。真机上的可见代价就是这一帧的先后。
+  await drainMicrotasks();
+  assert.equal(state.ui.phase, 'ready');
+  assert.equal(state.ui.count, 2);
+  assert.deepEqual(state.ui.rows.map((row) => row.title).sort(), ['光辉岁月', '海阔天空']);
+  // 用户 2026-12-25 裁定「完全统一成新文案」：重启恢复那份与当场生成那份逐字同形，
+  // 原先那句「上次那份 N 首还在」不再写顶部，分辨两份的活交给落地回执 toast。
+  assert.equal(state.ui.statusText, '为您推荐「来点粤语摇滚」2首。');
+  // 回填只铺名单，不许在启动那一刻就改写宿主的临时队列（用户裁定：等点播放再写）。
+  assert.equal(state.ui.queueLive, false);
   assert.equal(state.calls.length, 0);
+  assert.equal(state.netCalls.length, 0, '回填不是重新生成，一轮 AI 都不该问');
+  // 回填这一站也带收藏预读（与生成成功那段同一条路）：心形得有账本才敢画，否则重启后第一颗心
+  // 要点下去才亮。桩回不出「我喜欢的音乐」，预读只发一次问表就停在 failed，不该追曲目页。
+  assert.deepEqual(
+    state.kugouCalls.map((c) => c.method),
+    ['userPlaylists'],
+    '装载期把收藏索引带起来，而不是一趟都不问',
+  );
+  await state.commands['ai.playAll']({});
+  assert.equal(state.calls.length, 1);
+  // 整行落盘之所以能直接播，靠的就是这颗十进制号原样进载荷（宿主 H6：缺号会丢已解析的地址）。
+  assert.equal(state.calls[0].tracks[0].songId, '611315678');
+  assert.equal(state.ui.queueLive, true);
+});
+
+test('the restored batch keeps its own来历 in the queue title instead of the prompt box', async () => {
+  // 用户裁定「不回填输入框」：磁盘副本里那句提示词只用来报来历，不进输入框。
+  const state = fullHost({ settings: KEYED, cache: CACHE_BOX });
+  await activate(state.ctx);
+  await drainMicrotasks();
+  assert.equal(state.ui.prompt, undefined);
+  // 2026-12-25 起顶部那行固定报用户原话（「为您推荐「…」N首。」），AI 挑的歌手退到队列标题里 ——
+  // 于是这一对断言正好把「来历分两处」钉住：副标题带提示词、不带语种尾巴，标题带歌手与语种。
+  assert.equal(state.ui.statusText, '为您推荐「来点粤语摇滚」2首。');
+  await state.commands['ai.playAll']({});
+  assert.equal(state.calls[0].title, 'AI · Beyond · 粤语');
+});
+
+test('a cache that lost its prompt falls back to the plan artist, not an empty bracket', async () => {
+  // 磁盘副本允许 prompt 为空（asText 把缺键归零成空串），顶部那行不许因此拼出「为您推荐「」2首。」。
+  const state = fullHost({
+    settings: KEYED,
+    cache: { ...CACHE_BOX, prompt: '', plan: { artists: ['Beyond'], songs: [], lang: '' } },
+  });
+  await activate(state.ctx);
+  await drainMicrotasks();
+  assert.equal(state.ui.phase, 'ready');
+  assert.equal(state.ui.statusText, '为您推荐「Beyond」2首。');
+});
+
+test('a cache with neither prompt nor artist drops the quotes instead of faking a subject', async () => {
+  // 两条退路同时走空：宁可少个定语（「为您推荐 2首。」），也不能留一对空括号。
+  const state = fullHost({
+    settings: KEYED,
+    cache: { ...CACHE_BOX, prompt: '', plan: { artists: [], songs: [], lang: '' } },
+  });
+  await activate(state.ctx);
+  await drainMicrotasks();
+  assert.equal(state.ui.phase, 'ready');
+  assert.equal(state.ui.statusText.indexOf('「」'), -1);
+  assert.equal(state.ui.statusText, '为您推荐 2首。');
+});
+
+test('a malformed cache reads as no cache at all, never as an empty playlist', async () => {
+  const malformed = [
+    null,
+    undefined,
+    'a string',
+    42,
+    { rows: 'not an array' },
+    { ...CACHE_BOX, v: 2 }, // 载荷版本对不上：宁可当没有，也不按旧口径硬读
+    { ...CACHE_BOX, rows: [{ hash: 'zzzz', title: '脏行' }] }, // 唯一一行 hash 不合格 → 清洗后归零
+    { ...CACHE_BOX, rows: [] },
+  ];
+  for (const cache of malformed) {
+    const state = fullHost({ settings: KEYED, cache });
+    await activate(state.ctx);
+    // 让脱手的回填跑完再断言：不排空的话「还停在 idle」可能只是回填没轮到，证明不了它确实拒了。
+    await drainMicrotasks();
+    assert.equal(normalizeCache(cache), null, 'normalizeCache 判无缓存：' + JSON.stringify(cache));
+    assert.equal(state.ui.phase, 'idle', '界面要停在未生成态：' + JSON.stringify(cache));
+    assert.equal(state.ui.count, 0);
+    assert.deepEqual(state.ui.rows, []);
+  }
+  // 计划坏了不在此列：行是硬事实、计划只是文案来历，坏计划退化成「无计划」而不该连累那两首歌。
+  const lame = normalizeCache({ ...CACHE_BOX, plan: 'not a plan' });
+  assert.deepEqual(lame.plan, { artists: [], songs: [], lang: '' });
+  assert.equal(lame.rows.length, 2);
+});
+
+test('the restored rows go through the same gates as a live generation', () => {
+  const rows = Array.from({ length: 150 }, (unused, i) => ({
+    hash: String(i + 1).padEnd(32, '0'),
+    title: '歌' + i,
+    artist: '某人',
+    artistRefs: [{ name: '歌手', id: i === 0 ? 'not-decimal' : '6' }],
+    cover: 'x'.repeat(20000),
+    albumId: i === 0 ? 'oops' : '',
+    songId: i === 0 ? '0x1f' : '611315678',
+    durationMs: i === 0 ? -5 : 1000,
+    language: '粤'.repeat(400),
+  }));
+  const box = normalizeCache({ ...CACHE_BOX, rows: rows });
+  // 行数、封面串、负时长都按运行时的同一套上限重建 —— 缓存不许成为第二条绕过闸的路。
+  assert.equal(box.rows.length, 100);
+  assert.equal(box.rows[0].cover.length, 4096);
+  assert.equal(
+    box.rows[0].artistRefs[0].id,
+    '',
+    '非十进制歌手号一律抹成空串（与 toCandidate:80 同闸）',
+  );
+  assert.equal(box.rows[0].durationMs, 0);
+  assert.equal(box.rows[0].language.length, 64);
+  // 歌曲号与专辑号是「原文收下」的那两个：判型在出口层，与刚搜到的一行同形状（见 cache.ts 头注）。
+  assert.equal(box.rows[0].songId, '0x1f');
+  assert.equal(box.rows[0].albumId, 'oops');
+  // 于是脏号到载荷那一层才被丢掉 —— 宿主 parse 对 albumId / songId 判不到十进制会整批拒收。
+  const payload = toQueueTrack(box.rows[0]);
+  assert.equal('songId' in payload, false, '十六进制写法进不了宿主队列');
+  assert.equal('albumId' in payload, false);
+  assert.equal(toQueueTrack(box.rows[1]).songId, '611315678', '能用的号原样带过去');
+  assert.deepEqual(
+    normalizeCache({ ...CACHE_BOX, plan: { artists: ['a'], songs: [], lang: '' } }).plan,
+    {
+      artists: ['a'],
+      songs: [],
+      lang: '',
+    },
+  );
+  // 计划本身的三个上限也借同一批常量（`MAX_ARTISTS` / `MAX_SONGS` / lang 64）：缓存读回来的计划
+  // 若比 `parsePlan` 当场能产出的更宽，「恢复出来的这一份」就成了界面上不可能出现的状态。
+  const wide = normalizeCache({
+    ...CACHE_BOX,
+    plan: {
+      artists: Array.from({ length: 30 }, (unused, i) => '歌手' + i),
+      songs: Array.from({ length: 30 }, (unused, i) => ({ title: '歌' + i, artist: '某人' })),
+      lang: '粤'.repeat(80),
+    },
+  });
+  assert.equal(wide.plan.artists.length, 12);
+  assert.equal(wide.plan.songs.length, 10);
+  assert.equal(wide.plan.lang.length, 64);
+});
+
+test('a restored batch is still capped by the current size setting', async () => {
+  // 磁盘那份可能是上一次用更大的「每次推荐 N 首」跑出来的。原样铺回去会让用户以为设置没生效：
+  // 接着点生成只拿得到 size 首，前后对不上（复审 B-M7）。磁盘那份不动，调大设置后下次仍拿得回全份。
+  const third = { ...CACHE_BOX.rows[0], hash: hex32('a3'), songId: '611315680' };
+  const state = fullHost({
+    settings: KEYED,
+    cache: { ...CACHE_BOX, rows: CACHE_BOX.rows.concat([third]) },
+  });
+  await activate(state.ctx);
+  await drainMicrotasks();
+  assert.equal(state.ui.count, 2, 'KEYED 的 size 是 2，磁盘那 3 首只铺 2 首');
+  assert.equal(
+    state.ui.statusText,
+    '为您推荐「来点粤语摇滚」2首。',
+    '顶部那行的份数与实际铺上屏的一致',
+  );
+  assert.deepEqual(state.ioWrites, [], '回填不改磁盘');
+  assert.deepEqual(state.ioRemoves, [], '回填更不该顺手删掉那份完整的');
+});
+
+test('restoreCache yields to a generation that is already in flight', async () => {
+  // 三道让路闸里 `busy` 这一道只有在「本轮生成先起、回填后到」那种次序下才看得出：那时 epoch 已经
+  // 等于 run、屏上也还没有名单，另外两道都是绿的（复审 B-I1）。不挡就会把
+  // 「AI 正在理解要求并搜歌…」刷成一份压根没落地的 ready。
+  const state = fullHost({
+    settings: KEYED,
+    cache: CACHE_BOX,
+    ai: AI3,
+    kugou: () => ({ __hold: true }),
+  });
+  const controller = createController(state.ctx);
+  controller.activate();
+  // 走 `applySettings` 而不是模块级 activate：后者会自己发起一次回填，把这一条要测的次序盖掉。
+  // 设置没到位时 generate 停在「还没有 API Key」，压根到不了在途那一格。
+  controller.applySettings(KEYED);
+  const pending = controller.handle('ai.generate', { prompt: '来点粤语摇滚' });
+  await drainMicrotasks();
+  assert.ok(state.heldKugou.length, '前置：这一轮确实卡在酷狗往返上');
+  assert.equal(state.ui.count, 0, '前置：屏上没名单，回填只剩 busy 一道闸');
+  assert.equal(await controller.restoreCache(), false, '生成在途时回填必须让路');
+  assert.equal(state.ui.count, 0, '让路就不许把缓存那份铺上屏');
+  assert.equal(state.ui.phase, 'thinking', '让路也不该把忙态改成别的态');
+  assert.equal(state.ui.statusText, 'AI 正在理解要求并搜歌…', '顶栏还是那轮生成自己的说法');
+  await releaseHeldKugou(state);
+  await pending;
+});
+
+test('a cache read still in flight when the user hits generate never swaps the screen', async () => {
+  // R62 的启动回填在 activate 里是脱手的（不挂在装载 promise 上），读盘在途时用户完全可能已经点了
+  // 生成。回填取号在 await 之前，那一轮生成把 epoch 抬走之后 `run !== epoch` 就挡得住（复审 D-I1
+  // 的 epoch 半边，此前零覆盖：删掉那道守卫全套测试一声不响）。这一条走「生成先落地」。
+  const state = fullHost({
+    settings: KEYED,
+    cache: CACHE_BOX,
+    ai: AI3,
+    kugou: beyondKugou,
+    readHold: true,
+  });
+  await activate(state.ctx);
+  assert.equal(state.heldReads.length, 1, '前置：缓存那一趟还停在未决态');
+  const pending = state.commands['ai.generate']({ prompt: '换点别的听' });
+  await drainMicrotasks();
+  state.heldReads[0].settle(CACHE_BOX);
+  await pending;
+  assert.equal(state.ui.count, 2);
+  assert.equal(state.ui.statusText, '为您推荐「换点别的听」2首。', '顶栏说的是新生成这一轮');
+  // 行本身分辨不出是哪一轮（缓存那份就是同一批歌），落盘那份才是确定的证据。
+  assert.deepEqual(
+    state.ioWrites.filter((w) => w.key === CACHE_KEY).map((w) => w.value.prompt),
+    ['换点别的听'],
+    '落盘的副本也属于新生成这一轮',
+  );
+  assert.deepEqual(state.ioRemoves, [], '让路的回填不许改磁盘');
+});
+
+test('a cache read released mid-generation stays out of the way', async () => {
+  // 另一半次序：读回包落在生成**还在途**的窗口里。症状最重 —— 转圈转到一半被一份旧名单顶掉，
+  // 用户明明点的是新生成。这里只挂起补语种那一趟，好让这一轮还能干净地跑到 ready。
+  const state = fullHost({
+    settings: KEYED,
+    cache: CACHE_BOX,
+    ai: AI3,
+    kugou: (method, args) =>
+      method === 'songPrivileges' ? { __hold: true } : beyondKugou(method, args),
+    readHold: true,
+  });
+  await activate(state.ctx);
+  const pending = state.commands['ai.generate']({ prompt: '换点别的听' });
+  await drainMicrotasks();
+  assert.ok(state.heldKugou.length, '前置：这一轮卡在补语种那一趟上');
+  assert.equal(state.heldReads.length, 1, '前置：缓存那一趟还在途');
+  state.heldReads[0].settle(CACHE_BOX);
+  await drainMicrotasks();
+  assert.equal(state.ui.phase, 'thinking', '迟到的磁盘副本不许把忙态刷成 ready');
+  assert.equal(state.ui.count, 0, '迟到的副本也不许把行铺上屏');
+  assert.equal(state.ui.statusText, 'AI 正在理解要求并搜歌…');
+  await releaseHeldKugou(state, []); // 补语种回空表：语种问不出来不影响这一单成立
+  await pending;
+  assert.equal(state.ui.phase, 'ready');
+  assert.equal(state.ui.count, 2);
+});
+
+test('a cache read released after a purge never repopulates the cleared page', async () => {
+  // 这一条钉的是**取号时机**，不是守卫本身：把 `const run = epoch` 挪到 await 之后（变异 E16 实测）
+  // 全套其余用例一声不响 —— 因为取到的号永远是「读回来那一刻」的号，守卫恒等放行。
+  // 为什么只有清空这一半能打中：生成那一半即便取号挪后也还有 `busy` 与 `candidates.length` 两道副闸
+  // 兜住（见上一条），而清空把 busy 归 false、把行归零，唯一还挡着它的就是 epoch。
+  // 症状是用户最不该看见的那种：刚点过「清空」，被自己抹掉的那份名单又自己爬回屏上。
+  const state = fullHost({
+    settings: KEYED,
+    cache: CACHE_BOX,
+    ai: AI3,
+    kugou: beyondKugou,
+    readHold: true,
+  });
+  await activate(state.ctx);
+  assert.equal(state.heldReads.length, 1, '前置：缓存那一趟还停在未决态');
+  await state.commands['ai.reset']({});
+  await drainMicrotasks();
+  assert.equal(state.ui.phase, 'idle', '前置：清空已把页面复位');
+  state.heldReads[0].settle(CACHE_BOX);
+  await drainMicrotasks();
+  assert.equal(state.ui.phase, 'idle', '换代之后迟到的磁盘副本不许把页面顶回 ready');
+  assert.equal(state.ui.count, 0, '也不许把行铺回刚被清空的那一屏');
+  assert.equal(state.ui.statusText, '', '那一行更不许借回填写上「为您推荐…」');
+});
+
+test('a purge the host refuses with Busy is announced instead of swallowed', async () => {
+  // 备份快照期宿主在入队**之前**就同步判 Busy（`EchoPluginIo.cpp:116-117`），串行队列只管顺序、
+  // 管不了这次删除有没有发生。不清屏是对的，但不出声就是一次没被告知的删除失败（复审 A-C-1）。
+  const state = fullHost({ settings: KEYED, ai: AI3, kugou: beyondKugou, removeFail: 'Busy' });
+  await state.ready();
+  await state.commands['ai.reset']({});
+  await drainMicrotasks();
+  assert.equal(state.ui.count, 0, '界面照旧清空：失败补一声，不把清空改成不生效');
+  assert.deepEqual(state.ioRemoves, [CACHE_KEY]);
+  assert.deepEqual(
+    state.toasts.filter((t) => t[0] === 'warning').map((t) => t[1]),
+    ['磁盘上那份名单没删掉，重启后还会回来，稍后再点一次清空。'],
+  );
+});
+
+test('a cache write the host refuses is announced without wrecking the successful round', async () => {
+  // 与上一条同一条判据的另一端：这一份没存下，用户此刻看不见，重启才发现是空的。
+  const state = fullHost({ settings: KEYED, ai: AI3, kugou: beyondKugou, writeFail: 'Busy' });
+  await state.ready();
+  await drainMicrotasks();
+  assert.equal(state.ui.phase, 'ready', '一次写不成不该把成功的一轮改成失败');
+  assert.equal(state.ui.errorText, '');
+  assert.ok(
+    state.toasts.some((t) => t[0] === 'warning' && t[1].indexOf('这一份没存进磁盘') >= 0),
+    '存没存上这件事必须出声',
+  );
+});
+
+test('the clear button takes the disk copy with it', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
+    kugou: beyondKugou,
+  });
+  await state.ready();
+  await state.commands['ai.reset']({});
+  assert.equal(state.ui.count, 0);
+  assert.deepEqual(state.ioRemoves, [CACHE_KEY]);
+  // 写在前、删在后：宿主按发出顺序落定，所以清完不会被迟到的那一轮复活。
+  const order = state.ioLog.filter(
+    (line) => /^(write|remove):/.test(line) && line.endsWith(CACHE_KEY),
+  );
+  assert.deepEqual(order, ['write:' + CACHE_KEY, 'remove:' + CACHE_KEY]);
+});
+
+test('a refused storage write costs the restart, not this generation', async () => {
+  // 宿主在备份快照期对一切存储操作回 `Busy`（EchoPluginIo.cpp:116-117）。
+  const state = fullHost({
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
+    kugou: beyondKugou,
+    writeFail: 'Busy',
+  });
+  await state.ready();
+  assert.equal(state.ui.phase, 'ready');
+  assert.equal(state.ui.count, 2);
+  assert.equal(state.ui.errorText, '');
+  assert.equal(
+    state.toasts.some((t) => t[0] === 'success' && t[1] === '已为您新推荐 2 首歌曲'),
+    true,
+  );
+});
+
+test('a failed cache read leaves the boot path alone', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"]}'),
+    readFail: 'IO',
+  });
+  await activate(state.ctx);
+  // 读设置与读缓存走的是同一个 `readValue`，全挂的时候页面照常装载成未生成态，不弹错误横幅。
+  assert.equal(state.ui.phase, 'idle');
+  assert.equal(state.ui.hasKey, false);
+});
+
+test('restoreCache refuses to swap out a list that is already on screen', async () => {
+  const state = fullHost({ settings: KEYED, cache: CACHE_BOX });
+  const controller = createController(state.ctx);
+  controller.activate();
+  assert.equal(await controller.restoreCache(), true);
+  const first = state.ui.generation;
+  assert.equal(state.ui.count, 2);
+  assert.equal(await controller.restoreCache(), false, '屏上已有名单时回填必须让路');
+  assert.equal(state.ui.generation, first, '让路就不许换 token，否则页面白重投一次模型');
+});
+
+test('the utf8 ruler counts what the host measures', () => {
+  assert.equal(utf8Length(''), 0);
+  assert.equal(utf8Length('abc'), 3);
+  assert.equal(utf8Length('café'), 5, '拉丁扩展按 2 字节计');
+  assert.equal(utf8Length('粤语'), 6, '中文按 3 字节算，按字符算会把体积低估到三分之一');
+  assert.equal(utf8Length('😀'), 4, '代理对是一个字符四个字节');
+  assert.equal(utf8Length('\ud800'), 4, '孤立代理顶格按 4 计 —— 预算只许高估不许低估');
+});
+
+test('the storage helpers swallow every failure the host can hand back', async () => {
+  // 三条路各自吞错（读→当没缓存、写→下次再写、删→重启后可能复活），装载与生成都不许被
+  // 一次 `Busy` 或 IO 抖动带下水。这里钉函数自己的契约，不靠 entry.ts 外层那圈 catch。
+  const state = fullHost({ settings: KEYED, readFail: 'IO', writeFail: 'Busy', removeFail: 'IO' });
+  assert.equal(await readCache(state.ctx), null);
+  await writeCache(state.ctx, { v: 1, rows: [] });
+  await clearCache(state.ctx);
+  assert.equal(
+    state.ioWrites.filter((entry) => entry.key === CACHE_KEY).length,
+    1,
+    '写过一次才算吞错',
+  );
+  assert.deepEqual(state.ioRemoves, [CACHE_KEY]);
+  // `buildCacheBox` 判「没东西可存」时交回 null，那一次写根本不该发出去 ——
+  // 否则失败的一轮会把磁盘上的好名单覆盖成空表。
+  const quiet = fullHost({ settings: KEYED });
+  await writeCache(quiet.ctx, null);
+  assert.deepEqual(quiet.ioWrites, []);
+});
+
+test('an oversized cache box loses tail rows instead of giving up the whole list', () => {
+  const rows = Array.from({ length: 100 }, (unused, i) => ({
+    hash: String(i + 1).padEnd(32, '0'),
+    title: '中文歌名'.repeat(4),
+    artist: 'Beyond',
+    artistRefs: [],
+    cover: 'x'.repeat(20000),
+    artistCover: 'y'.repeat(20000),
+    albumId: '',
+    songId: String(600000000 + i),
+    durationMs: 200000,
+    language: '粤语',
+  }));
+  const box = buildCacheBox({ prompt: '来点粤语摇滚', plan: CACHE_BOX.plan, candidates: rows });
+  const kept = box.rows;
+  assert.ok(kept.length < 100, '这份载荷必须真的超预算，否则这条用例什么都没钉');
+  assert.ok(kept.length > 1, '超预算是裁到能用，不是整包放弃');
+  assert.equal(
+    kept[0].hash,
+    String(1).padEnd(32, '0'),
+    '丢的是尾行：尾行是打散后的低位序，最不该占预算',
+  );
+  // 768 KiB 是 cache.ts 里 CACHE_BYTES 的口径（宿主对序列化值 > 1 MiB 直接 InvalidArgument）。
+  assert.ok(utf8Length(JSON.stringify(box)) <= 768 * 1024);
+});
+
+test('a cache box with nothing usable left in it is not written at all', () => {
+  assert.equal(buildCacheBox({ prompt: '', plan: CACHE_BOX.plan, candidates: [] }), null);
+  assert.equal(
+    buildCacheBox({
+      prompt: '',
+      plan: CACHE_BOX.plan,
+      candidates: [{ hash: 'zzzz', title: '脏行' }],
+    }),
+    null,
+  );
+});
+
+test('a box that cannot fit even one row is not written at all', () => {
+  // `artistRefs` 只裁每条的字段宽、不裁条数（cache.ts:100-106），所以一个畸形行就能自己撑破预算：
+  // 尾丢循环退到 1 行仍超 → 整包不写。这条守卫此前零覆盖（复审 D-I2 实测：短路成永不 return null
+  // 也全绿），而 README 局限 4 已经拿「一份都装不下就不写」给用户做过解释。
+  const bloated = {
+    ...CACHE_BOX.rows[0],
+    artistRefs: Array.from({ length: 20000 }, (unused, i) => ({
+      name: '歌手'.repeat(10) + i,
+      id: '',
+    })),
+  };
+  const box = buildCacheBox({
+    prompt: '来点粤语摇滚',
+    plan: CACHE_BOX.plan,
+    candidates: [bloated],
+  });
+  assert.equal(box, null, '装不下就整包不写，别把必然被判 InvalidArgument 的巨包递给宿主');
 });
 
 test('a song-only plan titles the queue from the prompt', async () => {
@@ -3965,8 +4606,13 @@ test('playAll writes the plugin queue from the first track', async () => {
     0,
     '起播成功不再弹 toast（用户 2026-12-24 第二项）：宿主起播自己会报，插件重复飘一条',
   );
-  // 状态行是这句话现在的唯一读者，「刚播过什么」的留痕不许一起删掉。
-  assert.match(state.ui.statusText, /已播放整单/);
+  // 用户 2026-12-25 裁定「不再写顶部，由宿主报」：起播回执既不弹 toast 也不覆盖副标题 ——
+  // 这一行从生成那一刻起只说「屏上这一份是什么」，播到哪儿是宿主的活。
+  assert.equal(
+    state.ui.statusText,
+    '为您推荐「来点粤语摇滚」2首。',
+    '起播不许改写顶部那行（原先那句「已播放整单」已退役）',
+  );
 });
 
 test('playOne starts at the requested row and refuses an out-of-range one', async () => {
@@ -3978,7 +4624,10 @@ test('playOne starts at the requested row and refuses an out-of-range one', asyn
   await state.ready();
   await state.commands['ai.playOne']({ index: 1 });
   assert.equal(state.calls[0].start, 1);
-  assert.match(state.ui.statusText, /开始播/);
+  // 副标题不因「从中间某首开始」而改写（用户 2026-12-25 把顶部固定成两态）。原先这里是
+  // 唯一写「从「X」开始播」的地方，删掉写入后那次 publish 仍保留 —— 靠 queueLive 证明这一帧确实发了。
+  assert.equal(state.ui.queueLive, true, '起播那一帧还得发，行内插下一首要读它');
+  assert.equal(state.ui.statusText, '为您推荐「来点粤语摇滚」2首。');
   // 越界不再夹到 0：夹了就把「播这一首」变成「播第一首」，正是自家 ai.queue.insert
   // 那句注释批评的事。页面完全不读命令返回值，所以拒绝必须同时落一条 toast。
   const calls = state.calls.length;
@@ -4077,6 +4726,8 @@ test('ai.queue.insert appends when our queue is live', async () => {
   await readyWithRandom(state);
   await state.commands['ai.playOne']({ index: 0 });
   state.appendCalls.length = 0;
+  // 清掉生成回执那条（R62）：下面数的是「插入成功有没有再吭一声」，与生成本身无关。
+  state.toasts.length = 0;
   const got = await state.commands['ai.queue.insert']({ index: 2, placement: 'next' });
   assert.equal(got.ok, true);
   assert.equal(state.appendCalls.length, 1);
@@ -4247,7 +4898,7 @@ test('a late append reply across an epoch bump writes no page state', async () =
 
 test('a late play reply across a reset writes no page state', async () => {
   // F-1：play() 在 await enqueue 之前取号、之后判代。清空（reset 会 epoch += 1）落在 replace
-  // 往返期间时，迟到的成功回包既不许抬 queueLive、不许刷「已播放整单」、不许补 toast。
+  // 往返期间时，迟到的成功回包既不许抬 queueLive、不许往顶部那行落字、不许补 toast。
   const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, replaceHold: true });
   await state.ready();
   const inFlight = state.commands['ai.playAll']({});
@@ -4266,7 +4917,7 @@ test('a late play reply across a reset writes no page state', async () => {
   );
   assert.equal(state.ui.phase, 'idle', '迟到的成功回包不许把 idle 打成 ready');
   assert.deepEqual(state.ui.rows, [], '清屏之后不许再落回上一批行');
-  assert.equal(state.ui.statusText, '', '「已播放整单（N 首）」不许写进已清空的页面');
+  assert.equal(state.ui.statusText, '', '被作废那一轮不许往已清空的页面写顶部那行');
   assert.equal(state.ui.errorText, '', '守卫排在 result.ok 之前，被拒的那轮也不该打成错误横幅');
   assert.equal(state.ui.queueLive, false, '上一轮的 replace 无权宣告队列活着');
   assert.equal(state.toasts.length, toastCount, '被作废那轮连一声都不许发');
@@ -4292,9 +4943,13 @@ test('a late play reply across a rejected replace stays silent too', async () =>
 
 test('the replace hold fixture still lands when nothing resets it', async () => {
   // 正向对照（与上面那条共用夹具）：证明 replaceHold 不是恒真闸门——不点清空时同一挂起照常落地，
-  // queueLive 抬起、状态文案照旧（成功不再弹 toast），命令回 { ok: true, error: '', code: '' }。
+  // queueLive 抬起、顶部那行一字不动（成功既不弹 toast 也不改写副标题），命令回 { ok: true, error: '', code: '' }。
   const state = fullHost({ settings: KEYED3, ai: AI3, kugou: beyond3, replaceHold: true });
   await state.ready();
+  const line = state.ui.statusText;
+  assert.match(line, /3首。$/, '前置条件：ready 那一步已经把这一份的行写上了');
+  // 生成回执（R62）先清掉：这条钉的是「播放落地」那一跳不许发声，与生成无关。
+  state.toasts.length = 0;
   const inFlight = state.commands['ai.playAll']({});
   await drainMicrotasks();
   assert.equal(state.heldReplaces.length, 1, '前置条件：回包停在未决态');
@@ -4304,7 +4959,7 @@ test('the replace hold fixture still lands when nothing resets it', async () => 
   assert.deepEqual(got, { ok: true, error: '', code: '' });
   assert.equal(state.ui.queueLive, true, 'replace 落地成功就把队列认下来');
   assert.equal(state.ui.phase, 'ready');
-  assert.match(state.ui.statusText, /已播放整单（3 首）/);
+  assert.equal(state.ui.statusText, line, '播放落地不再改写顶部那行（用户 2026-12-25 固定成两态）');
   assert.deepEqual(state.toasts, [], '正常一轮也只写状态行，成功不弹 toast');
 });
 
@@ -4487,7 +5142,7 @@ test('generation only moves when the song list actually changes', async () => {
   assert.equal(state.ui.generation, seen);
 });
 
-test('a round that yields songs bumps the generation, and so does the round that clears it', async () => {
+test('a round that yields songs bumps the generation, and so does the clear button', async () => {
   // bump 的口径是列表内容变了；清空也算变，否则 QML 的生成号闸门会留住旧行。
   const state = fullHost({
     settings: KEYED,
@@ -4502,6 +5157,12 @@ test('a round that yields songs bumps the generation, and so does the round that
   const twice = state.ui.generation;
   state.ctx.net.request = () => failOp('Connection refused', 'Network');
   await state.commands['ai.generate']({ prompt: '又点了一次' });
+  // 没落地就不算换单（R62）：号不 bump、行也不动 —— 旧形态这两条恰好相反，改回来靠这条钉住。
+  assert.equal(state.ui.generation, twice);
+  assert.equal(state.ui.count, 2);
+  assert.deepEqual(state.ui.rows.map((row) => row.title).sort(), ['光辉岁月', '海阔天空']);
+  // 「清空」才是换单的另一半：它必须 bump，否则页面按 rowsToken 相等跳过重投，旧行留在屏上。
+  await state.commands['ai.reset']({});
   assert.equal(state.ui.generation > twice, true);
   assert.equal(state.ui.count, 0);
   assert.deepEqual(state.ui.rows, []);
@@ -4580,22 +5241,24 @@ function hangingNet(state, results) {
 const PLAN_BEYOND = '{"artists":["Beyond"],"lang":"粤语"}';
 
 test(
-  'the clearing publish already carries a new generation so the page can drop old rows',
+  'the landing publish carries a new generation and the round keeps the old rows until then',
   { timeout: 5000 },
   async () => {
     const state = fullHost({ settings: KEYED, ai: aiResponse(PLAN_BEYOND), kugou: beyondKugou });
     await state.ready();
     const g1 = state.ui.generation;
     assert.equal(state.ui.count, 2);
-    const hang = hangingNet(state, [undefined]);
+    const hang = hangingNet(state, [aiResponse(PLAN_BEYOND)]);
     const second = state.commands['ai.generate']({ prompt: '再来一次' });
-    // 请求还挂着，屏上那两行已经是过期数据：清屏的那次 publish 就得带着新号，
-    // 否则页面按 rowsToken 相等提前跳过重投，旧行留在屏上。
-    assert.equal(state.ui.generation, g1 + 1);
-    assert.equal(state.ui.count, 0);
-    assert.deepEqual(state.ui.rows, []);
+    // R62 之后请求在途不再是「先清屏」：那一代的数据还在屏上，`generation` 自然也不许动 ——
+    // 动了页面就按新 rowsToken 重投一张空表，把「上一份还在」变成肉眼可见的丢失。
+    assert.equal(state.ui.generation, g1);
+    assert.equal(state.ui.count, 2);
     hang.release();
     await second;
+    // 真正换单的那一次 publish 必须带着新号，否则页面按 rowsToken 相等提前跳过重投。
+    assert.equal(state.ui.generation, g1 + 1);
+    assert.equal(state.ui.count, 2);
   },
 );
 
@@ -4654,6 +5317,49 @@ test(
   },
 );
 
+test('the busy line shown while a round is in flight is the one the README promises', async () => {
+  // R63 裁定 1：生成中顶部那行保留忙态语，不提前刷成「为您推荐…」（旧份数会误导）。
+  // 复审 D-I3 实测：把 `statusText = BUSY_TEXT` 那行改成空串，此前 275 条全绿 —— 该文案零钉。
+  const state = fullHost({ settings: KEYED, ai: AI3, kugou: () => ({ __hold: true }) });
+  await activate(state.ctx);
+  const pending = state.commands['ai.generate']({ prompt: '来点粤语摇滚' });
+  await drainMicrotasks();
+  assert.equal(state.ui.phase, 'thinking');
+  assert.equal(state.ui.statusText, 'AI 正在理解要求并搜歌…');
+  assert.equal(state.ui.count, 0);
+  await releaseHeldKugou(state);
+  await pending;
+});
+
+test('an AI-side failure still tells the user the old batch is on screen', async () => {
+  // 「（上一份 N 首还在）」这条尾巴此前只手工加在「没搜到歌」那两支上，AI 网络错与 45 秒超时那一支
+  // 漏了（复审 B-C1 / D-I4），而 fail() 还把顶部那行清成空串，页面就掉回固定问候语（复审 B-I3）。
+  const box = { settings: KEYED, ai: AI3, kugou: beyondKugou };
+  const state = fullHost(box);
+  await state.ready();
+  const before = state.ui.statusText;
+  box.netFail = 'socket closed';
+  await state.commands['ai.generate']({ prompt: '换点别的听' });
+  assert.equal(state.ui.phase, 'error');
+  assert.match(state.ui.errorText, /上一份 2 首还在/, '最高频的那类失败也得说旧名单还在');
+  assert.equal(state.ui.statusText, before, '顶部那行说的还是屏上这一份，不是问候语');
+  assert.equal(state.ui.count, 2, '旧名单没被一次失败的请求顶掉（R62 裁定①）');
+});
+
+test('the clipped subject never splits an emoji in half', async () => {
+  // 16 字那把尺子按码点量：按 UTF-16 码元 `slice(0, 16)` 会从代理对中间劈开，副标题末尾留一个
+  // 孤立高代理，QML 渲染成豆腐块或吞掉后一个字（复审 B-M1）。
+  const state = fullHost({ settings: KEYED, ai: AI3, kugou: beyondKugou });
+  await state.ready({ prompt: 'a'.repeat(15) + '😀' + 'b' });
+  assert.equal(
+    state.ui.statusText,
+    '为您推荐「' + 'a'.repeat(15) + '😀」2首。',
+    '第 16 个码点整个留下，尾巴那个 b 裁掉',
+  );
+  const loneHighSurrogate = /[\ud800-\udbff](?![\udc00-\udfff])/;
+  assert.equal(loneHighSurrogate.test(state.ui.statusText), false, '载荷里不许有孤立代理');
+});
+
 test('a song-only plan never renders an empty bracket pair in the status line', async () => {
   const state = fullHost({
     settings: KEYED,
@@ -4678,8 +5384,10 @@ test('a song-only plan never renders an empty bracket pair in the status line', 
   });
   await state.ready({ prompt: '放一下海阔天空' });
   assert.equal(state.ui.count, 1);
-  assert.equal(state.ui.statusText.indexOf('「」'), -1);
-  assert.match(state.ui.statusText, /放一下海阔天空/);
+  // 逐字钉而不是 `indexOf('「」') === -1`：这条路的 prompt 恒非空，`picksSubject` 拿得到主语，
+  // 空括号检查在这里永远为真（2026-12-25 复审 D-C2 实测：把 `picksLine` 改成永远带引号也不红）。
+  // 真正钉住「无主语不带引号」的是缓存侧那两条（`:4077` 一带），这里钉的是「只点名歌时主语用原话」。
+  assert.equal(state.ui.statusText, '为您推荐「放一下海阔天空」1首。');
 });
 
 test('a song-only plan that finds nothing never renders an empty bracket pair either', async () => {
@@ -4690,6 +5398,9 @@ test('a song-only plan that finds nothing never renders an empty bracket pair ei
   });
   await state.ready({ prompt: '放一下查无此歌' });
   assert.equal(state.ui.phase, 'error');
+  // 当前不可达的回归护栏（复审 D-M1）：`planHead` 在 artists 为空时退到 prompt 片段（entry.ts:186-190），
+  // 而这里的 prompt 非空，所以「失败文案里冒出空括号」这条路走不到。留着是因为它守的是**另一个**构造器
+  // （planHead 而非 picksLine）：将来谁给失败文案加带引号的片段，这条就会活过来。别把它当成 picksLine 的闸。
   assert.equal(state.ui.errorText.indexOf('「」'), -1);
   assert.match(state.ui.errorText, /没搜到歌/);
 });
@@ -4938,7 +5649,9 @@ test(
   },
 );
 
-test('the prompt fallback in the status line is capped so a long ask stays readable', async () => {
+test('the status line clips a long ask so the header stays one line', async () => {
+  // 副标题的主语就是用户那句原话（2026-12-25 固定），裁到 16 字这条尺子从旧的「prompt 退路」
+  // 变成了正文口径。断正反两面：前 16 字必须在，第 17 字不许漏出来。
   const prompt = '想在深夜加班的时候听一点温柔的粤语老歌，越老越好';
   const state = fullHost({
     settings: KEYED,
@@ -4966,35 +5679,18 @@ test('the prompt fallback in the status line is capped so a long ask stays reada
   assert.equal(state.ui.statusText.indexOf(prompt.slice(0, 17)), -1);
 });
 
-test('the status line names at most three artists from the plan', async () => {
+test('the failure line names at most three artists from the plan', async () => {
+  // 2026-12-25 副标题固定成「为您推荐「提示词」N首。」之后，`planHead` 只剩失败文案这一个读者 ——
+  // 点三位歌手这条上限跟着挪到 errorText 上（原先它钉在 statusText，因为那句成功文案以 planHead 开头）。
   const state = fullHost({
     settings: KEYED,
     ai: aiResponse('{"artists":["Beyond","达明一派","林忆莲","陈百强"],"lang":""}'),
-    kugou: (method, args) => {
-      if (method === 'search' && args.kind === 'artist') {
-        return { page: { items: [{ id: '7', name: args.keyword }] } };
-      }
-      if (method === 'artistSongs') {
-        return {
-          items: [
-            {
-              id: 'm1',
-              hash: hex32('a1'),
-              title: '海阔天空',
-              artists: [{ name: 'Beyond' }],
-              duration_ms: 326000,
-              cover_url: 'https://c/1',
-            },
-          ],
-        };
-      }
-      return { items: [] };
-    },
+    kugou: () => ({ items: [] }),
   });
   await state.ready({ prompt: '老歌' });
-  assert.equal(state.ui.count > 0, true);
-  assert.match(state.ui.statusText, /Beyond \/ 达明一派 \/ 林忆莲/);
-  assert.equal(state.ui.statusText.indexOf('陈百强'), -1);
+  assert.equal(state.ui.phase, 'error', '前置条件：一位歌手都没搜到，才会走点名那句失败文案');
+  assert.match(state.ui.errorText, /Beyond \/ 达明一派 \/ 林忆莲/);
+  assert.equal(state.ui.errorText.indexOf('陈百强'), -1);
 });
 
 test('rawInputProblem only judges fields the caller actually submitted', () => {
@@ -5911,6 +6607,9 @@ async function readyHost(extra) {
   // 一次往返、一页就停，但读完仍会补一帧 publish —— 不排干它，「这条命令不许重投载荷」那类
   // 前后比对会被这帧无关的刷新打成红。fixture 该是静的。
   await new Promise((resolve) => setTimeout(resolve, 0));
+  // 生成回执那条 success toast（R62）属于「ready 这一跳」，不属于交出去的这个静宿主：
+  // 下面成片的「这条命令不许发声」比对要的是静默基线，留着它每条都得改成 filter。
+  state.toasts.length = 0;
   // 桩是在**每次调用时**读 `conf` 的，而这些旗要卡在 ready 之后那一趟往返上。`conf` 是本函数自己
   // `Object.assign` 新建的对象（不是用例传进来的 `extra`），所以把它挂在 state 上递出去 —— 直接改
   // `extra` 不生效（第一版就是这么写完发现 failAdd 举不起来旗的）。

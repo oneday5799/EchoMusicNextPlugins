@@ -14,6 +14,7 @@ import {
   type AiSettings,
 } from './config.ts';
 import { AiError, requestPlan, type AiPlan } from './ai.ts';
+import { buildCacheBox, clearCache, readCache, writeCache } from './cache.ts';
 import {
   canOpenComments,
   isDetailRoute,
@@ -93,6 +94,12 @@ export interface Controller {
     args: Record<string, JsonValue>,
   ): Promise<JsonValue | void> | JsonValue | void;
   reset(): void;
+  /**
+   * 把上一份生成结果从磁盘读回来铺在屏上（R62）。`activate` 已经自己跑过一次，这个方法存在
+   * 只为测试与排障钩子能拿到那句结论；返回「有没有真的铺出一张表」。
+   * 只恢复名单，不碰宿主播放队列 —— 静默改写用户的 temp 队列比少一个队列严重得多。
+   */
+  restoreCache(): Promise<boolean>;
   /**
    * 把升级前遗留的旧队列载荷换成带歌曲号的（R57）。`activate` 已经自己跑过一次，
    * 这个方法存在只为测试与排障钩子能拿到那句结论；重复调用拿同一次结果，不会二次重投。
@@ -183,6 +190,15 @@ export function createController(ctx: EchoPluginContext): Controller {
   };
 
   /**
+   * 失败文案的尾巴。请求前不再清屏之后，「没搜到歌」旁边可能还留着上一批 —— 不说这一句，
+   * 用户看到错误横幅就会以为整页空了，然后去做他没打算做的动作（去翻设置、重开软件）。
+   * 由 `fail()` 自己拼，不在调用点手工加：R62 裁定①要的是**任何**一条失败路径都说明旧名单还在，
+   * 手工拼接必然漏（旧实现只给了「没搜到歌」两支，漏了最高频的 AI 网络错与 45 秒超时那一支）。
+   */
+  const keepHint = (): string =>
+    candidates.length ? '（上一份 ' + candidates.length + ' 首还在）' : '';
+
+  /**
    * 收藏投影（`{id, on, shown}`）。**刻意不并进 `rows`**：那 13 个键是宿主 `SongRow` 认的列，
    * 多一键就要动 `publicRow` 的门与整条投影口径；而行内那颗要的是「同一批行的另一条事实」，
    * 它随收藏索引逐页填充而变，变化频率与换单无关。页面把这份列表折成 `resourceId → 标记` 的
@@ -257,17 +273,46 @@ export function createController(ctx: EchoPluginContext): Controller {
     if (!ctx.ui.setState(payload)) console.warn('ai-picks: ui.setState 被拒绝，界面可能未更新');
   };
 
-  const say = (text: string): void => {
-    statusText = text;
+  /**
+   * 顶部那一行的主语（用户 2026-12-25 把副标题固定成「为您推荐「提示词」N首。」）。
+   * 优先用户原话、裁到 16 字（与 `planHead` 的 prompt 片段同一把尺子，页头副标题只有一行）；
+   * 原话是空的退化到 AI 挑的第一位歌手，两者都拿不出就不带引号 —— 宁可少个定语，
+   * 也不能渲染出「为您推荐「」12首。」那种空壳。
+   */
+  const picksSubject = (box: AiPlan, prompt: string): string => {
+    const raw = (prompt || '').trim() || (box && box.artists ? box.artists[0] || '' : '');
+    // 按码点切，不按 UTF-16 码元：`slice(0, 16)` 会从代理对中间劈开，副标题末尾留一个孤立高代理，
+    // QML 那边渲染成豆腐块或吞掉后一个字。
+    return Array.from(raw.trim()).slice(0, 16).join('');
+  };
+
+  const picksLine = (subject: string, count: number): string =>
+    (subject ? '为您推荐「' + subject + '」' : '为您推荐 ') + count + '首。';
+
+  /**
+   * 失败落点：切 phase、写错误、并把顶部那一行**留给屏上这一份**。
+   * `statusText` 不再清成空串 —— R62 让失败时旧名单留在屏上，R63 又把页面的第三态兜底删了
+   * （副标题是 `errorText` → `statusText` → 固定问候语，见 `PicksPage.qml`），清空就等于错误横幅
+   * 复位之后，满屏行上面写着「今天想听什么类型的歌曲呢？」。屏上没有名单时这一行算不出来，
+   * 那时留空落到问候语才是对的（`tracks.length` 与 `candidates.length` 同批写、恒等）。
+   */
+  const fail = (message: string): void => {
+    phase = PHASES.error;
+    errorText = message + keepHint();
+    statusText = tracks.length ? picksLine(picksSubject(plan, lastPrompt), tracks.length) : '';
+    errorSeq += 1;
     publish();
   };
 
-  const fail = (message: string): void => {
-    phase = PHASES.error;
-    errorText = message;
-    statusText = '';
-    errorSeq += 1;
-    publish();
+  /**
+   * 磁盘副本没落成的那一声。宿主在备份快照期对读写删一律同步判 `Busy`（`EchoPluginIo.cpp:116-117`），
+   * 而落盘本身是 fire-and-forget（一次生成/清空不该被快照窗口挡住），于是「界面此刻的样子」与
+   * 「重启后的样子」会相反：清空没删掉、这一份没存下。这属于对用户说了不算的事，必须说出来；
+   * 宿主对同文案有合并（`ToastService.cpp:60-79`），连点不刷屏。不做重试与墓碑 —— 见 README 局限 4。
+   */
+  const cacheWarn = (line: string): void => {
+    if (disposed) return;
+    ctx.toast.warning(line);
   };
 
   const generate = async (args: Record<string, JsonValue>): Promise<void> => {
@@ -289,10 +334,10 @@ export function createController(ctx: EchoPluginContext): Controller {
     // 本轮的世代号：reset 会把它作废，晚到的回包就不许再写状态。
     const run = epoch + 1;
     epoch = run;
-    lastPrompt = prompt;
-    // 新一轮一开口就丢掉上一批：这样请求失败时界面只剩错误横幅，不会出现「写着失败、点播放却推旧队列」。
-    // 空列表不 bump —— 空 prompt / 无 key 那两条提前 return 不该产生无意义的换号。
-    if (candidates.length) setList([]);
+    // 上一批留着不动（R62，用户裁定「落地成功才顶掉旧列表」）：这一轮请求失败时界面上仍有歌可播，
+    // 而不是像旧形态那样一开口就把数据扔掉、只剩一条错误横幅。
+    // `lastPrompt` 与下面的 `plan` 因此都必须延到成功那一支才写 —— 提前写会让队列标题
+    // （`queueTitleFor`）用「这一轮没成形的计划」去命名屏上那一份旧名单，那才是真撒谎。
     phase = PHASES.thinking;
     errorText = '';
     statusText = BUSY_TEXT;
@@ -300,11 +345,10 @@ export function createController(ctx: EchoPluginContext): Controller {
     try {
       const next = await requestPlan(ctx, settings, prompt);
       if (run !== epoch) return;
-      plan = next;
       const resolved = await resolvePlanCandidates(ctx, next, { size: settings.size });
       if (run !== epoch) return;
-      setList(resolved.candidates);
-      if (!tracks.length) {
+      if (!resolved.candidates.length) {
+        // 空结果不改写 `plan` / `candidates`：`fail()` 那句「上一份还在」靠的就是它们没被动过。
         if (resolved.requested > 0 && resolved.succeeded === 0) {
           fail('酷狗本地接口没回应，确认它已经启动后再试。');
           return;
@@ -312,17 +356,38 @@ export function createController(ctx: EchoPluginContext): Controller {
         fail(planHead(next, prompt) + '没搜到歌，让要求更具体一点。');
         return;
       }
+      // 计划与名单同批落地：从这一行起，屏上的行、状态行前缀、队列标题说的是同一份东西。
+      plan = next;
+      lastPrompt = prompt;
+      setList(resolved.candidates);
+      if (!tracks.length) {
+        // 到这一步候选非空，`toQueueTrack` 与它逐行同长，理论上到不了；留着是因为它是
+        // 播放链的唯一闸（空 `tracks` 时 `play()` 会拒绝），不许被静默跳过。
+        fail(planHead(next, prompt) + '没搜到歌，让要求更具体一点。');
+        return;
+      }
       phase = PHASES.ready;
       // 并发命令（保存设置校验失败、播放被宿主拒）可能在本轮在途时写过 errorText，
       // 成功落地时统一抹掉，否则列表正常却长期挂着错误横幅。
       errorText = '';
-      statusText =
-        planHead(next, prompt) +
-        '找到 ' +
-        tracks.length +
-        ' 首' +
-        (next.lang ? ' · ' + next.lang : '');
+      statusText = picksLine(picksSubject(next, prompt), tracks.length);
       publish();
+      // 一句回执（用户 2026-12-24 要求）：新名单落地必须说清「新推荐了几首」，
+      // 因为这一帧之前屏上一直是上一份，用户分不清哪一份是这一轮出来的。
+      ctx.toast.success('已为您新推荐 ' + tracks.length + ' 首歌曲');
+      // 落盘不 await：一次成功的生成不该被 `Busy`（宿主备份快照期）拖住。写不成的代价只是「下次
+      // 重启恢复不了这一份」——这件事用户在这一刻看不见，所以补一声，而不是只留一行日志。
+      // `buildCacheBox` 回 null 是「没有一行干净的可存」，那不是失败，不该对用户说话。
+      const box = buildCacheBox({
+        prompt: prompt,
+        plan: next,
+        candidates: candidates,
+        savedAt: Date.now(),
+      });
+      if (box)
+        void writeCache(ctx, box).then((stored) => {
+          if (!stored) cacheWarn('这一份没存进磁盘，重启后恢复不了它。');
+        });
       // 心形得有账本才敢画：单子一成就把「我喜欢的音乐」读回来（整表上限与宿主同一条 50 页 × 300）。
       // 不 await —— 一次生成不该被收藏表的往返挡住。`publish` 挂两处：`onPage` 让在途命中的行逐页亮
       // 起来（几千首收藏不是一次性出现），读完再补一帧把「读到底」这批未命中的行也画成空心 ——
@@ -376,9 +441,9 @@ export function createController(ctx: EchoPluginContext): Controller {
     }
     const result = await enqueue(ctx, tracks, queueTitleFor(plan, lastPrompt), index);
     // 世代守卫必须在 await 之后、任何写状态之前：reset()（epoch += 1）与 generate()（epoch = run）
-    // 都会 bump epoch，被作废那一轮从此只回值、不发声 —— 不 fail、不 say、不 ctx.toast、
+    // 都会 bump epoch，被作废那一轮从此只回值、不发声 —— 不 fail、不写顶部那行、不 ctx.toast、
     // 也不许把 queueLive 重新抬成 true。页面不读命令返回值，静默是对的：用户已经点了清空，
-    // 此时任何提示都是把死轮回魂，而一次「已播放整单」的刷写会把已回 idle 的页面谎报成有队列。
+    // 此时任何提示都是把死轮回魂，而一次状态刷写会把已回 idle 的页面谎报成有队列。
     // 一句实话：宿主的 temp 队列仍会被那次迟到的 replace 改写，本守卫保的是页面状态与标志
     // 不撒谎，不是把写入撤回 —— 撤回需要一条新命令，不在本轮。
     if (run !== epoch) {
@@ -395,12 +460,10 @@ export function createController(ctx: EchoPluginContext): Controller {
     // 缺陷就是我们自己造的那条死局。补到了号的行不盯 —— 那些慢与卡与本插件无关。
     const atRisk = shouldWatch(picked);
     if (atRisk) watchdog.watch(atRisk);
-    const text =
-      index === 0
-        ? '已播放整单（' + tracks.length + ' 首）'
-        : '从「' + (picked ? picked.title : '') + '」开始播';
-    // 成功只落状态行，不弹 toast（用户 2026-12-24 第二项）：宿主起播自己会报，插件再飘一条是重复。
-    say(text);
+    // 起播回执不再写顶部那一行（用户 2026-12-25 把副标题固定成两态）：宿主自己会报在播哪首，
+    // 而插件这一行从此只说「屏上这一份是什么」。这里仍然发一帧 —— `queueLive` 刚抬成 true，
+    // 删掉这次 publish 会让「行内插下一首」那条回落慢一帧（载荷里的标志位是页面与命令共读的）。
+    publish();
     return { ok: true, error: '', code: '' };
   };
 
@@ -682,8 +745,9 @@ export function createController(ctx: EchoPluginContext): Controller {
         // errorText（保留 errorSeq 的世代语义），不切 phase、不清 statusText。真实触发者不是编程
         // 错误：viewProblem 要求 query 是字符串（view.ts:89），而 QML 的空字段序列化过来常是 null
         // —— 下面 ai.config.save 那条「非字符串（null / 缺省）视为没提供」的判定就是为它加的。
-        // Task 6 把搜索框接上后，清空输入框这个最日常的动作就会把一份健康的单子打成错误页，
-        // 并抹掉「找到 N 首 · 粤语」，一直挂到下次生成或重置。
+        // R63 把副标题固定成两态之后，这条被拒的抱怨会占住页头那一行，而列表侧没有任何入口能复位它：
+        // 用户把搜索框改对、再点一次排序，视图照常落地成功，横幅还挂着上一句「搜索词不合法」。
+        // 所以成功那一支负责把它抹掉，判据见下面 `staleViewError`。
         // 视图键依旧零改动 —— 早返回，mergeView 不可达。
         const problem = viewProblem(args || {});
         if (problem) {
@@ -693,15 +757,20 @@ export function createController(ctx: EchoPluginContext): Controller {
           return { ok: false, error: problem };
         }
         const next = mergeView(view, args || {});
+        // 只复位「视图层自己写的那条抱怨」。判据是 phase：`fail()` 写错误时一定同时把 phase 切成
+        // error，所以「phase 不是 error 而 errorText 非空」这一组合只有上面那条拒绝造得出来 ——
+        // 生成失败、起播被拒、保存被拒那种真失败不会被一次点表头抹掉。
+        const staleViewError = phase !== PHASES.error && Boolean(errorText);
+        if (staleViewError) errorText = '';
         // 合出来与现值逐键相同就是空转（重复点同一表头、`{}`、只改了会被 cut 吃掉的空白）：
         // 这时候 publish() 发的是同一份载荷，白跑一次整包 setState，所以直接回成功而不重发。
-        if (
+        // 但上面刚抹过一条错误就不算空转 —— 载荷变了，不重发会让横幅留在屏上与状态不符。
+        const noop =
           next.tab === view.tab &&
           next.sortField === view.sortField &&
           next.sortDirection === view.sortDirection &&
-          next.query === view.query
-        )
-          return { ok: true, error: '' };
+          next.query === view.query;
+        if (noop && !staleViewError) return { ok: true, error: '' };
         view = next;
         publish();
         return { ok: true, error: '' };
@@ -779,7 +848,45 @@ export function createController(ctx: EchoPluginContext): Controller {
       statusText = '';
       errorText = '';
       phase = PHASES.idle;
+      // 「清空」= 磁盘副本一起抹掉（用户明确要求的两个清除点之一）。与生成那轮的落盘同序发出：
+      // 宿主把每条**已入队**的存储操作排进同一个 worker 线程的队列（`EchoPluginIo.cpp:142-158`），
+      // 所以写在前、删在后一定按发出顺序落定，不会出现「清完又被迟到的旧名单复活」。
+      // 串行只管顺序、不管删除有没有发生：备份快照期宿主在入队**之前**就同步判 `Busy`
+      // （`EchoPluginIo.cpp:116-117`，`shutdown` 那句「serial barrier follows every queued database
+      // write」（:200）说的不是这条）。所以这一支失败必须出声 —— 不出声就是一次没被告知的删除失败。
+      void clearCache(ctx).then((gone) => {
+        if (!gone) cacheWarn('磁盘上那份名单没删掉，重启后还会回来，稍后再点一次清空。');
+      });
       publish();
+    },
+    async restoreCache(): Promise<boolean> {
+      // 取号在 await 之前：读盘期间用户可能已经点了生成，或按了清空 —— 两者都 bump epoch。
+      const run = epoch;
+      const cached = await readCache(ctx);
+      if (!cached) return false;
+      // 三道让路闸，缺一道都会让「回填」顶掉一件正在进行或已经成立的事：
+      // `run !== epoch` 挡本方法在途期间的换代（生成、清空）；`busy` 挡**先开始生成、后排到这次
+      // 回填**那种次序 —— 那时 epoch 已经等于 run，只有忙态看得出，不挡就会把「AI 正在理解要求并
+      // 搜歌…」刷成一份压根没落地的 ready；`candidates.length` 挡屏上已有名单。
+      if (run !== epoch || busy || candidates.length) return false;
+      plan = cached.plan;
+      lastPrompt = cached.prompt;
+      // 份数受当前设置约束：这份缓存可能是上一次用更大的「每次推荐 N 首」跑出来的，原样铺回去会让
+      // 用户以为设置没生效（接着点生成只拿得到 size 首，前后对不上）。磁盘那份不动，调大设置后
+      // 下次启动仍能拿回全份。
+      setList(cached.rows.slice(0, settings.size));
+      phase = PHASES.ready;
+      errorText = '';
+      // 与新生成那一支逐字同形（用户 2026-12-25 选定「完全统一」）：顶部那行不再区分重启恢复与当场生成，
+      // 分辨这件事交给落地那句回执 toast。
+      statusText = picksLine(picksSubject(cached.plan, cached.prompt), tracks.length);
+      publish();
+      // 心形得有账本才敢画，与生成成功那段同一条路：不 await，读失败留给下次点心形重试。
+      if (favorites.status !== 'ready')
+        loadFavorites(ctx, favorites, publish)
+          .then(publish)
+          .catch((error) => console.warn('ai-picks: 收藏索引没读成', error));
+      return true;
     },
     repairStoredQueue(): Promise<QueueRepairReport> {
       if (!repairing) {
@@ -815,4 +922,14 @@ export async function activate(ctx: EchoPluginContext): Promise<void> {
     .repairStoredQueue()
     .catch((error) => console.warn('ai-picks: 旧队列修复没走完', error));
   controller.applySettings(await loadSettings(ctx));
+  // 上一份名单的回填（R62）：排在设置之后（那一帧要带着正确的 hasKey / size 出去），但**不挂在
+  // activate 的 promise 上**。宿主对生命周期 promise 只给 5 秒（`PluginRuntimeActivation.cpp:20-34`，
+  // 超时是 "Plugin lifecycle Promise timed out (5 s)" 并把该插件 retire 成 Failed，不是只丢这次回填），
+  // 而每条 KV 读都要建目录、开库、抢 marker、建表、两次跨线程回话（`EchoPluginIo.cpp:53-94`）——
+  // 冷盘或杀软占住 `values.sqlite` 时，第二条串在第一条后面的读会把装载推过那条线，代价从
+  // 「少一份回填」升级成「整页打不开」。回填落地时自己 publish 一帧，晚到只是晚到。
+  // 可见代价：装载那一瞬可能先是空态，名单随后补上一帧（`generation` 已换号，页面会重投模型）。
+  void controller
+    .restoreCache()
+    .catch((error) => console.warn('ai-picks: 上次的歌单没回填成', error));
 }

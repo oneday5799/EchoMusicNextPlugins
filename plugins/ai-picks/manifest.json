@@ -4,7 +4,7 @@
   "id": "ai-picks",
   "name": "AI 推歌",
   "version": "1.0.0",
-  "description": "说一句话描述想听什么，AI 负责挑歌手、搜歌、去重打散成一队连播。队列只写临时播放队列，收藏写进「我喜欢的音乐」，不建新歌单。自备 API Key。",
+  "description": "今天想听什么心情的歌呢？一句话描述，AI帮你推荐哦~",
   "author": "Oneday5799",
   "license": "MIT",
   "icon": "icon.svg",

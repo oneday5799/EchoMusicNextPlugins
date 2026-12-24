@@ -540,17 +540,17 @@ EchoPluginPage {
                 typeLabel: "AI"
                 heading: "AI 推歌"
                 subtitle: {
-                    // 一律重读活动态：root.s 那种缓存别名会把刷新吃掉。
+                    // 一律现读活动态：本页那些由 syncState() 拷出来的镜像只在换 rowsToken 时才重投，
+                    // 这一行要的是此刻这两个字段的原值，读镜像会跟着那次取舍一起被吞掉一帧。
                     const state = root.plugin.ui.state;
-                    if (!state)
-                        return "说一句想听什么，比如「加班时提神的美式老摇滚」。";
-                    if (state.errorText)
+                    if (state && state.errorText)
                         return String(state.errorText);
-                    if (state.statusText)
+                    // 装配层只在「屏上有这一份」时写这一行（「为您推荐「…」N首。」），生成中写那句
+                    // 忙态语，失败时它仍说屏上留着的那一份（entry.ts 的 fail 不清它）；于是落到下面
+                    // 那句问候语的只剩「真的没有名单」这一种，页面不再自拼第三种说法。
+                    if (state && state.statusText)
                         return String(state.statusText);
-                    return root.hasRows
-                        ? "想从中间某首开始就点它，想全听就按头部的播放整单。"
-                        : "说一句想听什么，比如「加班时提神的美式老摇滚」。";
+                    return "今天想听什么类型的歌曲呢？AI帮你推荐哦~";
                 }
                 playable: root.hasRows && !root.thinking
                 resourceActive: root.pageActive
