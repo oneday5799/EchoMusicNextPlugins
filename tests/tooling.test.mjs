@@ -110,15 +110,72 @@ test('manifest compatibility, source-only index and comparator intersections', a
   await assert.rejects(validateManifest(manifest), /contained relative path/);
 });
 
-test('liquid glass requires the first material-capable host and only theme access', async (t) => {
+test('manifest changelog is bounded and preserved in packages', async (t) => {
+  const { source, output } = await author(t);
+  const manifestFile = path.join(source, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
+  await validateManifest({ ...manifest, changelog: '1.0.0\n- 首次发布' });
+  await validateManifest({ ...manifest, changelog: '🎵'.repeat(4096) });
+  for (const changelog of ['x'.repeat(8191) + '🎵', '🎵'.repeat(4097)])
+    await assert.rejects(
+      validateManifest({ ...manifest, changelog }),
+      /changelog exceeds 8192 UTF-16/,
+    );
+  await assert.rejects(validateManifest({ ...manifest, changelog: '   ' }), /Invalid manifest/);
+  await assert.rejects(
+    validateManifest({ ...manifest, changelog: 'x'.repeat(8193) }),
+    /Invalid manifest/,
+  );
+  await writeFile(manifestFile, JSON.stringify({ ...manifest, changelog: '1.0.0\n- 首次发布' }));
+  const built = await buildPluginArchive(source, output);
+  assert.equal((await validatePackage(built.file)).changelog, '1.0.0\n- 首次发布');
+});
+
+test('liquid glass requires host theme controls and only theme access', async (t) => {
   const output = await mkdtemp(path.join(os.tmpdir(), 'echo-glass-'));
   t.after(() => rm(output, { recursive: true, force: true }));
   const { file } = await buildPluginArchive(path.join(root, 'plugins/liquid-glass'), output);
   const manifest = await validatePackage(file);
-  assert.equal(rangeContains(manifest.requires.hostVersion, '0.1.14'), false);
-  assert.equal(rangeContains(manifest.requires.hostVersion, '0.1.15'), true);
-  assert.ok(manifest.requires.features.includes('appearance.liquidGlass'));
+  assert.equal(rangeContains(manifest.requires.hostVersion, '0.1.16'), false);
+  assert.equal(rangeContains(manifest.requires.hostVersion, '0.1.17'), true);
+  for (const feature of [
+    'appearance.liquidGlass',
+    'appearance.themeControls',
+    'appearance.settingsInheritance',
+  ])
+    assert.ok(manifest.requires.features.includes(feature));
   assert.deepEqual(manifest.capabilities, ['theme']);
+});
+
+test('dynamic themes use standard controls without inheriting a background', async (t) => {
+  const output = await mkdtemp(path.join(os.tmpdir(), 'echo-dynamic-'));
+  t.after(() => rm(output, { recursive: true, force: true }));
+  const { file } = await buildPluginArchive(path.join(root, 'plugins/dynamic-themes'), output);
+  const manifest = await validatePackage(file);
+  assert.equal(rangeContains(manifest.requires.hostVersion, '0.1.16'), false);
+  assert.equal(rangeContains(manifest.requires.hostVersion, '0.1.17'), true);
+  assert.ok(manifest.requires.features.includes('appearance.themeControls'));
+  assert.ok(!manifest.requires.features.includes('appearance.settingsInheritance'));
+  assert.deepEqual(manifest.capabilities, ['theme']);
+  const extracted = path.join(output, 'extracted');
+  await unpackPluginArchive(file, extracted);
+  const { activate } = await import(pathToFileURL(path.join(extracted, manifest.entry)).href);
+  const shades = {};
+  activate({
+    theme: {
+      registerTheme({ id, defaults }) {
+        shades[id] = defaults.backgroundShade;
+        return true;
+      },
+    },
+  });
+  assert.deepEqual(shades, {
+    autumn: 0,
+    prism: 0,
+    'golden-ribbon': 0,
+    willow: 30,
+    'ferris-wheel': 30,
+  });
 });
 
 test('ECHO_MINIFY shrinks the entry while keeping the exported activate surface', async (t) => {

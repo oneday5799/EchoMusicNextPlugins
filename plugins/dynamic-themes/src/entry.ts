@@ -81,7 +81,16 @@ export function activate(ctx: EchoPluginContext) {
         dark: variant(true),
         backgroundComponent: theme.component,
         settingsComponent: 'Settings.qml',
-        defaults: { enabled: true, speed: 1 },
+        settingsOrder: 'pluginFirst',
+        settingsSections: [
+          'colorMode',
+          'accent',
+          'panelOpacity',
+          'transparency',
+          'windowFrost',
+          'floatingFrost',
+        ],
+        defaults: { enabled: true, speed: 1, backgroundShade: theme.dark ? 0 : 30 },
         validate: (values) =>
           typeof values.enabled === 'boolean' &&
           typeof values.speed === 'number' &&

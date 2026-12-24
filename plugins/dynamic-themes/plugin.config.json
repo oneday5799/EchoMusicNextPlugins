@@ -15,11 +15,7 @@
     "shaders"
   ],
   "shaders": [
-    {
-      "source": "shaders/prism.frag",
-      "output": "shaders/prism.frag.qsb",
-      "target": "quick"
-    },
+    { "source": "shaders/prism.frag", "output": "shaders/prism.frag.qsb", "target": "quick" },
     {
       "source": "shaders/golden-ribbon.frag",
       "output": "shaders/golden-ribbon.frag.qsb",
