@@ -1,4 +1,1 @@
-{
-  "entry": "src/entry.ts",
-  "assets": []
-}
+{ "entry": "src/entry.ts", "assets": [] }

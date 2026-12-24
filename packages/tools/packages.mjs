@@ -32,6 +32,9 @@ export async function validateManifest(manifest, contract) {
   contract ??= await loadContract();
   if (!validateSchema(manifest))
     throw new Error(`Invalid manifest: ${JSON.stringify(validateSchema.errors)}`);
+  // JSON Schema counts Unicode code points. QString and JS length count UTF-16 units.
+  if (manifest.changelog?.length > 8192)
+    throw new Error('Invalid manifest: changelog exceeds 8192 UTF-16 code units');
   if (
     !/^[a-z][a-z0-9.-]{1,127}$/.test(manifest.id) ||
     manifest.id.endsWith('.') ||
@@ -255,12 +258,21 @@ export async function buildPackage(source, outputRoot, { version } = {}) {
   if (
     !config ||
     Object.keys(config).some(
-      (key) => !['entry', 'assets', 'shaders', 'modules', 'pendingRequirements'].includes(key),
+      (key) =>
+        ![
+          'entry',
+          'assets',
+          'shaders',
+          'modules',
+          'pendingRequirements',
+          'pendingChangelog',
+        ].includes(key),
     ) ||
     !Array.isArray(config.assets)
   )
     throw new Error('plugin.config.json requires entry, assets and optional shaders/modules');
   // The public manifest must keep matching the downloadable version until publication.
+  if (Object.hasOwn(config, 'pendingChangelog')) authored.changelog = config.pendingChangelog;
   if (Object.hasOwn(config, 'pendingRequirements')) {
     const next = config.pendingRequirements;
     if (

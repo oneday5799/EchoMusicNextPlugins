@@ -255,6 +255,8 @@
     "ui.transactions",
     "ui.styles",
     "appearance.themes",
+    "appearance.themeControls",
+    "appearance.settingsInheritance",
     "appearance.liquidGlass",
     "appearance.snapshot",
     "appearance.fonts",
@@ -292,7 +294,7 @@
     "sharing.operations",
     "text.segmentation"
   ],
-  "hostVersion": "0.1.16",
+  "hostVersion": "0.1.17",
   "module": "echo:plugin-sdk",
   "packageFormat": "echomod",
   "platform": "macos",

@@ -74,7 +74,18 @@ echo-plugin index-entry dist/my-plugin-1.0.0.echomod \
 
 在 `main` 手动运行 `Plugin SDK and packages`，`publish` 控制是否执行发布，`plugin_versions` 为明确的插件与版本映射（例如 `{"folia-lyrics-skin":"1.0.5"}`，版本由维护者选择）。关闭 `publish` 或从其它分支触发时仅构建检查。
 
-三个平台检查全部通过后，发布器从同一提交与完整三端着色器缓存构建选定包。每个插件版本使用独立标签 `<pluginId>-v<version>`，例如：
+默认只为 `plugin_versions` 中的插件构建指定版本。构建范围由插件配置决定。
+
+| 选择                                           | 构建与检查                                                 |
+| ---------------------------------------------- | ---------------------------------------------------------- |
+| 液态玻璃、WebDAV 备份                          | Linux 构建，无需 Qt                                        |
+| 动态主题、频谱可视化                           | Linux 使用与 SDK 匹配的 Qt 编译并验证通用 QSB              |
+| `nativeShaderPlugins` 中的插件（目前为 Folia） | Windows、macOS、Linux 分别生成原生着色器，合并后在三端验证 |
+| 勾选 `full_check` 或版本映射为 `{}`            | 三端检查全部官方插件，运行完整测试及线上官方包校验         |
+
+例如填写 `{"dynamic-themes":"1.0.3","liquid-glass":"1.0.1"}` 时，只需在 Linux 安装一次 Qt。Qt SDK 和原生着色器工具分别缓存。全量检查不会扩大实际发布范围。调整 SDK、打包工具或工作流时建议运行全量检查。只想验证时关闭 `publish`。
+
+只读构建任务会核对选定插件的旧包和清单，验证新包，将 Linux 候选包和验证记录上传为 `verified-release`。发布任务通过独立的任务输出核对记录摘要，校验提交、版本映射、文件集合与每个包的 SHA-256，直接上传已验证的文件。每个插件版本使用独立标签 `<pluginId>-v<version>`，例如：
 
 ```text
 https://github.com/hoowhoami/echomusicnextplugins/releases/download/folia-lyrics-skin-v1.0.5/folia-lyrics-skin-1.0.5.echomod
@@ -95,6 +106,14 @@ https://github.com/hoowhoami/echomusicnextplugins/releases/download/folia-lyrics
 `plugin_versions` 默认 `{}`，表示仅迁移当前分支仍跟踪的 `artifacts/*.echomod`，不重建已发布包、不改版本号。发布器将全部历史版本包的原始字节上传到对应 Release；核对当前作者清单与旧包一致，并在全部附件公开可下载后，切换当前清单、以普通提交移除这些受跟踪文件。`.gitignore` 排除后续成品包。没有旧包时，空映射重跑不产生变更。
 
 迁移提交执行前，旧清单与 Git 包继续提供下载，避免切换期间断链。迁移脚本只做普通提交，不自动重写 Git 历史，因此不会立即缩小已有完整克隆的 `.git`。单独清理旧包历史时，须另行明确授权、保留完整 Git 备份，确认 Release 附件及当前清单可用后再过滤 `artifacts/`；重写后协作者应重新克隆或按维护者提供的新提交重新同步，避免把旧历史推回。新版本可在迁移同批明确指定，仍遵循同版本字节不可变规则。第三方作者继续支持 HTTPS 地址或原有相对路径，协议不变。
+
+## 更新公告与更新日志
+
+已发布的官方插件在 `plugin.config.json` 的 `pendingChangelog` 中填写新版更新日志，保留当前线上版本的清单。开发构建和发布候选会将这段文字写入包内的 `changelog`。CI 验证新包后会同步更新公开清单并移除 `pendingChangelog`。
+
+作者可在 `manifest.json` 的当前版本写可选 `changelog` 字符串（非空，最多 8192 个 UTF-16 代码单元），用于说明本版本的更新内容。内容按纯文本保留换行，不解析 Markdown 或 HTML；字段描述清单所在版本，不单独保存跨版本历史，需要时由作者在文本中列出多个版本条目。 例如，🎵 占两个代码单元。
+
+`echo-plugin build` 和 `publish-manifest` 会从实际包提取并保留包内清单的 `changelog`。应用市场在更新前通过版本号链接展示目标版本的更新公告，更新后已安装插件列表通过版本号链接展示当前安装包的更新日志；没有填写更新内容时链接仍可点击，弹层显示空状态。旧宿主会忽略不认识的字段，但包含该字段的包仍需通过宿主清单校验。
 
 ## 支持平台
 
