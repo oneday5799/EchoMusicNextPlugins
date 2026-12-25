@@ -25,9 +25,9 @@
 
 宿主「设置 → 插件」的管理面板里装：宿主内置的默认官方源指向上游 `hoowhoami/EchoMusicNextPlugins`（宿主源码里写死的常量，不是本 fork），本插件登记在 fork 这边，所以要先**把 `oneday5799/EchoMusicNextPlugins` 添加为自定义源**再安装。`echo-plugins.json` 已登记 `ai-picks`（`repo` 指向 oneday5799/EchoMusicNextPlugins，`path` 为 `plugins/ai-picks`），安装时先取作者 manifest，再按 manifest 里的 Release 地址下载 `.echomod`（版本、包地址与 SHA-256 都从 `distribution` 读，见仓库 README）。
 
-1.0.0 已于 2026-12-25 发布：`manifest.json` 的 `distribution.artifact` 指向 Release `ai-picks-v1.0.0` 的附件，`distribution.sha256` 与实际包逐字节核对一致（`9f5ea843…c5e13e`，45280 B）。**`main` 上那份才是安装源读的**，所以要确认 `main` 已有 `plugins/ai-picks/manifest.json` 与 `echo-plugins.json` 的登记，否则线上按 HEAD 解析清单会 404。
+1.0.1 已于 2026-12-25 发布：`manifest.json` 的 `distribution.artifact` 指向 Release `ai-picks-v1.0.1` 的附件，`distribution.sha256` 与实际包逐字节核对一致（`a6f00dd8…05d4e4`，46041 B）。上一版 `ai-picks-v1.0.0`（`9f5ea843…c5e13e`，45280 B）的 Release 按规矩保留不删。**`main` 上那份才是安装源读的**，所以要确认 `main` 已有 `plugins/ai-picks/manifest.json` 与 `echo-plugins.json` 的登记，否则线上按 HEAD 解析清单会 404。
 
-test 上现在是 **1.0.1（开发中，未发布）**，内容有三件：「查看评论」那条分流修好——`available()` 的返回值按序列读（见局限 24 末），不再用 `Array.isArray` 当闸；装载期自愈读回队列时改用同一套序列读法，并且**某一页读不到就这一次整个不修**（旧写法会把读回的那半截当成整条队列重投，等于删掉没读回来的行；见局限 22）；注册段抛错时不再在 `ACTIVATED` 里留下半成品 controller（此前同一上下文此后每次装载都会早退复用那份没注册上的状态机，页面再也出不来）。生成成功那一段落盘时改用本轮局部的候选，与同一行的 `plan` 对称。按 AGENTS.md 的口径，未发布的版本**不写 `distribution`** —— Release URL 与哈希要等发布时 `echo-plugin publish-manifest` 从实际包提取，手填就是让安装方去下一个还不存在的附件。本地自测直接构建后装载：
+1.0.1 相对 1.0.0 有四件：「查看评论」那条分流修好——`available()` 的返回值按序列读（见局限 24 末），不再用 `Array.isArray` 当闸；装载期自愈读回队列时改用同一套序列读法，并且**某一页读不到就这一次整个不修**（旧写法会把读回的那半截当成整条队列重投，等于删掉没读回来的行；见局限 22）；注册段抛错时不再在 `ACTIVATED` 里留下半成品 controller（此前同一上下文此后每次装载都会早退复用那份没注册上的状态机，页面再也出不来）；入队行的 id 优先取十进制歌曲号，宿主「最近」不再同一首歌留两行（见局限 28）。生成成功那一段落盘时改用本轮局部的候选，与同一行的 `plan` 对称。清单里那份 `distribution` 是发布时由 `echo-plugin publish-manifest` 从**实际包**提取的，不是手填；用例 `manifest pins the plan-bound values exactly` 反过来钉住 URL 沿用 `<id>-v<version>` 命名、哈希是 64 位小写十六进制、且本地有包时逐字节一致（包不进版本库，缺包即跳过）。本地自测直接构建后装载：
 
 ```sh
 npx echo-plugin build plugins/ai-picks --out dist

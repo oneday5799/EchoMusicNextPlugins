@@ -36,5 +36,9 @@
   },
   "capabilities": ["kugouApi", "navigation", "unrestrictedNetwork"],
   "contexts": ["main"],
-  "tags": ["AI", "歌单", "playlist"]
+  "tags": ["AI", "歌单", "playlist"],
+  "distribution": {
+    "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/ai-picks-v1.0.1/ai-picks-1.0.1.echomod",
+    "sha256": "a6f00dd86c976c28cbd882ed2e086378c0f7e277292a3036969d2c973005d4e4"
+  }
 }
