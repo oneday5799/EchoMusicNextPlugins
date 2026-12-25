@@ -78,7 +78,9 @@ export function canOpenComments(item: Candidate): boolean {
  * `:512-517` 的 `artist_refs` + `toULongLong` 数字闸），意图见 `SongDetailContext.cpp:656` 那句注释
  * 「Author and album IDs come from metadata, never from name guesses」。
  * 调用方必须先用 `canOpenComments` 判过，这里假定 `songId` 可用；`fullRoute` 是
- * `available().includes('song-comments')` 的结果，正门与侧门只差路由名与 `type` 两键，其余载荷同形。
+ * `commentsRouteReady()` 的结果（`entry.ts`：把 `ctx.ui.navigation.available()` 当序列逐格比名字，
+ * 不能用 `Array.isArray` / `includes`，理由见 README 局限 24 末），正门与侧门只差路由名与 `type`
+ * 两键，其余载荷同形。
  *
  * hash 这里**原样转发**（不折大小写）：宿主一路不折叠（`SongDetailContext.cpp:128` 直接取 query，
  * `SocialClient.cpp:76-77` 原样发请求）。正门那条也不会被大小写卡住 —— 头部取在播曲目事实靠的是

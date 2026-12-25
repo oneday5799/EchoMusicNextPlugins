@@ -2,7 +2,7 @@
 
 - 日期：2026-11-06
 - 宿主版本：`0.1.0-dev build=20261105T221716Z-9dd960da6b46-dirty`（Qt 6.12.0 / MSVC x86_64 / Windows）
-- 受影响插件：`local-music 1.0.0`（本人开发，仓库 `hyhoowhoami/EchoMusicNextPlugins`）；问题 H3 同样影响 `webdav-music` 与 `spectrum-visualizer`
+- 受影响插件：`local-music 1.0.0`（本人开发，仓库 `hoowhoami/EchoMusicNextPlugins`）；问题 H3 同样影响 `webdav-music` 与 `spectrum-visualizer`
 - 排查方式：插件内临时诊断快照持久化到插件私有 KV（`plugins/.data/local-music/values.sqlite`）、QML 侧指纹 toast、宿主日志与 KV 数据库直接比对
 - 结论状态：插件侧已全部兜底修复并验证通过（设置页、曲库热启动、重启持久化均正常）；宿主侧仍有值得根修的两个缺陷，见 H1、H2
 
@@ -12,17 +12,17 @@
 
 排查「点击添加文件夹后设置页显示 0 个文件夹、能扫描到歌曲、重启后全部消失」这一现象过程中，确认了三个宿主侧行为缺陷与一个插件生态约定问题：
 
-| 编号 | 问题                                                                                      | 严重度                                           | 状态                                                      |
-| ---- | ----------------------------------------------------------------------------------------- | ------------------------------------------------ | --------------------------------------------------------- |
-| H1   | io 服务跨 FFI 交付的 JSON 数组丢失 `Array` 原型（JS 与 QML 双方向）                       | **高（数据类 API 全面受影响）**                  | 插件侧已兜底，建议宿主根修                                |
-| H2   | 插件激活期 `io.readValue` / 授权账本首次读取存在“瞬态为空”窗口                            | 中                                               | 插件侧已自愈，建议宿主根修                                |
-| H3   | QML `plugin.executeCommand` 按命令名全局路由，跨插件同名命令互相抢答且**无任何告警**      | 高（静默数据错接）                               | 插件改名回避，建议宿主加冲突检测                          |
-| H4   | 队列曲目 `cover` 超过 16384 字符时整体拒收，错误信息不指明字段                            | 中                                               | 插件侧已钳制，建议宿主改进                                |
-| H5   | 队列入库重写 `sourceId`（追加 `<插件id>/` 前缀）后 resolver match 静默失配，无任何告警    | 中                                               | 插件侧已兼容，建议宿主统一约定                            |
-| H6   | 插件队列曲目缺 `songId` 时，解析成功的播放地址被 stableKey 守卫静默丢弃 → 无限转圈        | **高（起播链路，且完全无日志）**                 | 插件侧已补发，建议宿主根修                                |
-| H7   | 插件路由白名单缺 `song-comments`，评论页只能从 `song-detail` 侧门进，侧门页面少一整块内容 | **中（侧门开出来是另一套页面，插件侧补不回来）** | **上游已修**（#94 · `35d285bb`），插件已改正门 + 侧门兜底 |
-| H8   | 宿主歌曲行的收藏动作没有可见性旋钮，插件也没有按行的收藏写口                              | 低（能绕，只能表达成「点不动」）                 | 插件侧已复刻链路，建议宿主给旋钮                          |
-| H9   | 插件播过的歌在「播放历史 › 最近」与云端记录成对出现，且删一次只掉一边                     | 中（看着像数据错了，能绕）                       | **上游已修**（#93 · `35d285bb`），插件绕法暂留兼容旧构建  |
+| 编号 | 问题                                                                                      | 严重度                                            | 状态                                                               |
+| ---- | ----------------------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------ |
+| H1   | io 服务跨 FFI 交付的 JSON 数组丢失 `Array` 原型（JS 与 QML 双方向）                       | 中（**运行时方向已根修**，余 QML 方向未单独复核） | **宿主已修**（`0eb1e4f4`，2026-11-06），本仓库 2026-12-25 真机复核 |
+| H2   | 插件激活期 `io.readValue` / 授权账本首次读取存在“瞬态为空”窗口                            | 中                                                | 插件侧已自愈，建议宿主根修                                         |
+| H3   | QML `plugin.executeCommand` 按命令名全局路由，跨插件同名命令互相抢答且**无任何告警**      | 高（静默数据错接）                                | 插件改名回避，建议宿主加冲突检测                                   |
+| H4   | 队列曲目 `cover` 超过 16384 字符时整体拒收，错误信息不指明字段                            | 中                                                | 插件侧已钳制，建议宿主改进                                         |
+| H5   | 队列入库重写 `sourceId`（追加 `<插件id>/` 前缀）后 resolver match 静默失配，无任何告警    | 中                                                | 插件侧已兼容，建议宿主统一约定                                     |
+| H6   | 插件队列曲目缺 `songId` 时，解析成功的播放地址被 stableKey 守卫静默丢弃 → 无限转圈        | **高（起播链路，且完全无日志）**                  | 插件侧已补发，建议宿主根修                                         |
+| H7   | 插件路由白名单缺 `song-comments`，评论页只能从 `song-detail` 侧门进，侧门页面少一整块内容 | **中（侧门开出来是另一套页面，插件侧补不回来）**  | **上游已修**（#94 · `35d285bb`），插件已改正门 + 侧门兜底          |
+| H8   | 宿主歌曲行的收藏动作没有可见性旋钮，插件也没有按行的收藏写口                              | 低（能绕，只能表达成「点不动」）                  | 插件侧已复刻链路，建议宿主给旋钮                                   |
+| H9   | 插件播过的歌在「播放历史 › 最近」与云端记录成对出现，且删一次只掉一边                     | 中（看着像数据错了，能绕）                        | **上游已修**（#93 · `35d285bb`），插件绕法暂留兼容旧构建           |
 
 > H1–H5 与 E1 来自 2026-11-06 的 local-music 排查。**H6 是 2026-12-24 由 `ai-picks` 真机验收新增**，
 > 与前面几条不同源（起播身份键，不是数据形状），只在同一份登记里顺延编号。
@@ -40,7 +40,13 @@
 > 宿主 `CHANGELOG.md` 的 `[0.1.17] - 2026-12-25` 里对应两条：「新增 —— 插件可直接打开歌曲评论页，使用与主界面相同的评论筛选和歌曲操作」、
 > 「修复 —— 部分插件播放的歌曲在『最近播放』中重复显示、移除一次仍有残留的问题」。
 > **注意 `35d285bb` 落在 0.1.17 版本号之内**：光看版本号判断不出手上的构建含不含这次修复，插件必须现问
-> `ctx.ui.navigation.available()`，不能按版本号分支（见 H7「上游修复」小节）。H1–H6、H8 与 E1 状态不变。
+> `ctx.ui.navigation.available()`，不能按版本号分支（见 H7「上游修复」小节）。
+>
+> **H1–H6、H8 与 E1 的状态各自以本文件对应小节首行的取证日期为准**，本文不保证跨日期复测。
+> 2026-12-25 只对 H1 做了回访：它的**运行时方向已被宿主根修**（宿主提交 `0eb1e4f4`
+> `fix(plugins): repair script values and scoped command handling`，落在登记同一天的 2026-11-06，
+> 即本文取证构建 `20261105T221716Z` **之后**），本仓库当日的真机重启恢复验证通过 —— 详见 H1 末的
+> 「2026-12-25 复核」。H2–H6、H8 与 E1 本轮**没有复测**，此前那句「状态不变」是沿用而非实测，特此更正。
 
 ---
 
@@ -112,6 +118,40 @@ QML 方向：注册一个返回 `{ folders: [...] }` 的命令，在 QML 页 `pl
 ### 插件侧临时规避（已上线）
 
 `plugins/local-music/src/codec.ts` 的 `coerceJsonArray()`：真数组 → `Symbol.iterator` 可迭代 → 数值 `length`+循环索引 → 连续 `"0..n-1"` 数字键 → 空数组，四级还原；插件所有 io 读消费点（settings、library cache meta/chunks、cover index）与 QML 侧 `asArray()`（`Settings.qml`/`BrowserPage.qml`）均已接入。宿主根修后此兜底无害。
+
+### 2026-12-25 复核：运行时方向已由宿主根修
+
+上面全部取证来自 **2026-11-06**、宿主构建 `20261105T221716Z-9dd960da6b46-dirty`（11-05 构建）。
+宿主在**登记当天**的提交 `0eb1e4f4 fix(plugins): repair script values and scoped command handling` 里
+把运行时方向根修了，本仓库此前没回头改状态：
+
+- 转换点：`EchoPluginOperation.cpp` 的 `scriptResult()` 在结果是容器时走
+  `EchoPluginScriptValue_p.h` 的 `nativeValue()`，对 `QVariantList` / `QStringList` 逐格
+  `engine.newArray(...)` 递归构造原生数组（该处注释原话：Qt 的 QVariant 序列包装
+  "serialize as JSON arrays but fail Array.isArray"）。
+- 契约已写进文档：`docs/plugin-sdk.md:25`（"Command callbacks and operation results arrive as native
+  JavaScript values, so JSON containers have working `Array.isArray` / `map` / `filter` behaviour"）。
+- 回归用例就在宿主测试里，且形状正是本文那条复现：`tests/qt/plugins/PluginRuntimeJson.cpp` 的
+  `readValueRestoresNestedPluginSettingsArrays` 断言 `QTest::verify(result["folders"].isArray())`，
+  另一条用例还要求原型恰为 `Array.prototype`。
+
+本仓库侧的独立复核（真机，构建 `C:\Users\Oneday\AppData\Local\Programs\EchoMusicNext\bin\echomusicnext.exe`，
+2026-12-25）：`ai-picks` 的重启恢复链只有一个入口 —— `readCache` → `normalizeCache` → `asArray(raw.rows)`，
+而 `asArray` 写死 `Array.isArray(value) ? value : []`。把名单存进宿主私有 KV 后**重启宿主**再开侧栏
+「AI 推歌」，30 行逐行恢复、副标题与首两行标题与 KV 里那份完全一致，即 `Array.isArray(raw.rows)` 在当前宿主为真。
+
+**仍然成立的两件事，别跟着一起关掉**：
+
+1. **QML 方向未单独复核**（本文 :60 那条 `plugin.executeCommand` 回包进 QML 的现象）。按
+   `plugin-sdk.md:25` 的「命令回调参数」措辞应当同批修掉了，但本轮没有做 QML 侧直测。
+2. **`ui.state` 的数组键仍是序列对象**，因为它不在这条修复承诺的面内（`ctx.ui.state` 是属性写入、
+   不经 operation 边界）。同族的还有 `ctx.playlist.snapshot`（`Q_PROPERTY(QVariantList)`）与
+   `ctx.playlist.tracks()`（`Q_INVOKABLE QVariantList`，`EchoPluginPlaylist.h:15/:19`）——
+   直接返回序列的 SDK 面与本文 H1 是两类问题：H1 修的是 operation 边界，这类面本来就不该指望原生数组。
+   真机 2026-12-25 对 `ctx.ui.navigation.available()`（`Q_INVOKABLE QStringList`）的读数：
+   `Array.isArray` 假、`constructor.name === "Array"`、`length` 23、下标与 `indexOf` 都可读。
+   插件侧对策见 `plugins/ai-picks/README.md` 局限 20 / 局限 24 与 `queue.ts` 的 `readQueueRows` 头注：
+   只用 `length` + 下标这两样序列对象一定有的东西，**不要押注 `Symbol.iterator`**（真机未实测过）。
 
 ---
 
@@ -351,7 +391,7 @@ C++ 侧还有第二条判据，同样只看 `type != "music"` 而不看路由名
 
 评论条目本身按代码是同一批：`startComments()`（`:583-604`）交给 `CommentsController` 的是 `(Music, <歌曲号>, 标题, mix, hash)`，两条路同形；真机日志也印证侧门那页 `comment_music_main` / `comment_music` / `comment_count` 全 Success（2026-12-25 14:33:41 与 14:50:24 两次，与宿主 `song-comments` 13:18:15 那一组同形）。**唯一还没排掉的是 hash 形状**（同日钉成用例，见下）：`comment_music` 带 `hash`（`SocialClient.cpp:76-77`）、`comment_count` 更是只按 hash 取（`:111-114`），宿主一路原样转发不折叠——`SongDetailContext.cpp:128` 直接 `q.value("hash").toString()`，`:581` 与 `:602` 把它送进请求。
 
-插件侧同一首歌因此有两种形状：源头 `toCandidate`（`kugou.ts:66`）只 trim 截断、保留酷狗的大写原形；`cache.ts:123` 的 `normalizeCandidate` 强制小写，且**写入侧**（`buildCacheBox`）就走这条闸，所以「刚生成的那一行」大写、「重启回填的那一行」小写；`toQueueTrack`（`queue.ts:143`）与 `projectRows`（`view.ts:165`）各自折过小写，只有评论载荷（`detail.ts:92`）原样转发——四处出口三种口径。宿主对大小写并非无所谓：`adoptEntryTrack` 的 `m_hash != track.hash`（`SongDetailContext.cpp:177`）是 `QString` 逐字符比较（这一条在侧门走不到，`:175` 的 `type != "music"` 先 return）。酷狗评论桶是否按大小写分家仍未证实，需要同一首歌「刚生成」与「重启回填」两种状态下各开一次评论区对照条数；`tests/ai-picks.test.mjs` 的 `the comments exit is the one place a hash reaches the host in its source case` 已经把分叉钉住（当前断 `notEqual`，任一出口统一后它会失败并逼着改成「四处同形」的不变量）。这条与白名单无关，是插件自己的账。
+插件侧同一首歌因此有两种形状：源头 `toCandidate`（`kugou.ts:66`）只 trim 截断、保留酷狗的大写原形；`cache.ts:123` 的 `normalizeCandidate` 强制小写，且**写入侧**（`buildCacheBox`）就走这条闸，所以「刚生成的那一行」大写、「重启回填的那一行」小写；`toQueueTrack`（`queue.ts:158`）与 `projectRows`（`view.ts:165`）各自折过小写，只有评论载荷（`detail.ts:92`）原样转发——四处出口三种口径。宿主对大小写并非无所谓：`adoptEntryTrack` 的 `m_hash != track.hash`（`SongDetailContext.cpp:177`）是 `QString` 逐字符比较（这一条在侧门走不到，`:175` 的 `type != "music"` 先 return）。酷狗评论桶是否按大小写分家仍未证实，需要同一首歌「刚生成」与「重启回填」两种状态下各开一次评论区对照条数；`tests/ai-picks.test.mjs` 的 `the comments exit is the one place a hash reaches the host in its source case` 已经把分叉钉住（当前断 `notEqual`，任一出口统一后它会失败并逼着改成「四处同形」的不变量）。这条与白名单无关，是插件自己的账。
 
 ### 建议修复
 

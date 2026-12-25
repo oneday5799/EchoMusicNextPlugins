@@ -19,7 +19,7 @@ export interface QueueRepairReport {
   fixed: number;
   /** 问了也没问出号、原样保留的行数。 */
   unresolved: number;
-  /** absent / empty / active / clean / unresolved / changed / blocked: …；空串 = 已重投。 */
+  /** absent / empty / active / clean / unresolved / changed / read-failed / blocked: …；空串 = 已重投。 */
   skipped: string;
   /** 宿主拒了这次重投时的原话；写成功或没写时为空。 */
   error: string;
@@ -59,6 +59,9 @@ export async function repairStoredQueue(ctx: EchoPluginContext): Promise<QueueRe
   const queue = findStoredQueue(ctx);
   if (!queue.exists) return report({ skipped: 'absent' });
   const rows = readQueueRows(ctx, queue.key);
+  // 读回半途抛错（`null`）时手里那份是**残缺**队列，而修复是整单重写 —— 照原样投回去就等于把没读
+  // 回来的行删掉。这一支连问号都不该发：问号要花一次网络，而无论问出什么都还没有一份可信的整单可写。
+  if (!rows) return report({ skipped: 'read-failed' });
   if (!rows.length) return report({ skipped: 'empty' });
   if (queue.active) return report({ checked: rows.length, skipped: 'active' });
   const hashes = hashesNeedingIds(rows);

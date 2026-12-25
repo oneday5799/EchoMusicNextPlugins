@@ -452,7 +452,11 @@ export function createController(ctx: EchoPluginContext): Controller {
       const box = buildCacheBox({
         prompt: prompt,
         plan: next,
-        candidates: candidates,
+        // 取本轮局部的 `resolved.candidates`，与上一行的 `plan: next` 对称：磁盘上那份必须与
+        // 刚落到屏上、刚起播的那一单同批。写 `candidates` 是对模块变量的隐式时序依赖（今天
+        // `setList` 到这里之间没有 await，两者同值），哪天中间插进一次 await 就会把下一轮的
+        // 候选存成这一轮的名单。
+        candidates: resolved.candidates,
         savedAt: Date.now(),
       });
       if (box)
@@ -512,9 +516,12 @@ export function createController(ctx: EchoPluginContext): Controller {
       if (filled) tracks[index] = toQueueTrack(item);
     }
     const result = await enqueue(ctx, tracks, queueTitleFor(plan, lastPrompt), index);
-    // 世代守卫必须在 await 之后、任何写状态之前：reset()（epoch += 1）与 generate()（epoch = run）
-    // 都会 bump epoch，被作废那一轮从此只回值、不发声 —— 不 fail、不写顶部那行、不 ctx.toast、
-    // 也不许把 queueLive 重新抬成 true。页面不读命令返回值，静默是对的：用户已经点了清空，
+    // 世代守卫必须在 await 之后、任何写状态之前。换代只有两处，全仓可查（本文件 `epoch` 的写点）：
+    // `reset()` 的 `epoch += 1` 与 `generate()` 的 `epoch = run`（:406）。被作废那一轮从此只回值、
+    // 不发声 —— 不 fail、不写顶部那行、不 ctx.toast、也不许把 queueLive 重新抬成 true。
+    // `restoreCache()` 与 `setList()` 都不 bump epoch：回填只在屏上没名单时进（它自己那三道让路闸），
+    // 换单是同一轮内的写入，不构成换代 —— 所以别把这两处算进守卫的对手里。
+    // 页面不读命令返回值，静默是对的：用户已经点了清空，
     // 此时任何提示都是把死轮回魂，而一次状态刷写会把已回 idle 的页面谎报成有队列。
     // 一句实话：宿主的 temp 队列仍会被那次迟到的 replace 改写，本守卫保的是页面状态与标志
     // 不撒谎，不是把写入撤回 —— 撤回需要一条新命令，不在本轮。
@@ -1025,14 +1032,21 @@ export async function activate(ctx: EchoPluginContext): Promise<void> {
     console.warn('ai-picks: 同一个上下文被重复装载，已复用现有状态机');
     return;
   }
-  const controller = createController(ctx);
-  ACTIVATED.set(ctx, controller);
-  // 先注册再回填设置；不把 controller 存成模块级单例 —— QuickJS 会缓存 ES module 的顶层状态，
+  // 不把 controller 存成模块级单例 —— QuickJS 会缓存 ES module 的顶层状态，
   // 一个裸变量会把上一世代的上下文带进下一次装载（docs/sdk.md）。上面那张表按 ctx 取、回收即删，
   // 带不过来。
+  const controller = createController(ctx);
+  // 注册段跑完才登记。反过来（先 set 再 activate）时，`controller.activate()` 一旦在
+  // `registerPage` / `registerCommand` 中途抛错，这张表里就留下一个半成品：宿主重试装载时
+  // 命中上面的早退分支直接 return，这个 ctx 此后每一次装载都「复用」那份没注册上的状态机 ——
+  // 页面永远出不来，而日志里只有早退那一句。空着这张表，下次装载才会真的重来一遍。
   controller.activate();
+  ACTIVATED.set(ctx, controller);
   // 旧队列修复（R57）：不 await，装载不该被一次网络往返挡住，何况此刻页面可能还没打开。
-  // 它自己吞掉所有失败（`repair.ts`），这里的 catch 只兜「promise 万一红了别静默」这一种。
+  // `repair.ts` 自己把该停的分支都停成了返回值（absent / empty / active / clean / read-failed /
+  // unresolved / changed / blocked），所以正常路上这条 promise 不会红；这个 catch 只兜它兜不住的
+  // 那一类 —— 宿主在 SDK 边界直接抛（`ctx.playlist.tracks` 之外的读、`ctx.io` 建操作失败）以及
+  // `lookupSongIds` 之下任何没被就地接住的异常。少了它，装载期修复失败就一行痕迹都不留。
   controller
     .repairStoredQueue()
     .catch((error) => console.warn('ai-picks: 旧队列修复没走完', error));

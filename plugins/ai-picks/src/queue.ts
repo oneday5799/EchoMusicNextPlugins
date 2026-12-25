@@ -302,23 +302,38 @@ export function findStoredQueue(ctx: EchoPluginContext): StoredQueue {
 /**
  * 读回宿主队列行。显式带 limit 且分页到底：漏了 limit 就只能拿回前 100 行，
  * 而修复是**整单重写**，读漏等于把后面的行悄悄删掉 —— 那比不修更伤。
+ *
+ * 回 `null` 说的是「没读全」而不是「读到了 0 行」：某一页抛错、或连读到 `READ_MAX` 上界都还是满片时，
+ * 前面那些行不足以代表整条队列，交给调用方就是让它拿残缺去重写。调用方（`repair.ts`）因此必须把
+ * `null` 单独一判，别当成空表。
+ *
+ * 逐页只用 `length` + 下标读，与同文件 `findStoredQueue` 对 `snapshot` 的读法保持同形：
+ * `tracks` 在 C++ 侧是 `Q_INVOKABLE QVariantList`（`EchoPluginPlaylist.h:19`），不经 operation 边界，
+ * 宿主交给插件 JS 的是序列对象。它的 `Symbol.iterator` 在真机上没实测过（见 README 局限 24 末与
+ * `docs/host-bug-report.md` H1 更正段），所以这里不押注遍历语法，只用一定在的那两样。
  */
-export function readQueueRows(ctx: EchoPluginContext, key: string): QueueTrack[] {
+export function readQueueRows(ctx: EchoPluginContext, key: string): QueueTrack[] | null {
   const out: QueueTrack[] = [];
   if (!ctx.playlist || typeof ctx.playlist.tracks !== 'function') return out;
   for (let offset = 0; offset < READ_MAX; offset += READ_PAGE) {
     let page: QueueTrack[];
     try {
       page = ctx.playlist.tracks(key, offset, READ_PAGE) || [];
+      if (!page || !page.length) return out;
+      // 取值也在闸内：宿主的 `tracks` 每次现取 model，页对象本身也可能在读的过程中坏掉。
+      for (let i = 0; i < page.length; i += 1) out.push(page[i]);
     } catch (error) {
-      console.warn('ai-picks: 读回队列失败，跳过旧载荷修复', error);
-      return out;
+      console.warn('ai-picks: 读回队列失败，放弃这次旧载荷修复', error);
+      return null;
     }
-    if (!page || !page.length) return out;
-    for (const item of page) out.push(item);
     if (page.length < READ_PAGE) return out;
   }
-  return out;
+  // 走到这里 = 连 READ_MAX/READ_PAGE 片都是满的，队列比这个上界还长。这与「某一页读抛错」是同一件事
+  // 的两面：手里那份是残缺名单，而修复是整单重写。收在这里当读全了投回去，就是替用户把
+  // 第 10001 行往后的东西删掉；而 QuickJS 里不限长度地翻宿主队列又不是选项（分页失控等于整页冻死）。
+  // 所以照旧回 `null`：本插件自己造的名单受设置条数约束，走不到这条；真走到了就是不该修。
+  console.warn('ai-picks: 宿主队列超出读回上界，放弃这次旧载荷修复', READ_MAX);
+  return null;
 }
 
 /**

@@ -3085,8 +3085,13 @@ const OLD_HOST_ROUTES = HOST_ROUTES.filter((name) => name !== 'song-comments');
  * 演宿主 `available()` 在真机上的返回形状。C++ 侧签名是 `QStringList`
  * （`EchoPluginHost.h` 的 `Q_INVOKABLE QStringList available() const`），Qt 6 交给插件 JS 的不是
  * 原生数组而是序列对象 —— 真机 2026-12-25 实测 `Array.isArray` 为假、`constructor.name` 却是
- * `"Array"`、`length` 23、下标与 `indexOf` 都可读。桩只留 `length` + 下标这两样，
+ * `"Array"`、下标与 `indexOf` 都可读。桩只留 `length` + 下标这两样，
  * 用例才不会靠 `indexOf` 或 `Array.isArray` 蒙过去。
+ *
+ * 顺手对齐一处容易读错的数字：真机那次读到的 `length` 是 **23**，而桩交的
+ * `HOST_ROUTES` 是宿主静态白名单的 **24** 条 —— 差的这一条在 `available()` 那一层，它逐条问
+ * `router.available(name)`，运行时没注册上的名字不进名单（见 `HOST_ROUTES` 头注）。
+ * 形状与本用例都跟具体缺哪条无关，用例只钉「序列读法」，不钉条目数。
  */
 function hostSequence(values) {
   const seq = { length: values.length };
@@ -3290,24 +3295,31 @@ function fullHost(script) {
       // `tracks(key, offset, limit)` 是同步方法且**默认 limit=100**、越界条件一律回空表。
       // 键逐字比对（`PlaybackQueueCatalog.cpp:35-41`），插件传短 id 时必须什么都读不到。
       // 用 getter 而不是建好就冻结：宿主每读一次都是新建的 QVariantList，代次与内容会随并发写入变。
+      // 两面都过 `hostSequence()`：C++ 侧是 `Q_PROPERTY(QVariantList)` 与 `Q_INVOKABLE QVariantList`
+      // （`EchoPluginPlaylist.h:15/:19`），不经 operation 边界，交到插件 JS 手上的是序列对象。
+      // `tracksThrowAt` 用来模拟「第一片读得、第二片读不得」——宿主对同一 key 的连续分页读没有
+      // 原子性承诺（`tracks` 每次现取 model），读不全时插件该停下而不是拿残缺整单重写。
       get snapshot() {
-        return (conf.stored || []).map((q, i) => ({
-          key: 'plugin/ai-picks/' + (q.id || 'temp'),
-          title: q.title === undefined ? 'AI · 队列' + i : q.title,
-          count: (q.rows || []).length,
-          currentIndex: q.active ? 0 : -1,
-          revision: q.revision === undefined ? String(i + 1) : q.revision,
-          active: q.active === true,
-        }));
+        return hostSequence(
+          (conf.stored || []).map((q, i) => ({
+            key: 'plugin/ai-picks/' + (q.id || 'temp'),
+            title: q.title === undefined ? 'AI · 队列' + i : q.title,
+            count: (q.rows || []).length,
+            currentIndex: q.active ? 0 : -1,
+            revision: q.revision === undefined ? String(i + 1) : q.revision,
+            active: q.active === true,
+          })),
+        );
       },
       tracks: (key, offset, limit) => {
         const from = offset === undefined ? 0 : offset;
         const size = limit === undefined ? 100 : limit;
         state.readCalls.push({ key, offset: from, limit: size });
+        if (from === conf.tracksThrowAt) throw new Error('宿主读不到这一片');
         const hit = (conf.stored || []).find((q) => 'plugin/ai-picks/' + (q.id || 'temp') === key);
-        if (!hit) return [];
-        if (from < 0 || !(size >= 1 && size <= 500)) return [];
-        return (hit.rows || []).slice(from, from + size);
+        if (!hit) return hostSequence([]);
+        if (from < 0 || !(size >= 1 && size <= 500)) return hostSequence([]);
+        return hostSequence((hit.rows || []).slice(from, from + size));
       },
       replace: (id, title, tracks, start) => {
         // 有意的轻桩：只记录调用 + 可注失败，不跑 validateTracks —— 载荷合法性由 hostPlaylist
@@ -3674,6 +3686,26 @@ test('a repeat activate on the same context does not fork the controller', async
   await activate(state.ctx);
   assert.equal(state.commandRegs.length, regs * 2, '回收之后重新装载必须重新注册一遍');
   assert.equal(state.signals.loadingChanged.listeners.length, connects, '信号也要重新连上');
+});
+
+test('a registration that throws halfway leaves the context loadable again', async () => {
+  // 上面那条早退闸按 ctx 登记。登记原先跑在注册段**之前**：`controller.activate()` 一旦在
+  // `registerPage` / `registerCommand` 中途抛错，表里就留下一个半成品，此后同一 ctx 的每次装载
+  // 都命中早退分支直接 return —— 页面永远注册不上，日志里只剩那句「重复装载」。
+  const state = fullHost({ settings: KEYED });
+  let attempts = 0;
+  const realRegisterPage = state.ctx.ui.registerPage;
+  state.ctx.ui.registerPage = (...args) => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('宿主把页面注册拒了');
+    return realRegisterPage(...args);
+  };
+  await assert.rejects(() => activate(state.ctx), /宿主把页面注册拒了/);
+  assert.equal(attempts, 1, '前置：第一次装载死在注册段里');
+  assert.equal(state.commandRegs.length, 0, '没跑完的注册段不该留下命令');
+  await activate(state.ctx);
+  assert.equal(attempts, 2, '第二次装载必须真的重来，而不是复用那份半成品');
+  assert.ok(state.commandRegs.length, '重来之后命令要注册得上，否则插件在这台机器上就废了');
 });
 
 test('activate backfills persisted settings without publishing the key', async () => {
@@ -4242,6 +4274,30 @@ test('a failed regeneration does not relabel the old rows with the plan that fai
   assert.equal(state.calls.length, 1);
   assert.equal(state.calls[0].title, 'AI · Beyond · 粤语');
   assert.doesNotMatch(state.calls[0].title, /换个口味/);
+});
+
+/**
+ * 落盘那一步取本轮局部的候选（`entry.ts` 的 `buildCacheBox({ candidates: resolved.candidates })`），
+ * 与同一行的 `plan: next` 对称。写成模块变量 `candidates` 今天同值（`setList` 到落盘之间没有 await），
+ * 但那是把「重启恢复的是屏上这一份」押在一条隐式时序上：将来中间插进一次 await，一次并发的
+ * 换单/回填就能把下一轮的候选存成这一轮的名单。这条用例钉的是可观察的不变量，不是实现细节。
+ */
+test('the copy written to disk is the same round that goes into the queue', async () => {
+  const state = fullHost({
+    settings: KEYED,
+    ai: aiResponse('{"artists":["Beyond"],"lang":"粤语"}'),
+    kugou: beyondKugou,
+  });
+  await state.ready();
+  const landed = state.ioWrites.filter((entry) => entry.key === CACHE_KEY);
+  assert.equal(landed.length, 1, '一轮成功生成落一份盘');
+  await state.commands['ai.playAll']({});
+  assert.equal(state.calls.length, 1, '前置：这一轮确实整单入队了');
+  assert.deepEqual(
+    landed[0].value.rows.map((item) => [item.title, item.hash]),
+    state.calls[0].tracks.map((item) => [item.title, item.hash]),
+    '磁盘那一份与队列那一份必须逐行同批，重启恢复的才是屏上看到过的那单',
+  );
 });
 
 test('the cache copy survives a failed round untouched and is not treated as cleared', async () => {
@@ -6268,6 +6324,13 @@ const KEY = 'plugin/ai-picks/temp';
  * - 默认 limit 是 100（`EchoPluginPlaylist.h:22`），不显式传就最多只能读回 100 行；
  * - `offset<0 || limit<1 || limit>500` 一律回空表（`.cpp:41-42`），传错等于读不到队列；
  * - 键逐字比对（`PlaybackQueueCatalog.cpp:35-41`），短 id `'temp'` 什么都读不到。
+ *
+ * 第四处是 2026-12-25 补的：**返回值一律过 `hostSequence()`**。这两面在 C++ 侧是
+ * `Q_PROPERTY(QVariantList snapshot)`（`EchoPluginPlaylist.h:15`）与
+ * `Q_INVOKABLE QVariantList tracks(...)`（`:19`），都不经 operation 边界，宿主交给插件 JS 的是
+ * 序列对象（`Array.isArray` 恒假、只有 `length` + 下标一定可用），不是 `ctx.io.*` 那种原生数组 ——
+ * 桩原先交真数组，等于把「按数组语法读宿主返回值」这一类写法全部放过。口径见
+ * `docs/host-bug-report.md` H1 的更正段与 `.superpowers/reviews/2026-12-25-full-audit/90-adjudication.md` §0。
  */
 function readHost(rows, opts) {
   const box = opts || {};
@@ -6277,26 +6340,28 @@ function readHost(rows, opts) {
     id: 'ai-picks',
     playlist: {
       snapshot: box.noSnapshot
-        ? []
-        : rows.length || box.active
-          ? [
-              {
-                key: KEY,
-                title: box.title || 'AI · Beyond',
-                count: rows.length,
-                currentIndex: active ? 0 : -1,
-                revision: '7',
-                active: active,
-              },
-            ]
-          : [],
+        ? hostSequence([])
+        : hostSequence(
+            rows.length || box.active
+              ? [
+                  {
+                    key: KEY,
+                    title: box.title || 'AI · Beyond',
+                    count: rows.length,
+                    currentIndex: active ? 0 : -1,
+                    revision: '7',
+                    active: active,
+                  },
+                ]
+              : [],
+          ),
       tracks: (key, offset, limit) => {
         const from = offset === undefined ? 0 : offset;
         const size = limit === undefined ? 100 : limit;
         calls.push({ key, offset: from, limit: size });
-        if (key !== KEY) return [];
-        if (from < 0 || !(size >= 1 && size <= 500)) return [];
-        return rows.slice(from, from + size);
+        if (key !== KEY) return hostSequence([]);
+        if (from < 0 || !(size >= 1 && size <= 500)) return hostSequence([]);
+        return hostSequence(rows.slice(from, from + size));
       },
       replace: (id, title, tracks, start) => {
         calls.push({ replace: { id, title, tracks, start } });
@@ -6365,17 +6430,102 @@ test('readQueueRows stops even when the host keeps answering with a full page', 
     id: 'ai-picks',
     playlist: {
       snapshot: [],
-      tracks: (key, offset, limit) => (calls.push(offset), page.slice(0, limit)),
+      tracks: (key, offset, limit) => (calls.push(offset), hostSequence(page.slice(0, limit))),
     },
   };
   const got = readQueueRows(ctx, KEY);
-  assert.ok(got.length <= 10000, '读满宿主行数上界就该停：' + got.length);
-  assert.ok(calls.length <= 21, '分页次数失控：' + calls.length);
+  assert.equal(got, null, '读满上界还没读到短片 = 没读全，交出去就是拿残缺名单整单重写');
+  assert.ok(calls.length <= 20, '分页次数失控：' + calls.length);
 });
 
 test('readQueueRows reads nothing for a key the host does not know', () => {
   const { ctx } = readHost([row('a1')]);
   assert.deepEqual(readQueueRows(ctx, 'temp'), []);
+});
+
+/**
+ * `tracks` 在 C++ 侧是 `Q_INVOKABLE QVariantList tracks(...)`（`EchoPluginPlaylist.h:19`），
+ * 与 `snapshot`（`:15` 的 `Q_PROPERTY(QVariantList)`）同族 —— 都不走 operation 边界，因此宿主
+ * 交给插件 JS 的是序列对象而不是原生数组（`docs/host-bug-report.md` H1 更正段；真机同形读数见
+ * README 局限 24 末）。读法必须与同文件 `findStoredQueue` 对 `snapshot` 的读法**同形**：只认
+ * `length` + 下标这两样序列对象一定有的东西，不押注 `for...of` 能不能用（那是未证的形状推论）。
+ * 桩刻意用 `hostSequence()`：连 `Symbol.iterator` 都没有，靠遍历语法读就红。
+ */
+test('readQueueRows reads a host page that only answers length plus indexes', () => {
+  const ctx = {
+    id: 'ai-picks',
+    playlist: { snapshot: [], tracks: () => hostSequence([row('a1'), row('a2'), row('a3')]) },
+  };
+  const got = readQueueRows(ctx, KEY);
+  assert.deepEqual(
+    got.map((item) => item.title),
+    ['一首a1', '一首a2', '一首a3'],
+    '序列形状的一片必须读得满，读成残缺等于把这三行当成整条队列',
+  );
+});
+
+/**
+ * 半途读失败**不是**「读到底了」。修复是整单重写（`planQueueRepair` 把读回来的行原样重投），
+ * 把残缺列表交出去就等于替用户删掉没读回来的那些行 —— 那比不修更伤，`readQueueRows` 的头注
+ * 自己就是这么写的。所以这一支回 `null`：宁可这次不修。
+ */
+test('readQueueRows gives up the whole read when a later page throws', () => {
+  const first = [];
+  for (let i = 0; i < 500; i += 1) first.push(row('q' + i));
+  const ctx = {
+    id: 'ai-picks',
+    playlist: {
+      snapshot: [],
+      tracks: (key, offset) => {
+        if (offset === 0) return first;
+        throw new Error('宿主读不到这一片');
+      },
+    },
+  };
+  assert.equal(
+    readQueueRows(ctx, KEY),
+    null,
+    '半途抛错要报「没读全」，不许把前 500 行当全部交出去',
+  );
+});
+
+/** `snapshot` 不是可数的序列时一行都不该读：拿非数字的 `length` 去比下标是在猜宿主形状。 */
+test('findStoredQueue refuses a host snapshot it cannot measure', () => {
+  const lying = {
+    id: 'ai-picks',
+    playlist: {
+      snapshot: {
+        length: '2',
+        0: { key: 'plugin/other/temp' },
+        1: { key: KEY, title: '猜出来的', count: 1, revision: '9', active: false },
+      },
+      tracks: () => [],
+    },
+  };
+  assert.equal(findStoredQueue(lying).exists, false, 'length 不是数字就当没有这条队列');
+  assert.equal(findStoredQueue({ id: 'ai-picks', playlist: {} }).exists, false);
+});
+
+/**
+ * 读不全就连网络都不发：`repair` 的闸门按代价从小到大排（本地认队列 → 本地读回 → 一次网络 →
+ * 一次写），半途抛错落在第二道，此时旧载荷修复整件事应当原地停下，`replace` 一次都不许发。
+ */
+test('the load-time repair stops before the network when the queue read comes back short', async () => {
+  // 520 行 = 第一片正好读满（`READ_PAGE` 500），第二片读不到 —— 只有读满一片才会走到第二页。
+  const rows = [];
+  for (let i = 0; i < 520; i += 1) rows.push(row('t' + i, i === 1 ? {} : { songId: '611315678' }));
+  const state = fullHost({
+    settings: KEYED,
+    stored: [{ title: 'AI · 老单子', rows: rows }],
+    tracksThrowAt: 500,
+  });
+  const controller = createController(state.ctx);
+  controller.activate();
+  const got = await controller.repairStoredQueue();
+  assert.equal(got.skipped, 'read-failed', '读回半途失败要留下自己的分支名，不能混进 empty/clean');
+  assert.equal(got.checked, 0, '一份不敢用的读回结果不该报成「读到了几行」');
+  assert.equal(state.kugouCalls.length, 0, '连补号的网络请求都不该发');
+  assert.equal(state.calls.length, 0, '更不许整单重投——那会把没读回来的 20 行删掉');
 });
 
 test('planQueueRepair fills only the rows that had no usable songId', () => {
@@ -7568,7 +7718,7 @@ test('the comments exit is the one place a hash reaches the host in its source c
   });
   const restored = normalizeCache(box).rows[0];
   assert.equal(restored.hash, UPPER.toLowerCase(), '重启回填的那一行是小写形状');
-  // 另两条出口各自折过小写（queue.ts:143、view.ts:165），所以与回填行同形，分叉不外溢到播放与高亮。
+  // 另两条出口各自折过小写（queue.ts:158、view.ts:165），所以与回填行同形，分叉不外溢到播放与高亮。
   assert.equal(toQueueTrack(fresh).hash, restored.hash, '入队载荷已经统一成小写');
   assert.equal(projectRows([fresh])[0].resourceId, 'kugou:' + restored.hash, '行键同理');
   // 只有评论载荷原样转发（detail.ts:92 的 `put(query, 'hash', clip(item.hash, 64))`），
