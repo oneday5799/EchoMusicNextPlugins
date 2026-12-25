@@ -71,6 +71,37 @@ export const isUsableSongId = (value: string | undefined): boolean =>
   DECIMAL_ID.test(value || '') && !ALL_ZERO.test(value || '');
 
 /**
+ * 队列行的身份键：有可用歌曲号就用它，否则退回 hash 键。
+ *
+ * 用歌曲号不是为了好看，是为了宿主「播放历史 › 最近」能把本机行和云端记录合成一条
+ * （`docs/host-bug-report.md` H9）。宿主那侧的链路：
+ * - `PlaybackTrack::stableKey()`（services/library/PlaybackTrack.h:56-63）给 `id="kugou:<hash>"` 的行
+ *   出生成 `kugou:<hash>/<HASH>`，宿主自己曲库的行是 `<MixSongID>/<HASH>`。
+ * - 读回时 `historyTrackSong()`（modules/EchoMusic/History/HistoryService.cpp:15-35）的固定键列表
+ *   **不含顶层 `song_id`**，`PlaybackTrack::fromDomain()`（services/library/PlaybackTrack.cpp:98-101）
+ *   又从 id 重算 `songId = id.toULongLong()` —— 非数字 id ⇒ songId=0。它随后确实会读
+ *   `catalogMetadata.cloud_source.song_id`（:99-101）覆盖回去，但插件载荷的自定义键被宿主收进
+ *   `catalogMetadata.plugin_data`（modules/EchoMusic/PluginSdk/EchoPluginPlaylist.cpp:83-84），
+ *   顶层没有 `cloud_source`，这条路对本插件不通 —— 别指望用 `data` 塞歌曲号绕过去。
+ * - `normalizeHistoryEntry()`（HistoryService.cpp:50-67）把「非可用数字号」（非十进制**或十进制零值**）、
+ *   `local_path` 为空、且 hash 非空的 id 改写成 `cloud:<hash>`；可用十进制号在 :56 就早返回，不受改写
+ *   （`local_path` 非空或 hash 为空也各自早返回，:56 与 :59）。
+ * - `groupKey()`（modules/EchoMusic/History/HistoryRecentSource.cpp:11-27）优先 `catalog:<songId>`、
+ *   拿不到才 `audio:<hash>` —— 本机行 `audio:<hash>`、云端行 `catalog:<songId>`，两个键就是两行，
+ *   而且 `next()`（:248-250）只把 `songId` 非零的行凑进云端批删，成对记录删一次只掉一边。
+ * 十进制 id 让本机行也拿到 `catalog:<songId>`，与云端行同键，合并与删除一起恢复。
+ *
+ * 判据与 `isUsableSongId` 同一条尺子（见上面 R66 D-04 那段：它不是宿主等价闸，宁可退回 hash 键），
+ * 签名也照它收 `string | undefined`。改的只是**入队 id**，页面行身份不变：仍是 `view.ts` 的
+ * `resourceId = kugou:<hash>`，`PicksPage.qml` 的 `rowKeyOf` 拿宿主当前曲目的 hash 反推同一个键，
+ * 与入队 id 解耦。
+ */
+export const queueTrackId = (hash: string, songId: string | undefined): string =>
+  // 前面那句 typeof 只为收窄（isUsableSongId 的返回是 boolean，不是类型守卫，也不能改成守卫：
+  // 见上面 R55/R66 那段，它有意放过宿主 `Arguments::number` 会拒的 19 位号）。判据只有一把。
+  typeof songId === 'string' && isUsableSongId(songId) ? songId : 'kugou:' + hash;
+
+/**
  * 为什么 songId 必须有（真机 2026-12-24：点歌后一直转圈，封面与歌词都正常）。宿主侧链路，逐条核对过：
  * 1. `PlaybackTrack::stableKey()`（services/library/PlaybackTrack.h:56-63）先看本地路径，在线曲目
  *    路径为空才继续：`songId == 0` 且有 hash 时返回 `"unmatched:" + hash`，否则返回 `id + "/" + hash`
@@ -90,6 +121,9 @@ export const isUsableSongId = (value: string | undefined): boolean =>
  * 云盘走 startCloud（不经 privilege_lite），本地曲目同步就发 resolved。这也是宿主自己没暴露它的原因。
  * 已知残留：`toCatalog()` 不输出 song_id，`fromDomain()` 又从 id 重算，经这两道投影重建的曲目会退回
  * songId=0（当前插件队列直链不经它们）——修在宿主侧才是终局，值得单独报上游。
+ * 同一根因家族还有历史重复：非数字 id 在读回时被 `normalizeHistoryEntry` 改写、在合并键上退成
+ * `audio:<hash>`，所以插件播过的歌在「播放历史 › 最近」会与云端记录成对出现。绕法见 `queueTrackId`，
+ * 宿主侧根修登记为 `docs/host-bug-report.md` H9。
  */
 
 /**
@@ -112,7 +146,7 @@ export function toQueueTrack(candidate?: Candidate | null): QueueTrack {
   const albumId = clip(box.albumId, 64);
   const songId = clip(box.songId, 64);
   return {
-    id: 'kugou:' + hash,
+    id: queueTrackId(hash, songId),
     hash: hash,
     title: clip(box.title, 1024),
     artist: clip(box.artist, 1024),

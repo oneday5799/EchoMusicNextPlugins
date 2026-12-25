@@ -48,13 +48,23 @@ EchoPluginPage {
     // 恒为主题色封面，不跟首行走（照 local-music BrowserPage.qml:109/770）：宿主这类页头的封面是
     // 「集合身份」，绑 rows[0].coverUrl 会让它随筛选/排序换图。
     property string headerCoverUrl: ""
-    readonly property string currentTrackId: stripNamespace(
-        plugin.player.snapshot && plugin.player.snapshot.hasTrack ? plugin.player.snapshot.track.id : "")
+    readonly property string currentTrackId: rowKeyOf(
+        plugin.player.snapshot && plugin.player.snapshot.hasTrack ? plugin.player.snapshot.track : null)
+
+    // 行身份是 hash 键（view.ts:168 的 resourceId），入队 id 现在是歌曲号（queue.ts 的 queueTrackId，
+    // 为宿主历史能合并，见 H9）—— 当前行键因此按 hash 反推，比 track.id 会全断。
+    function rowKeyOf(track) {
+        if (!track)
+            return "";
+        const hash = typeof track.hash === "string" ? track.hash.trim().toLowerCase() : "";
+        if (hash.length > 0)
+            return "kugou:" + hash;
+        return stripNamespace(typeof track.id === "string" ? track.id : "");
+    }
 
     function stripNamespace(trackId) {
         const raw = typeof trackId === "string" ? trackId : "";
-        // 宿主只给「hash 为空」的曲目加 plugin:<插件ID>: 前缀（EchoPluginPlaylist.cpp:122 判空、:139-142 改写），
-        // 本插件入队的行 hash 恒为 32 位十六进制走不到那条分支；留这道剥壳纯是防御。
+        // 宿主只给「hash 为空」的曲目加 plugin:<插件ID>: 前缀（EchoPluginPlaylist.cpp:122 判空、:139-142 改写）。
         return raw.replace(/^plugin:[^:]+:/, "");
     }
 

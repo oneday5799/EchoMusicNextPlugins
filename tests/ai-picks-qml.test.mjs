@@ -377,8 +377,9 @@ test('the comment stripper cannot eat real code', async () => {
   // 体积下限：未锚的写法曾在页尾含 `*/` 时把源码削到只剩约 40%（实测 628 行 → 249 行），
   // 这条下限就是那类事故的兜底。按字符算的历史：基线 1bf7a0a 77.7%（21355/27484）→ 2026-12-23
   // 70.7%（21775/30796）→ 四条动作打通后复量 71.0%（25521/35924）→ R66（两颗隐藏钮补 `enabled`，
-  // 见 README 局限 27）复量 **70.2%（25420/36211）**。新注释空间从 534 字符掉到约 **103 字符**
-  // —— 那一轮涨的是代码行不是注释，但同一份余量。掉的是注释占比，不是代码被吃；下限仍留 0.7，
+  // 见 README 局限 27）复量 **70.2%（25420/36211）** → R68（入队 id 改十进制歌曲号 + 当前行键按宿主
+  // hash 反推，见 README 局限 28）复量 **70.2%（25810/36752）**。新注释空间从 534 字符掉到约 **119 字符**
+  // （R66 那轮约 103）—— 涨的是代码行不是注释，但同一份余量。掉的是注释占比，不是代码被吃；下限仍留 0.7，
   // 撞到就**删等量冗余注释**而不是调低阈值（塌方在 40%，这条只为塌方而设）。
   assert.ok(
     stripped.length > raw.length * 0.7,
@@ -919,27 +920,72 @@ test('toggleFavorite sends the generated index and refuses to send a lost row', 
  * 页面确实做了「剥掉命名空间」这一步：本用例钉的是**形状**，不是宿主行为。
  * 按宿主 `a1da91b2` 核过：`EchoPluginPlaylist.cpp:122` 判的是 `track.hash.isEmpty()`，
  * `plugin:<插件ID>:` 前缀只在那个空 hash 分支里加（:139-142，仓库里 `grep -rn '"plugin:"' modules/`
- * 只此一处）。候选出片前过 `picker.ts` 的 `isKugouHash`（函数在 `:44`，pattern `HASH` 在 `:40`），`queue.ts` 送的是
- * `id: 'kugou:' + hash`，所以入队行的 hash 恒为 32 位十六进制、走不到那条分支，id 今天就是裸的
- * `kugou:<hash>` —— 剥壳对要紧的行是恒等变换，留着纯是防御：宿主若把前缀推广到带 hash 的曲目，
- * 高亮与定位不会先坏在这一页。
+ * 只此一处）。候选出片前过 `picker.ts` 的 `isKugouHash`（函数在 `:44`，pattern `HASH` 在 `:40`），所以
+ * 入队行的 hash 恒为 32 位十六进制、走不到那条分支。R68 之后入队 id 改成十进制歌曲号（`queue.ts` 的
+ * `queueTrackId`，为的是宿主历史合并键，见 `docs/host-bug-report.md` H9），行身份仍是 `kugou:<hash>`，
+ * 所以当前行键改由宿主曲目的 **hash** 反推（`rowKeyOf`），`stripNamespace` 只在空 hash 时兜底：
+ * 拿 track.id 比较的话，数字 id 与页面上的 hash 键永远对不上，高亮、定位、点当前行暂停全断。
  */
 test('the current-row highlight strips the host queue namespace', async () => {
   const source = codeOf(await readFile(PAGE, 'utf8'));
   assert.match(source, /replace\(\/\^plugin:\[\^:\]\+:\/,\s*""\)/);
   assert.doesNotMatch(source, /active:\s*resourceId === .*\.track\.id/);
-  assert.match(source, /readonly property string currentTrackId: stripNamespace\(/);
+  assert.doesNotMatch(
+    source,
+    /readonly property string currentTrackId: stripNamespace\(/,
+    '当前行键不许再吃 track.id —— 入队 id 现在是歌曲号，与行身份不同形',
+  );
+  assert.match(source, /readonly property string currentTrackId: rowKeyOf\(/);
+  // 键由 hash 反推，与 view.ts:168 的 resourceId 同形；缺 hash 才退回剥壳的 id。
+  assert.match(source, /function rowKeyOf\(track\)/);
+  assert.match(source, /return "kugou:" \+ hash;/);
+  assert.match(source, /return stripNamespace\(typeof track\.id === "string" \? track\.id : ""\);/);
   assert.match(
     source,
     /active:\s*resourceId\.length > 0 && resourceId === root\.currentTrackId/,
     'the row highlight no longer compares a stripped id',
   );
-  // 定位走的是同一个剥前缀值，另起一套比较就会两条路一条对一条错
+  // 定位走的是同一个当前行键，另起一套比较就会两条路一条对一条错
   assert.match(source, /root\.rows\[i\]\.resourceId === root\.currentTrackId/);
   assert.match(
     source,
     /EchoListPositioning\.positionIfNeeded\(songList, i, ListView\.Center, viewport\)/,
   );
+});
+
+/**
+ * 上一条只钉「字面串还在」，钉不住函数体里的优先级：把 `rowKeyOf` 改成「先取 `track.id`」，
+ * 五条正则全中、行为全断（R68 交叉审查 F1 实测如此）。这条真跑函数，hash 优先与小写归一一起钉。
+ * 不钳 64 是有意的：`rowKeyOf` 吃的是宿主当前曲目的 hash，宿主入队时就按 `^[a-fA-F0-9]{32}$` 收过
+ * （`EchoPluginPlaylist.cpp:56`），钳不钳都是 32 位；行身份那侧（view.ts:168）钳是为了防外部检索结果。
+ */
+test('rowKeyOf keys the current row off the host track hash, not its id', async () => {
+  const source = codeOf(await readFile(PAGE, 'utf8'));
+  const rowKeyOf = new Function(
+    'root',
+    qmlFunction(source, 'stripNamespace') +
+      '\n' +
+      qmlFunction(source, 'rowKeyOf') +
+      '\nreturn rowKeyOf;',
+  )({});
+  // 入队 id 现在是十进制歌曲号，宿主当前曲目也长成这个形状 —— 按 id 比就一行也点不亮。
+  assert.equal(
+    rowKeyOf({ hash: 'b'.repeat(32), id: '611315678' }),
+    'kugou:' + 'b'.repeat(32),
+    '有 hash 时 id 一律不参与',
+  );
+  assert.equal(
+    rowKeyOf({ hash: 'AB', id: '9' }),
+    'kugou:ab',
+    '大写 hash 要归一，与行上的 hash 同尺',
+  );
+  assert.equal(rowKeyOf({ hash: '  a  ', id: '9' }), 'kugou:a', '两侧空白也要吃掉');
+  // 只有拿不到 hash 才退回剥壳的 id（宿主只给空 hash 的曲目加 plugin:<插件ID>: 那层壳）。
+  assert.equal(rowKeyOf({ hash: '', id: 'plugin:ai-picks:9' }), '9');
+  assert.equal(rowKeyOf({ id: '9' }), '9', '连 hash 键都没有时同样走剥壳兜底');
+  for (const junk of [null, undefined, {}, { hash: 32 }, { id: 9 }]) {
+    assert.equal(rowKeyOf(junk), '', `畸形当前曲目（${String(junk)}）不许抛，也不许编出一个假键`);
+  }
 });
 
 /**

@@ -1836,7 +1836,7 @@ test('projectRows emits the host SongRow shape and keeps the original index', ()
     '视图层的行多带 durationMs（排序）与 artistCover（歌手卡片墙封面），发布时由 publicRow 剥掉',
   );
   assert.equal(first.index, 0, 'index 必须是候选原序号，不是可见位置');
-  assert.equal(first.resourceId, 'kugou:' + 'b'.repeat(32), 'resourceId 与入队 id 同形且小写');
+  assert.equal(first.resourceId, 'kugou:' + 'b'.repeat(32), 'resourceId 与页面行身份同形且小写');
   assert.equal(first.title, '海阔天空');
   assert.equal(first.artistText, 'Beyond / 刘德华');
   assert.equal(first.albumText, 'Surprise');
@@ -2294,6 +2294,7 @@ import {
   insertInto,
   isUsableSongId,
   queueTitleFor,
+  queueTrackId,
   toQueueTrack,
 } from '../plugins/ai-picks/src/queue.ts';
 
@@ -2625,8 +2626,9 @@ test('toQueueTrack sends a decimal songId so the host keeps the track it resolve
     false,
     'songId 也在宿主白名单里，越界的键整批拒收',
   );
-  // id 不动：页面高亮/定位/去重都按 resourceId（kugou:<hash>）匹配，改成歌曲号会让本轮列表对不上。
-  assert.equal(track.id, 'kugou:' + 'a'.repeat(32));
+  // 有可用歌曲号时 id 与 songId 同值（宿主历史合并键只认数字，见下面 queueTrackId 那条用例）；
+  // 页面行身份仍是 resourceId = kugou:<hash>，两者解耦，见 view.ts 与 PicksPage.qml 的 rowKeyOf。
+  assert.equal(track.id, '611315678');
 
   // 非十进制整键省略：'mix-1' 是夹具里 artist_audios_new 拿不到 album_audio_id 时回填的 hash 之外的
   // 垃圾形状，32 位 hash 是它回填 hash 的形状（artist_audios_new.rs:300-304），两者都不能当歌曲号发。
@@ -2673,6 +2675,48 @@ test('toQueueTrack sends a decimal songId so the host keeps the track it resolve
   assert.equal('songId' in toQueueTrack(), false);
 });
 
+/**
+ * 入队 id 取歌曲号是为了宿主「播放历史 › 最近」能合并（docs/host-bug-report.md H9）：
+ * - 合并键只认数字曲目号 —— HistoryRecentSource.cpp:11-27 `groupKey()` 先算 `catalog:<songId>`，
+ *   拿不到才退 `audio:<hash>`；本机行走 hash 键、云端行走 catalog 键，同一首歌就是两行。
+ * - 非可用数字号还在读回时被改写 —— HistoryService.cpp:50-67 `normalizeHistoryEntry()` 把
+ *   `kugou:<hash>` 改成 `cloud:<hash>`（判据是 `:55-56` 的 `numeric && catalogId`，非十进制与十进制零值
+ *   同命；`:58-60` 还要求 hash 非空），而宿主自己曲库行的十进制 id 在 :56 就早返回了。
+ * 十进制 id 让 `stableKey()` 变成 `<songId>/<HASH>`，与宿主曲库行同形，两侧同键才合得起来。
+ * 判据复用 isUsableSongId，不新第二把尺子；拿不到可用号时退回 1.0.0 的 kugou:<hash>，不造第三种形状。
+ */
+test('the queue id prefers the decimal songId so history merges with the cloud row', () => {
+  const track = toQueueTrack(cand({ hash: 'A'.repeat(32), songId: '611315678' }));
+  assert.equal(track.id, '611315678', '有可用歌曲号时 id 就是它');
+  assert.equal(track.id, track.songId, 'id 与 songId 同值，宿主两处判定不会打架');
+
+  // 退回形状：'7'.repeat(20) 超 19 位、'0' 全零、'mix-1'/'0x1f' 非十进制、空串缺号。
+  for (const junk of ['mix-1', '0x1f', '0', '00', '', '7'.repeat(20), ' 611']) {
+    const withJunk = toQueueTrack(cand({ hash: 'a'.repeat(32), songId: junk }));
+    assert.equal(
+      withJunk.id,
+      'kugou:' + 'a'.repeat(32),
+      `当不了歌曲号的 ${JSON.stringify(junk)} 必须退回 hash 键`,
+    );
+    assert.equal('songId' in withJunk, false, '退回 hash 键时也不许发 songId 键');
+  }
+
+  // 队列 id 与「能不能当歌曲号」必须是同一把尺子：queueTrackId 逐值跟着 isUsableSongId 走。
+  for (const value of ['611', '7', '007', '7'.repeat(19)]) {
+    assert.equal(queueTrackId('a'.repeat(32), value), value);
+    assert.equal(isUsableSongId(value), true);
+  }
+  // null 不在列：调用点先过 `clip()`，非字符串一律折成空串，`queueTrackId` 收不到 null（签名同 isUsableSongId）。
+  for (const value of ['', '0', 'mix-1', '7'.repeat(20), undefined]) {
+    assert.equal(queueTrackId('a'.repeat(32), value), 'kugou:' + 'a'.repeat(32));
+    assert.equal(isUsableSongId(value), false);
+  }
+
+  // hash 与 songId 都缺 ⇒ 'kugou:'，与 1.0.0 同形（宿主 id 闸收得下，不新增形状）。
+  assert.equal(queueTrackId('', ''), 'kugou:');
+  assert.equal(toQueueTrack({ title: 'x' }).id, 'kugou:');
+});
+
 test('a decimal songId survives the whole chain into the host queue', async () => {
   // 端到端（与 albumId 那条同形）：真实搜索行的 MixSongID 一路走到 replace 载荷，且在忠实桩下 ok。
   const { ctx } = hostKugou((method) => {
@@ -2700,7 +2744,11 @@ test('a decimal songId survives the whole chain into the host queue', async () =
   );
   assert.equal(result.ok, true, result.error);
   assert.equal(state.calls[0].tracks[0].songId, '611315678');
-  assert.equal(state.calls[0].tracks[0].id, 'kugou:' + hex('b1'));
+  assert.equal(
+    state.calls[0].tracks[0].id,
+    '611315678',
+    '宿主历史按数字曲目号合并，id 留 kugou: 前缀就永远两条',
+  );
 });
 
 test('the songId stays out of the ui.state row projection', () => {
@@ -4259,6 +4307,9 @@ test('activate restores the cached batch and one click plays it without asking a
   assert.equal(state.calls.length, 1);
   // 整行落盘之所以能直接播，靠的就是这颗十进制号原样进载荷（宿主 H6：缺号会丢已解析的地址）。
   assert.equal(state.calls[0].tracks[0].songId, '611315678');
+  // 历史合并键吃的是 id 而不是 songId（宿主 H9），所以缓存恢复出来的行也必须带数字键 ——
+  // 出口都在 `toQueueTrack`，这里钉一次，免得将来谁在恢复链路上另写一个载荷构造。
+  assert.equal(state.calls[0].tracks[0].id, '611315678');
   assert.equal(state.ui.queueLive, true);
 });
 
@@ -6365,6 +6416,14 @@ test('the load-time repair rewrites a stale queue with real songIds, without sta
   assert.deepEqual(
     state.calls[0].tracks.map((t) => t.songId),
     ['611315678', '777001'],
+  );
+  // 键一律原样透传（`toSendableRow` 只做形状校验，不参与 `queueTrackId` 那把尺子）：
+  // 补上号的那行仍是 `kugou:<hash>`。README 局限 28 的「旧队列只补号不改键、之后播出照旧成对」
+  // 就靠这条成立 —— 哪天顺手在这里换了键，那句文档必须跟着改。
+  assert.deepEqual(
+    state.calls[0].tracks.map((t) => t.id),
+    ['kugou:' + hex32('a1'), 'kugou:' + hex32('a2')],
+    '修复重投只补号，不许改行键',
   );
   // 静默维护：修复不写界面、不弹 toast —— 用户没要求任何反馈，此刻页面可能还是空页。
   assert.equal(state.ui.rows.length, 0, '修好的行不该被当成新名单刷进页面');

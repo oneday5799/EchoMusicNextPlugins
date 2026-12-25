@@ -158,7 +158,8 @@ export function projectRows(candidates: Candidate[]): SongRow[] {
   for (let i = 0; i < candidates.length; i += 1) {
     const item = candidates[i] || ({} as Candidate);
     // hash 必须钳到 64 再小写，与 queue.ts 的 toQueueTrack（clip(hash, 64).toLowerCase()）严格同形：
-    // Task 6「定位当前播放行」拿队列 id 与 row.resourceId 比对，截断口径分叉会让超长 hash 永远对不上。
+    // 页面把「当前播放行」的高亮与定位都比到这个 resourceId 上（PicksPage.qml 的 rowKeyOf 按宿主
+    // 当前曲目的 hash 反推同一个键），截断口径分叉会让超长 hash 永远对不上。
     // 两边吃的都是 `text.ts` 那把码点尺（R67 D-10），不是各自一份 `slice` —— 否则「同形」只在 BMP 成立。
     const rawHash = typeof item.hash === 'string' ? item.hash : '';
     const hash = clipPoints(rawHash, 64).toLowerCase();
