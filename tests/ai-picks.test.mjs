@@ -1118,7 +1118,7 @@ test('toCandidate keeps the mix-song id that the host needs as songId', () => {
 
 test('toCandidate keeps the numeric artist ids beside the names', () => {
   // 酷狗行的 artists[] 就是 ArtistRef{id, name}（SDK KugouDto_domain_ArtistRef），宿主把同一形状
-  // 交给行内歌手链接（catalogArtistLinks，PlaybackTrack.cpp:44-52）—— 有 id 才谈得上跳转。
+  // 交给行内歌手链接（catalogArtistLinks，PlaybackTrack.cpp:45-53）—— 有 id 才谈得上跳转。
   const row = toCandidate(
     {
       hash: 'b'.repeat(32),
@@ -1847,7 +1847,7 @@ test('projectRows emits the host SongRow shape and keeps the original index', ()
       { name: 'Beyond', id: '' },
       { name: '刘德华', id: '' },
     ],
-    '没有 refs 时走宿主同款回落拆串（PlaybackTrack.cpp:53-58：`[/,，]` 都算分隔），' +
+    '没有 refs 时走宿主同款回落拆串（PlaybackTrack.cpp:54-59：`[/,，]` 都算分隔），' +
       '每颗都必须带 id 键 —— 缺字段会让宿主 EchoArtistLinks 每次重评估抛错',
   );
   assert.equal(first.original, false);
@@ -2677,13 +2677,20 @@ test('toQueueTrack sends a decimal songId so the host keeps the track it resolve
 
 /**
  * 入队 id 取歌曲号是为了宿主「播放历史 › 最近」能合并（docs/host-bug-report.md H9）：
- * - 合并键只认数字曲目号 —— HistoryRecentSource.cpp:11-27 `groupKey()` 先算 `catalog:<songId>`，
- *   拿不到才退 `audio:<hash>`；本机行走 hash 键、云端行走 catalog 键，同一首歌就是两行。
- * - 非可用数字号还在读回时被改写 —— HistoryService.cpp:50-67 `normalizeHistoryEntry()` 把
- *   `kugou:<hash>` 改成 `cloud:<hash>`（判据是 `:55-56` 的 `numeric && catalogId`，非十进制与十进制零值
- *   同命；`:58-60` 还要求 hash 非空），而宿主自己曲库行的十进制 id 在 :56 就早返回了。
+ * - 合并键只认数字曲目号 —— `groupKey()`（宿主 `HistoryRecentSource.cpp:11-26`，`35d285bb` 起显式收
+ *   catalog 参数）先算 `catalog:<songId>`，拿不到才退 `audio:<hash>`；本机行走 hash 键、云端行走
+ *   catalog 键，同一首歌就是两行。
+ * - 非可用数字号还在读回时被改写 —— `normalizeHistoryEntry()`（`HistoryService.cpp:52-66`）把
+ *   `kugou:<hash>` 改成 `cloud:<hash>`（判据是 `:55` 的 `songVersionId(track)`，非十进制与十进制零值
+ *   同命；`:58` 还要求 hash 非空），而宿主自己曲库行的十进制 id 早早返回了。
  * 十进制 id 让 `stableKey()` 变成 `<songId>/<HASH>`，与宿主曲库行同形，两侧同键才合得起来。
  * 判据复用 isUsableSongId，不新第二把尺子；拿不到可用号时退回 1.0.0 的 kugou:<hash>，不造第三种形状。
+ *
+ * 宿主 `35d285bb`（#93）之后这条**不再是必需**：顶层 `song_id` 现在活得过读回
+ * （`historyTrackSong()` `HistoryService.cpp:26` 透传、`toCatalog()` `PlaybackTrack.cpp:195` 输出、
+ * `songVersionId()` `SongIdentity.h:8-19` 优先吃它），上游用例 `tests/qt/HistoryTest.cpp:1277-1343`
+ * 用的就是不透明 `kugou:<hash>` id。本测试仍然钉住这个形状，因为 `35d285bb` 落在 0.1.17 版本号之内、
+ * 插件又没有可探测的历史合并闸，旧构建上退回 hash 键就会重新成对。取舍见 `src/queue.ts` 的 `queueTrackId`。
  */
 test('the queue id prefers the decimal songId so history merges with the cloud row', () => {
   const track = toQueueTrack(cand({ hash: 'A'.repeat(32), songId: '611315678' }));
@@ -3047,6 +3054,41 @@ function mkSignal(state, name) {
   return state.signals[name];
 }
 
+/**
+ * 宿主 `ctx.ui.navigation.available()` 会列出的路由名，按 `EchoPluginNavigation.cpp:12-35` 那份
+ * 白名单的次序抄（24 条，含 0.1.17 上游 #94 补进来的 `song-comments`）。桩默认回整份，
+ * 要演「旧宿主」的用例把 `conf.routes` 换成去掉某个名字的表 —— 缺名字是**注册**层面的事
+ * （宿主 `available()` 逐条问 `router.available(name)`），不是白名单层面的事，两者对插件同形。
+ */
+const HOST_ROUTES = [
+  'home',
+  'ranking',
+  'free-listen',
+  'recommend-songs',
+  'discover-flow',
+  'personal-fm',
+  'explore',
+  'recognize',
+  'search',
+  'song-detail',
+  'song-comments',
+  'mv-detail',
+  'artist-detail',
+  'album-detail',
+  'playlist-detail',
+  'favorites',
+  'history',
+  'cloud',
+  'purchased',
+  'profile',
+  'listen-together',
+  'themes',
+  'plugin-management',
+  'settings',
+];
+/** 旧宿主：同一份表里少一个 `song-comments`，评论页只剩 `song-detail` 那条侧门。 */
+const OLD_HOST_ROUTES = HOST_ROUTES.filter((name) => name !== 'song-comments');
+
 function fullHost(script) {
   const conf = script || {};
   // 宿主把 `currentAccountUserId()` 折成字符串给出，**未登录是 '0'**（EchoPluginKugou.cpp:115-120）。
@@ -3354,10 +3396,13 @@ function fullHost(script) {
         state.ui = values;
         return true;
       },
-      // 宿主 `ctx.ui.navigation.navigate(target)`（EchoPluginNavigation.cpp:48-95）：同步回一个
+      // 宿主 `ctx.ui.navigation.navigate(target)`（EchoPluginNavigation.cpp:66-108）：同步回一个
       // operation，路由白名单 / 字段越界 / 未授权都在回包里。桩按调用时刻深拷贝入参记账，
       // 用例才读得到「插件到底传了哪个路由名与哪种形状的 id」。
       navigation: {
+        // `available()` 不看授权（宿主 :38-47 只过 scope.active 与路由在册），桩同形：
+        // 默认列整份白名单，`conf.routes` 给表就按表回，插件据此在正门与侧门之间挑一条。
+        available: () => (conf.routes === undefined ? HOST_ROUTES.slice() : conf.routes.slice()),
         navigate: (target) => {
           state.navigations.push(JSON.parse(JSON.stringify(target ?? null)));
           if (conf.navigateFail) return failOp(conf.navigateFail, conf.navigateCode);
@@ -6904,7 +6949,7 @@ test('the wait re-checks its evidence at fire time, not at click time', () => {
 
 // ── T1：跳转与评论页（ai.openDetail / ai.openComments）───────────────────────────
 // 路由名与载荷形状的权威来源是宿主自己那两条：ShellController.cpp:294-297（歌手/专辑）与
-// :494-530（歌曲页 query）。插件侧的白名单与校验见 EchoPluginNavigation.cpp:12-17、:48-73。
+// :494-530（歌曲页 query）。插件侧的白名单与校验见 EchoPluginNavigation.cpp:12-35、:66-91。
 
 /**
  * 一份「生成好三行」的宿主，专给 T1 用：0 是全字段行、1 只有歌名与歌手、2 出生时没数字歌曲号
@@ -7060,6 +7105,9 @@ test('ai.openDetail opens the album page the same way', async () => {
 test('ai.openDetail refuses any route it has no business opening', async () => {
   for (const name of [
     'song-detail',
+    // 评论页现在既在白名单里也在 SDK 的 `HostRoute` 里，但它归 `ai.openComments` 那条命令开
+    // （要带歌曲号与那一整包预填字段），不经过这条通用跳转口。
+    'song-comments',
     'mv-detail',
     'playlist-detail',
     'search',
@@ -7075,7 +7123,7 @@ test('ai.openDetail refuses any route it has no business opening', async () => {
     assert.equal(
       result.ok,
       false,
-      '只放歌手页与专辑页：白名单外的名字宿主一律 InvalidArgument（EchoPluginNavigation.cpp:12-17）',
+      '只放歌手页与专辑页：白名单外的名字宿主一律 InvalidArgument（EchoPluginNavigation.cpp:12-35）',
     );
     assert.deepEqual(state.navigations, [], '被拒的一律不许摸到宿主');
     assert.equal(state.toasts.length, 1, '拒绝要发声：页面不读返回值，静默等于菜单坏了');
@@ -7137,13 +7185,13 @@ test('ai.openComments routes the row through the host comments page', async () =
   const target = state.navigations[0];
   assert.equal(
     target.name,
-    'song-detail',
-    '路由白名单里没有 song-comments，只能用 song-detail 落评论态',
+    'song-comments',
+    '宿主 0.1.17 把 song-comments 放进了白名单（上游 #94），available() 列得出就该走正门',
   );
   assert.deepEqual(
     Object.keys(target).sort(),
     ['name', 'query', 'resourceId'],
-    'navigate 的入参只有四个键（EchoPluginNavigation.cpp:48-56），少传 replace 就别带',
+    'navigate 的入参只有四个键（EchoPluginNavigation.cpp:69-74），少传 replace 就别带',
   );
   assert.equal(
     target.resourceId,
@@ -7153,7 +7201,7 @@ test('ai.openComments routes the row through the host comments page', async () =
   assert.deepEqual(
     target.query,
     {
-      type: 'song',
+      type: 'music',
       hash: hex32('a1'),
       mixSongId: '72771',
       albumId: '5566',
@@ -7163,17 +7211,48 @@ test('ai.openComments routes the row through the host comments page', async () =
       artistId: '9527',
       cover: 'https://c/1',
     },
-    '键名与取值逐条对齐 openSongPage（:498-519）；type 不能是 music，否则落在信息页而不是评论页' +
-      '（SongDetailPage.qml:14-15 与 SongDetailContext.cpp:568-572）',
+    '键名与取值逐条对齐 openSongPage（:498-519）；正门要 type=music —— 路由名点亮 commentTab、' +
+      'type 点亮 music，两个都为真才有评论筛选条与头部动作（SongDetailPage.qml:14-15、:51-52）',
   );
   assert.deepEqual(state.toasts, [], '成功不弹 toast');
+});
+
+test('ai.openComments falls back to the song-detail side door on an old host', async () => {
+  // 正门是按 `available()` 现问的，不是按宿主版本猜的：旧宿主那张表里没有 `song-comments`
+  // （`EchoPluginNavigation.cpp:12-35` 白名单），硬发就是 `InvalidArgument / "Unknown host route"`，
+  // 而且这道闸在授权弹窗之前（:51-53），用户看到的是「点了没反应」。侧门仍然开得出评论区，
+  // 代价是那页少一整块外围 —— 所以它是兜底而不是并列方案（见 README 局限 24 与 H7）。
+  const state = await readyHost({ routes: OLD_HOST_ROUTES });
+  const result = await state.commands['ai.openComments']({ index: 0 });
+  assert.deepEqual(result, { ok: true, error: '' });
+  const target = state.navigations[0];
+  assert.equal(target.name, 'song-detail', '问不到正门就退回侧门');
+  assert.deepEqual(target.query, {
+    type: 'song',
+    hash: hex32('a1'),
+    mixSongId: '72771',
+    albumId: '5566',
+    album: '惊喜',
+    title: '海阔天空',
+    artist: 'Beyond',
+    artistId: '9527',
+    cover: 'https://c/1',
+  });
+  // 两扇门只差路由名与 type：其余载荷同形，正门不该顺手少发几个键。
+  const modern = await readyHost();
+  await modern.commands['ai.openComments']({ index: 0 });
+  assert.deepEqual(
+    Object.keys(modern.navigations[0].query).sort(),
+    Object.keys(target.query).sort(),
+    '同一行在两扇门上带同样的键，只有值不同',
+  );
 });
 
 test('ai.openComments leaves out the facts the row does not have', async () => {
   const state = await readyHost();
   await state.commands['ai.openComments']({ index: 1 });
   assert.deepEqual(state.navigations[0].query, {
-    type: 'song',
+    type: 'music',
     hash: hex32('a2'),
     mixSongId: '8899',
     title: '真的爱你',
@@ -7275,17 +7354,20 @@ test('the ready payload carries the artist ids the row chips need', async () => 
 import { canOpenComments, songCommentsTarget } from '../plugins/ai-picks/src/detail.ts';
 
 test('songCommentsTarget drops ids that are not decimal instead of passing them through', () => {
-  const dirty = songCommentsTarget({
-    songId: '72771',
-    hash: hex32('a1'),
-    albumId: 'kugou:' + 'b'.repeat(32),
-    album: '惊喜',
-    title: '海阔天空',
-    artist: 'Beyond',
-    artistRefs: [{ name: 'Beyond', id: '9527abc' }],
-    cover: 'https://c/1',
-  });
-  assert.equal(dirty.name, 'song-detail', '白名单里没有 song-comments，只能靠 type 落评论态');
+  const dirty = songCommentsTarget(
+    {
+      songId: '72771',
+      hash: hex32('a1'),
+      albumId: 'kugou:' + 'b'.repeat(32),
+      album: '惊喜',
+      title: '海阔天空',
+      artist: 'Beyond',
+      artistRefs: [{ name: 'Beyond', id: '9527abc' }],
+      cover: 'https://c/1',
+    },
+    false,
+  );
+  assert.equal(dirty.name, 'song-detail', '问不到正门（旧宿主）时退侧门，靠 type 落评论态');
   assert.equal(dirty.resourceId, '72771', 'resourceId 是歌曲号，与壳层同形（:524）');
   assert.deepEqual(
     dirty.query,
@@ -7300,31 +7382,67 @@ test('songCommentsTarget drops ids that are not decimal instead of passing them 
     },
     '脏专辑号与脏歌手号都不许进 query：留下就是开出一页点不动的链接',
   );
-  const clean = songCommentsTarget({
-    songId: '72771',
-    hash: hex32('a1'),
-    albumId: '5566',
-    artistRefs: [{ name: 'Beyond', id: '9527' }],
-  });
+  const clean = songCommentsTarget(
+    {
+      songId: '72771',
+      hash: hex32('a1'),
+      albumId: '5566',
+      artistRefs: [{ name: 'Beyond', id: '9527' }],
+    },
+    false,
+  );
   assert.deepEqual(
     [clean.query.albumId, clean.query.artistId],
     ['5566', '9527'],
     '判过型的号要带上，评论页因此立刻有专辑/歌手可跳',
   );
-  // navigate 的 query 每值 ≤4096（EchoPluginNavigation.cpp:48-73），越界是**整条**被拒，
+  // navigate 的 query 每值 ≤4096（EchoPluginNavigation.cpp:66-91），越界是**整条**被拒，
   // 表现成「点了没反应」，所以钳长度而不是原样发。
-  const long = songCommentsTarget({
-    songId: '72771',
-    cover: 'x'.repeat(5000),
-    title: 'y'.repeat(5000),
-  });
+  const long = songCommentsTarget(
+    { songId: '72771', cover: 'x'.repeat(5000), title: 'y'.repeat(5000) },
+    false,
+  );
   assert.equal(long.query.cover.length, 4096, '封面按宿主上限截断');
   assert.equal(long.query.title.length, 4096);
   assert.deepEqual(
-    Object.keys(songCommentsTarget({ songId: '72771' })).sort(),
+    Object.keys(songCommentsTarget({ songId: '72771' }, false)).sort(),
     ['name', 'query', 'resourceId'],
     '没有的字段就不进键：空串与缺键在宿主 hydrate 里同判（SongDetailContext.cpp:126-136）',
   );
+});
+
+test('the two comment doors differ only by route name and type', () => {
+  // 正门与侧门是**同一条载荷**换了两个值：上游 #94 之后宿主两页都吃那九个键（`ShellController.cpp:498-519`
+  // 与 docs/host-access.md），差别只在 `commentTab` 由路由名点亮、`music` 由 type 点亮
+  // （`SongDetailPage.qml:14-15`）。把这条钉住，是为了以后给某一扇门补键时不会只补一半。
+  const item = {
+    songId: '72771',
+    hash: hex32('a1'),
+    albumId: '5566',
+    album: '惊喜',
+    title: '海阔天空',
+    artist: 'Beyond',
+    artistRefs: [{ name: 'Beyond', id: '9527' }],
+    cover: 'https://c/1',
+  };
+  const full = songCommentsTarget(item, true);
+  const side = songCommentsTarget(item, false);
+  assert.equal(full.name, 'song-comments', '正门：路由名点亮 commentTab');
+  assert.equal(
+    full.query.type,
+    'music',
+    '正门的 type 必须是 music，否则 music 变假、外围那块又没了',
+  );
+  assert.equal(side.name, 'song-detail');
+  assert.equal(side.query.type, 'song');
+  assert.equal(full.resourceId, side.resourceId);
+  const rest = (q) =>
+    Object.keys(q)
+      .filter((key) => key !== 'type')
+      .sort()
+      .map((key) => key + '=' + q[key])
+      .join('&');
+  assert.equal(rest(full.query), rest(side.query), '除 type 外两扇门发的是同一份载荷');
 });
 
 test('no text exit splits a surrogate pair at its own budget', async () => {
@@ -7348,7 +7466,7 @@ test('no text exit splits a surrogate pair at its own budget', async () => {
   assert.ok(!orphan.test(row.title), '行内标题不许以孤立高位代理收尾');
   assert.equal(clampText('x'.repeat(20) + '😀', 21), 'x'.repeat(20) + '😀');
   assert.ok(orphan.test(('x'.repeat(20) + '😀').slice(0, 21)), '对照：旧尺子在这一刀上会劈开');
-  const target = songCommentsTarget({ songId: '72771', title: 'd'.repeat(4095) + '😀😀' });
+  const target = songCommentsTarget({ songId: '72771', title: 'd'.repeat(4095) + '😀😀' }, false);
   assert.ok(!orphan.test(target.query.title), '发给宿主路由的 title 不许带残缺码位');
   assert.equal(Array.from(target.query.title).length, 4096, '宿主那把 4096 的上界没挪');
   // 反向对照：纯 BMP（ASCII 与汉字，码元数等于码点数）时结果与旧尺子逐字相同 —— 这条闸没换算法。
@@ -7386,6 +7504,42 @@ test('canOpenComments refuses the ids the comments page turns into 0', () => {
   assert.equal(canOpenComments({ songId: '007' }), true, '前导零宿主 parse 得 7，不算脏号');
   assert.equal(canOpenComments({ songId: ' 007 ' }), false, '带空白的是没钳过的形状，宁可不开');
   assert.equal(canOpenComments(null), false);
+});
+
+test('the comments exit is the one place a hash reaches the host in its source case', () => {
+  // 钉住一条可复现的形状分叉（2026-12-25 追「侧门评论区内容与宿主不同」时挖出的第二条，
+  // docs/host-bug-report.md 的 H7 小节末记着取证）。上游 H7 解释的是页面**少一整块外围**，
+  // 解释不了评论条目本身；这一条是插件自己的账，改哪层未定 —— 所以这条断言钉现状、不判对错。
+  const UPPER = 'A1B2C3D4E5F60718293A4B5C6D7E8F90';
+  // 酷狗回包是大写十六进制（宿主库里那一行 `track_key = kugou:<hash>/<HASH>` 的第二段就是它）。
+  const fresh = toCandidate(
+    { hash: UPPER, id: '611315678', title: '海阔天空', artist: 'Beyond', duration_ms: 326000 },
+    '',
+  );
+  assert.equal(fresh.hash, UPPER, '源头不折叠：kugou.ts:66 的 clampText 只 trim 截断，不动大小写');
+  // 落盘与读回都过 `normalizeCandidate`（cache.ts:123 强制小写），而且**写入侧**就折了 ——
+  // 分叉不是「磁盘改了它」，是缓存这一层从不保留原形。
+  const box = buildCacheBox({
+    prompt: '',
+    plan: { artists: [], songs: [], lang: '' },
+    candidates: [fresh],
+    savedAt: 1700000000000,
+  });
+  const restored = normalizeCache(box).rows[0];
+  assert.equal(restored.hash, UPPER.toLowerCase(), '重启回填的那一行是小写形状');
+  // 另两条出口各自折过小写（queue.ts:143、view.ts:165），所以与回填行同形，分叉不外溢到播放与高亮。
+  assert.equal(toQueueTrack(fresh).hash, restored.hash, '入队载荷已经统一成小写');
+  assert.equal(projectRows([fresh])[0].resourceId, 'kugou:' + restored.hash, '行键同理');
+  // 只有评论载荷原样转发（detail.ts:92 的 `put(query, 'hash', clip(item.hash, 64))`），
+  // 宿主那头也不折叠：SongDetailContext.cpp:128 直接取 query，SocialClient.cpp:76-77 原样发请求。
+  assert.equal(songCommentsTarget(fresh, true).query.hash, UPPER);
+  assert.equal(songCommentsTarget(restored, true).query.hash, restored.hash);
+  assert.notEqual(
+    songCommentsTarget(fresh, true).query.hash,
+    songCommentsTarget(restored, true).query.hash,
+    '已知分叉：同一首歌，页面刚生成与重启回填后送出两个 hash 形状。' +
+      '这条哪天变成相等就是修好了，届时把它换成「四处出口同形」的不变量断言',
+  );
 });
 
 // ── T4/T5：收藏（写「我喜欢的音乐」云歌单）────────────────────────────────

@@ -74,22 +74,35 @@ export const isUsableSongId = (value: string | undefined): boolean =>
  * 队列行的身份键：有可用歌曲号就用它，否则退回 hash 键。
  *
  * 用歌曲号不是为了好看，是为了宿主「播放历史 › 最近」能把本机行和云端记录合成一条
- * （`docs/host-bug-report.md` H9）。宿主那侧的链路：
+ * （`docs/host-bug-report.md` H9）。宿主**修复前**那侧的链路（行号是 0.1.16 那一份，留作证据）：
  * - `PlaybackTrack::stableKey()`（services/library/PlaybackTrack.h:56-63）给 `id="kugou:<hash>"` 的行
  *   出生成 `kugou:<hash>/<HASH>`，宿主自己曲库的行是 `<MixSongID>/<HASH>`。
- * - 读回时 `historyTrackSong()`（modules/EchoMusic/History/HistoryService.cpp:15-35）的固定键列表
- *   **不含顶层 `song_id`**，`PlaybackTrack::fromDomain()`（services/library/PlaybackTrack.cpp:98-101）
- *   又从 id 重算 `songId = id.toULongLong()` —— 非数字 id ⇒ songId=0。它随后确实会读
- *   `catalogMetadata.cloud_source.song_id`（:99-101）覆盖回去，但插件载荷的自定义键被宿主收进
+ * - 读回时 `historyTrackSong()`（旧 `HistoryService.cpp:15-35`）的固定键列表**不含顶层 `song_id`**，
+ *   `PlaybackTrack::fromDomain()` 又从 id 重算 `songId = id.toULongLong()` —— 非数字 id ⇒ songId=0。
+ *   它确实会读 `catalogMetadata.cloud_source.song_id` 覆盖回去，但插件载荷的自定义键被宿主收进
  *   `catalogMetadata.plugin_data`（modules/EchoMusic/PluginSdk/EchoPluginPlaylist.cpp:83-84），
  *   顶层没有 `cloud_source`，这条路对本插件不通 —— 别指望用 `data` 塞歌曲号绕过去。
- * - `normalizeHistoryEntry()`（HistoryService.cpp:50-67）把「非可用数字号」（非十进制**或十进制零值**）、
- *   `local_path` 为空、且 hash 非空的 id 改写成 `cloud:<hash>`；可用十进制号在 :56 就早返回，不受改写
- *   （`local_path` 非空或 hash 为空也各自早返回，:56 与 :59）。
- * - `groupKey()`（modules/EchoMusic/History/HistoryRecentSource.cpp:11-27）优先 `catalog:<songId>`、
- *   拿不到才 `audio:<hash>` —— 本机行 `audio:<hash>`、云端行 `catalog:<songId>`，两个键就是两行，
- *   而且 `next()`（:248-250）只把 `songId` 非零的行凑进云端批删，成对记录删一次只掉一边。
+ * - `normalizeHistoryEntry()` 把「非可用数字号」（非十进制**或十进制零值**）、`local_path` 为空、
+ *   且 hash 非空的 id 改写成 `cloud:<hash>`；可用十进制号早早返回，不受改写。
+ * - `groupKey()` 优先 `catalog:<songId>`、拿不到才 `audio:<hash>` —— 本机行 `audio:<hash>`、
+ *   云端行 `catalog:<songId>`，两个键就是两行，而且批删只把 `songId` 非零的行凑进云端那趟，
+ *   成对记录删一次只掉一边。
  * 十进制 id 让本机行也拿到 `catalog:<songId>`，与云端行同键，合并与删除一起恢复。
+ *
+ * **2026-12-25 上游已修（#93 · 宿主 `35d285bb`），绕法仍然留着**，两件事分开看：
+ * - 修的是**投影**：`historyTrackSong()` 现在转发顶层 `song_id`（`HistoryService.cpp:16-37`，键在 `:26`），
+ *   `toCatalog()` 现在输出它（`PlaybackTrack.cpp:195`），重算改走新的 `songVersionId()`
+ *   （`services/library/SongIdentity.h:8-19`：顶层 `song_id` → `metadata.cloud_source.song_id` → `id.toULongLong()`），
+ *   `fromDomain()` 在 `PlaybackTrack.cpp:98` 用它，`normalizeHistoryEntry()` 在 `HistoryService.cpp:55` 用它，
+ *   `groupKey()` 改成显式收 catalog（`HistoryRecentSource.cpp:11-26`，`record.songId` 在 `:106-107`），
+ *   批删同键（`:251-252`）。于是**不透明 id `kugou:<hash>` 也能靠顶层 `songId` 合并**——上游用例
+ *   `tests/qt/HistoryTest.cpp:1277-1343`（`pluginHistoryMergesAndDeletesBySongId`）用的就是这种 id，
+ *   还在 `plugin_data.song_id` 里故意塞了一个不同的号（`:1300`）证明宿主不读它。
+ * - 留的是**版本判定**：`35d285bb` 落在 CHANGELOG 的 `[0.1.17] - 2026-12-25` 之内，0.1.17 既有含修复的
+ *   构建也有不含的，`ctx.host.version` 分不出来，而这条链路又没有可探测的运行时闸（历史合并不是插件
+ *   能问的能力）。退回 `kugou:<hash>` 会把没升级的用户重新推进「成对出现 + 删一次只掉一边」。
+ *   十进制 id 在修复后的宿主上也没有副作用：`songVersionId` 第一档就吃顶层 `song_id`，与 id 形状无关，
+ *   且它同时是 H6 起播身份键要求的形状（见下面那段）。
  *
  * 判据与 `isUsableSongId` 同一条尺子（见上面 R66 D-04 那段：它不是宿主等价闸，宁可退回 hash 键），
  * 签名也照它收 `string | undefined`。改的只是**入队 id**，页面行身份不变：仍是 `view.ts` 的
@@ -117,13 +130,15 @@ export const queueTrackId = (hash: string, songId: string | undefined): string =
  *    两边对不上，**改写就发生在被丢弃的这条信号上**，永远不会重来。
  * 结果：解析到的 URL 从不交给播放器，`m_loading` 只有失败/停止路径会清（无看门狗），界面就一直转圈。
  * 我们这份载荷是唯一踩中的形状：宿主自己曲库的行 id 就是十进制 MixSongID，
- * `t.songId = t.id.toULongLong()`（services/library/PlaybackTrack.cpp:98）出生即非零，所以从不翻转；
+ * `t.songId = songVersionId(s)`（services/library/PlaybackTrack.cpp:98，第三档回落到 `id.toULongLong()`，见 SongIdentity.h:18）出生即非零，所以从不翻转；
  * 云盘走 startCloud（不经 privilege_lite），本地曲目同步就发 resolved。这也是宿主自己没暴露它的原因。
- * 已知残留：`toCatalog()` 不输出 song_id，`fromDomain()` 又从 id 重算，经这两道投影重建的曲目会退回
- * songId=0（当前插件队列直链不经它们）——修在宿主侧才是终局，值得单独报上游。
- * 同一根因家族还有历史重复：非数字 id 在读回时被 `normalizeHistoryEntry` 改写、在合并键上退成
- * `audio:<hash>`，所以插件播过的歌在「播放历史 › 最近」会与云端记录成对出现。绕法见 `queueTrackId`，
- * 宿主侧根修登记为 `docs/host-bug-report.md` H9。
+ * 曾经的已知残留——`toCatalog()` 不输出 song_id、`fromDomain()` 又从 id 重算，经这两道投影重建的曲目
+ * 会退回 songId=0（当前插件队列直链不经它们）——**上游已在 `35d285bb` 修掉**：`toCatalog()` 现在发
+ * 顶层 `song_id`（`PlaybackTrack.cpp:195`），`fromDomain()` 走 `songVersionId()`（`:98`，
+ * `SongIdentity.h:8-19`）优先吃它。同一根因家族还有历史重复（非数字 id 读回被 `normalizeHistoryEntry`
+ * 改写、合并键退成 `audio:<hash>`，插件播过的歌在「播放历史 › 最近」与云端记录成对出现）也一并修了，
+ * 见上面 `queueTrackId` 那段与 `docs/host-bug-report.md` H9。本文件仍按原样发 songId：H6 这条与宿主
+ * 版本无关，插件侧这一笔不是绕法而是必需。
  */
 
 /**

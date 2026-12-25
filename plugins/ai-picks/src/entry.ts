@@ -574,13 +574,26 @@ export function createController(ctx: EchoPluginContext): Controller {
       say('danger', text);
       return { ok: false, error: text };
     }
-    return openPage(songCommentsTarget(item));
+    return openPage(songCommentsTarget(item, commentsRouteReady()));
+  };
+
+  /**
+   * 宿主有没有把评论页**正门**开放给插件（上游 #94：`song-comments` 进白名单，宿主 0.1.17 起）。
+   * 每次点都现问而不缓存：在册与否是宿主当前路由表的状态，页面装载顺序能影响它。
+   * `available()` 不过授权闸（`EchoPluginNavigation.cpp:38-49` 只看 scope 是否 active 与路由是否
+   * 在册），所以这一问不会提前弹框；问不到名字就走侧门。
+   */
+  const commentsRouteReady = (): boolean => {
+    const nav = ctx.ui.navigation;
+    if (!nav || typeof nav.available !== 'function') return false;
+    const routes = nav.available();
+    return Array.isArray(routes) && routes.indexOf('song-comments') >= 0;
   };
 
   /**
    * 把一次跳转落到宿主路由上。成功不发声（与播放、插队同一条口径，用户 2026-12-24 第二项），
    * 失败必须落一条 toast —— 页面不读命令返回值，静默拒绝就等于那颗按钮坏了。
-   * 载荷闸在调用方：路由名与 id 形状越界宿主一律 `InvalidArgument`（`EchoPluginNavigation.cpp:48-73`），
+   * 载荷闸在调用方：路由名与 id 形状越界宿主一律 `InvalidArgument`（`EchoPluginNavigation.cpp:66-91`），
    * 先自己判过才说得出人话（「这首歌没有可用的歌手号」vs 宿主那句 `InvalidArgument`）。
    * 这里**不**接 epoch 守卫：本命令一个状态都不写，迟到的只可能是一句失败提示，而它说的仍是
    * 用户刚做过的那次点击。`ai.openComments` 不同 —— 它 await 完才知道要跳哪一页，世代一变

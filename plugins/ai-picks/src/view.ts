@@ -123,8 +123,8 @@ export function mergeView(current: ViewQuery, patch: Record<string, JsonValue>):
 const ARTIST_LINK_MAX = 4;
 
 /**
- * 行内歌手链接。优先级与宿主 `catalogArtistLinks`（`PlaybackTrack.cpp:44-59`）逐条同形：
- * 有 refs 一律按 refs 走，refs 空了才拿点名字串按 `[/,，]` 拆（宿主 :54 那个正则），
+ * 行内歌手链接。优先级与宿主 `catalogArtistLinks`（`PlaybackTrack.cpp:45-60`）逐条同形：
+ * 有 refs 一律按 refs 走，refs 空了才拿点名字串按 `[/,，]` 拆（宿主 :55 那个正则），
  * 每颗各钳 `LIMITS.artistText`（不是整串钳 —— 整串钳会把后面的歌手连名字一起削掉）。
  * 名字为空的条目丢掉：芯片画出来是颗点得动的空白。
  * 每颗都必须带 `id` 键，空串也要 —— 宿主 `EchoArtistLinks` 逐委托读 `.id`，缺字段每次重评估都抛。

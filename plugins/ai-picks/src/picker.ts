@@ -14,7 +14,7 @@ export interface Candidate {
   songId: string;
   /**
    * 酷狗行的 `artists[]`（ArtistRef{id, name}）。宿主发行内歌手链接用的就是同一份东西
-   * （`PlaybackTrack.cpp:44-59` 的 `catalogArtistLinks`），所以这里逐条留 `{name, id}` 而不是只留名字串。
+   * （`PlaybackTrack.cpp:45-60` 的 `catalogArtistLinks`），所以这里逐条留 `{name, id}` 而不是只留名字串。
    * id 在入站那一层就判过型：非十进制 / 全零 / 非字符串一律抹成空串 —— 目标页自己 `toULongLong`
    * 判零（`ArtistDetailContext.cpp:391-394`），留着只会点出个「歌手标识无效」的坏页；空串的 chip
    * 由宿主 `EchoArtistLinks.navigable`（:39-41）自己禁掉。名字串仍由本数组拼出，两处不许分叉。
