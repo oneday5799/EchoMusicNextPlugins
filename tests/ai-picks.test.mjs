@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { loadContract } from '../packages/tools/contract.mjs';
@@ -54,7 +52,7 @@ test('manifest pins the plan-bound values exactly', () => {
   assert.equal(MANIFEST.schemaVersion, 1);
   assert.equal(MANIFEST.id, 'ai-picks');
   assert.equal(MANIFEST.name, 'AI 推歌');
-  assert.equal(MANIFEST.version, '1.0.0');
+  assert.equal(MANIFEST.version, '1.0.1');
   assert.equal(MANIFEST.description, '今天想听什么心情的歌呢？一句话描述，AI帮你推荐哦~');
   assert.equal(MANIFEST.author, 'Oneday5799');
   assert.equal(MANIFEST.license, 'MIT');
@@ -63,21 +61,15 @@ test('manifest pins the plan-bound values exactly', () => {
   assert.equal(MANIFEST.entry, 'entry.mjs');
   assert.equal(MANIFEST.requires.hostVersion, '>=0.1.17');
   assert.equal(MANIFEST.requires.sdkVersion, '>=1.0.0 <2.0.0');
-  // 1.0.0 已发布（AGENTS.md：已发布版本带 distribution，未发布的不写该字段）。
-  // 这里钉的是「发布后清单自洽」：URL 沿用 <id>-v<version> 命名、哈希是 64 位小写十六进制，
-  // 且本地存在构建包时逐字节核对 —— 包不进版本库，所以那条只能在本地跑通，缺失即跳过。
-  const expectedArtifact = `https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/${MANIFEST.id}-v${MANIFEST.version}/${MANIFEST.id}-${MANIFEST.version}.echomod`;
+  // 1.0.1 还没发布：AGENTS.md 的口径是「已发布版本带 distribution，未发布的不写该字段」，
+  // Release URL 与 sha256 要等 `echo-plugin publish-manifest` 从**实际包**里提。这里反过来钉
+  // 「别提前填」：手填一个还不存在的附件地址，安装方按清单下载就直接失败。
+  // 已发布那一版（1.0.0）的清单自洽由 `npm run check:published --scope third-party` 在线上核。
   assert.equal(
-    MANIFEST.distribution.artifact,
-    expectedArtifact,
-    'Release URL 必须沿用 <id>-v<version> 命名',
+    MANIFEST.distribution,
+    undefined,
+    '未发布版本不得带 distribution —— URL/哈希只能来自发布时的实际包',
   );
-  assert.match(MANIFEST.distribution.sha256, /^[0-9a-f]{64}$/, 'sha256 必须是 64 位小写十六进制');
-  const pack = new URL(`../dist/${MANIFEST.id}-${MANIFEST.version}.echomod`, import.meta.url);
-  if (existsSync(pack)) {
-    const digest = createHash('sha256').update(readFileSync(pack)).digest('hex');
-    assert.equal(digest, MANIFEST.distribution.sha256, '清单哈希必须与实际包一致');
-  }
   assert.deepEqual(MANIFEST.capabilities, ['kugouApi', 'navigation', 'unrestrictedNetwork']);
   assert.deepEqual(MANIFEST.contexts, ['main']);
   assert.deepEqual(MANIFEST.tags, ['AI', '歌单', 'playlist']);
@@ -3089,6 +3081,22 @@ const HOST_ROUTES = [
 /** 旧宿主：同一份表里少一个 `song-comments`，评论页只剩 `song-detail` 那条侧门。 */
 const OLD_HOST_ROUTES = HOST_ROUTES.filter((name) => name !== 'song-comments');
 
+/**
+ * 演宿主 `available()` 在真机上的返回形状。C++ 侧签名是 `QStringList`
+ * （`EchoPluginHost.h` 的 `Q_INVOKABLE QStringList available() const`），Qt 6 交给插件 JS 的不是
+ * 原生数组而是序列对象 —— 真机 2026-12-25 实测 `Array.isArray` 为假、`constructor.name` 却是
+ * `"Array"`、`length` 23、下标与 `indexOf` 都可读。桩只留 `length` + 下标这两样，
+ * 用例才不会靠 `indexOf` 或 `Array.isArray` 蒙过去。
+ */
+function hostSequence(values) {
+  const seq = { length: values.length };
+  values.forEach((value, i) => {
+    seq[i] = value;
+  });
+  Object.defineProperty(seq, 'constructor', { value: Array, enumerable: false });
+  return seq;
+}
+
 function fullHost(script) {
   const conf = script || {};
   // 宿主把 `currentAccountUserId()` 折成字符串给出，**未登录是 '0'**（EchoPluginKugou.cpp:115-120）。
@@ -3402,7 +3410,13 @@ function fullHost(script) {
       navigation: {
         // `available()` 不看授权（宿主 :38-47 只过 scope.active 与路由在册），桩同形：
         // 默认列整份白名单，`conf.routes` 给表就按表回，插件据此在正门与侧门之间挑一条。
-        available: () => (conf.routes === undefined ? HOST_ROUTES.slice() : conf.routes.slice()),
+        // `conf.routesRaw` 给**值**就原样回（不 slice、不补形）—— 用来演真机那个非数组的序列对象。
+        available: () =>
+          conf.routesRaw !== undefined
+            ? conf.routesRaw
+            : conf.routes === undefined
+              ? HOST_ROUTES.slice()
+              : conf.routes.slice(),
         navigate: (target) => {
           state.navigations.push(JSON.parse(JSON.stringify(target ?? null)));
           if (conf.navigateFail) return failOp(conf.navigateFail, conf.navigateCode);
@@ -7246,6 +7260,33 @@ test('ai.openComments falls back to the song-detail side door on an old host', a
     Object.keys(target.query).sort(),
     '同一行在两扇门上带同样的键，只有值不同',
   );
+});
+
+test('ai.openComments reads available() as a host sequence, not a JS array', async () => {
+  // 真机 2026-12-25：宿主回的是 QStringList 经 Qt 6 交来的序列对象，`Array.isArray` 判假。
+  // 早先那版闸写成 `Array.isArray(routes) && routes.indexOf(...)`，在**每台**真机上恒假 ——
+  // 正门永远走不到，全部退回侧门，而单测里桩回的是真数组，一条都抓不到。
+  const seq = hostSequence(HOST_ROUTES);
+  assert.equal(Array.isArray(seq), false, '桩本身必须不是真数组，否则这条用例演不出真机形状');
+  const state = await readyHost({ routesRaw: seq });
+  await state.commands['ai.openComments']({ index: 0 });
+  assert.equal(
+    state.navigations[0].name,
+    'song-comments',
+    '只有 length 与下标的序列对象，也要读得出 song-comments',
+  );
+  // 旧宿主的同形状表里没有那个名字，仍然退侧门 —— 闸换的是读法，不是判据。
+  const old = await readyHost({ routesRaw: hostSequence(OLD_HOST_ROUTES) });
+  await old.commands['ai.openComments']({ index: 0 });
+  assert.equal(old.navigations[0].name, 'song-detail', '序列对象里问不到正门就退侧门');
+  // 空表与「压根没回东西」都不能把跳转丢了：闸退化成侧门，用户至少还看得到评论区。
+  const none = await readyHost({ routesRaw: hostSequence([]) });
+  await none.commands['ai.openComments']({ index: 0 });
+  assert.equal(none.navigations[0].name, 'song-detail', '空表按问不到处理');
+  const empty = await readyHost({ routesRaw: null });
+  const result = await empty.commands['ai.openComments']({ index: 0 });
+  assert.deepEqual(result, { ok: true, error: '' }, '空值不抛，命令照样回成功');
+  assert.equal(empty.navigations[0].name, 'song-detail', '问不到就当旧宿主，别把跳转丢了');
 });
 
 test('ai.openComments leaves out the facts the row does not have', async () => {

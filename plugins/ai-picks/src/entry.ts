@@ -540,6 +540,30 @@ export function createController(ctx: EchoPluginContext): Controller {
   };
 
   /**
+   * 宿主有没有把评论页**正门**开放给插件（上游 #94：`song-comments` 进白名单，宿主 0.1.17 起）。
+   * 每次点都现问而不缓存：在册与否是宿主当前路由表的状态，页面装载顺序能影响它。
+   * `available()` 不过授权闸（`EchoPluginNavigation.cpp:38-49` 只看 scope 是否 active 与路由是否
+   * 在册），所以这一问不会提前弹框；问不到名字就走侧门。
+   *
+   * 声明排在 `openComments` 之前：宿主对「先调用后声明」的 const 会落一条
+   * `WARN [qt.qml.usedbeforedeclared]`（真机 2026-12-25），日志里混进一条与本插件无关的告警。
+   *
+   * 判定**不能用 `Array.isArray` 当闸**：`available()` 在 C++ 侧返回 `QStringList`，Qt 6 交给 JS 的
+   * 是一个「像数组的序列对象」—— 真机 2026-12-25 实测 `Array.isArray` 为假、而
+   * `constructor.name === "Array"`、`length` 23、下标可读。写成 `Array.isArray(...) && indexOf(...)`
+   * 会在每台真机上恒假，正门永远走不到。这里只认 `length` + 下标这两样序列对象也有的东西。
+   */
+  const commentsRouteReady = (): boolean => {
+    const nav = ctx.ui.navigation;
+    if (!nav || typeof nav.available !== 'function') return false;
+    const routes = nav.available();
+    const n = Number(routes && routes.length);
+    if (!Number.isFinite(n)) return false;
+    for (let i = 0; i < n; i++) if (routes[i] === 'song-comments') return true;
+    return false;
+  };
+
+  /**
    * 「点这行看评论」。单独抽出来是因为 `handle` 不是 async 方法（其余分支靠 `.then` 或
    * 直接返回 async 调用的 promise），而这里要两次 await 才知道跳哪一页。
    */
@@ -575,19 +599,6 @@ export function createController(ctx: EchoPluginContext): Controller {
       return { ok: false, error: text };
     }
     return openPage(songCommentsTarget(item, commentsRouteReady()));
-  };
-
-  /**
-   * 宿主有没有把评论页**正门**开放给插件（上游 #94：`song-comments` 进白名单，宿主 0.1.17 起）。
-   * 每次点都现问而不缓存：在册与否是宿主当前路由表的状态，页面装载顺序能影响它。
-   * `available()` 不过授权闸（`EchoPluginNavigation.cpp:38-49` 只看 scope 是否 active 与路由是否
-   * 在册），所以这一问不会提前弹框；问不到名字就走侧门。
-   */
-  const commentsRouteReady = (): boolean => {
-    const nav = ctx.ui.navigation;
-    if (!nav || typeof nav.available !== 'function') return false;
-    const routes = nav.available();
-    return Array.isArray(routes) && routes.indexOf('song-comments') >= 0;
   };
 
   /**
