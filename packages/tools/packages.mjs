@@ -13,6 +13,7 @@ import {
   access,
 } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { preparePlatformHelpers } from './platform-helpers.mjs';
 import { applyNativeBundle } from './native-shaders.mjs';
 import Ajv from 'ajv/dist/2020.js';
 import { parse } from 'acorn';
@@ -269,6 +270,7 @@ export async function buildPackage(source, outputRoot, { version } = {}) {
           'modules',
           'pendingRequirements',
           'pendingChangelog',
+          'platformHelper',
         ].includes(key),
     ) ||
     !Array.isArray(config.assets)
@@ -387,6 +389,8 @@ export async function buildPackage(source, outputRoot, { version } = {}) {
       if (await exists(path.join(nativeBundle, 'index.json')))
         await applyNativeBundle(staging, nativeBundle, manifest.id);
     }
+    if (Object.hasOwn(config, 'platformHelper'))
+      await preparePlatformHelpers(staging, config.platformHelper);
     await validatePackage(staging);
     if (await exists(destination)) {
       backup = `${destination}.previous-${randomUUID()}`;
@@ -430,10 +434,13 @@ export async function localPackages(root) {
   }
   return result;
 }
-export async function buildIndex(root) {
+export async function buildIndex(root, localStages = new Map()) {
   const destinations = [];
-  for (const { source } of await localPackages(root)) {
-    const destination = await buildPackage(source, path.join(root, 'dist'));
+  for (const { source, manifest: authored } of await localPackages(root)) {
+    const destination = await buildPackage(
+      localStages.get(authored.id) ?? source,
+      path.join(root, 'dist'),
+    );
     const manifest = await readJson(path.join(destination, 'manifest.json'));
     await packPluginArchive(
       destination,

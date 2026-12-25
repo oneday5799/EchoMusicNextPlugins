@@ -97,14 +97,18 @@
       "path": "plugins/echo-remote-win"
     },
     {
+      "id": "ai-picks",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/ai-picks"
+    },
+    {
       "id": "std-vip-gift",
       "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
       "path": "plugins/std-vip-gift"
     },
     {
-      "id": "ai-picks",
-      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
-      "path": "plugins/ai-picks"
+      "id": "xiaomi-cast",
+      "path": "plugins/xiaomi-cast"
     }
   ]
 }
