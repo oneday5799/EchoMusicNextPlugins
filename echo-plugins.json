@@ -76,6 +76,11 @@
       "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
       "path": "plugins/ai-picks"
     },
-    { "id": "xiaomi-cast", "path": "plugins/xiaomi-cast" }
+    { "id": "xiaomi-cast", "path": "plugins/xiaomi-cast" },
+    {
+      "id": "pitch-shift",
+      "repo": "https://github.com/oneday5799/EchoMusicNextPlugins",
+      "path": "plugins/pitch-shift"
+    }
   ]
 }

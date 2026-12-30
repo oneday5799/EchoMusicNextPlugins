@@ -1,0 +1,66 @@
+{
+  "format": "echomod",
+  "schemaVersion": 1,
+  "id": "pitch-shift",
+  "name": "简易升降调音效引擎",
+  "version": "1.0.0",
+  "description": "一个简易的升降调音效引擎，可以按半音对音乐进行升降调。安装插件并授权后到右下角「音效-音效引擎」启用引擎即可。",
+  "author": "Oneday5799",
+  "license": "MIT",
+  "icon": "icon.svg",
+  "kind": "qml-js",
+  "entry": "entry.mjs",
+  "requires": {
+    "hostVersion": ">=0.1.18",
+    "sdkVersion": ">=1.0.0 <2.0.0",
+    "platforms": [
+      "linux-arm64",
+      "linux-x64",
+      "macos-arm64",
+      "macos-x64",
+      "windows-arm64",
+      "windows-x64"
+    ],
+    "features": [
+      "lifecycle",
+      "operations",
+      "storage",
+      "storage.removeOnUninstall",
+      "manifest.platforms",
+      "audio.dsp.install",
+      "audio.dsp.removeOnUninstall",
+      "ui.toast"
+    ]
+  },
+  "capabilities": ["dspInstall"],
+  "contexts": ["main"],
+  "tags": ["音效", "变调", "DSP"],
+  "distribution": {
+    "targets": {
+      "linux-arm64": {
+        "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/pitch-shift-v1.0.0/pitch-shift-1.0.0-linux-arm64.echomod",
+        "sha256": "b3dea5e0dd373e39266ebda0dc40cee92edf180b82bd6e0d8e76d2de9b4596c9"
+      },
+      "linux-x64": {
+        "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/pitch-shift-v1.0.0/pitch-shift-1.0.0-linux-x64.echomod",
+        "sha256": "39c7943107d9eabd9efe0d80a69d3577f449c44e577f82bc5cf0c9b526292d2f"
+      },
+      "macos-arm64": {
+        "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/pitch-shift-v1.0.0/pitch-shift-1.0.0-macos-arm64.echomod",
+        "sha256": "1060a1c0f4c87f60ea806f17ff28ff00bec8c378b0dda3637316a587529661f7"
+      },
+      "macos-x64": {
+        "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/pitch-shift-v1.0.0/pitch-shift-1.0.0-macos-x64.echomod",
+        "sha256": "4e415514352a23ae8b24df82a16661ed3dd528a1813620f55141ceaa0bd3a6cd"
+      },
+      "windows-arm64": {
+        "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/pitch-shift-v1.0.0/pitch-shift-1.0.0-windows-arm64.echomod",
+        "sha256": "b00840ec4d7aa1be4ea935a3c4220d93120a7e727a7ccaa06bf61af88dbb7ae7"
+      },
+      "windows-x64": {
+        "artifact": "https://github.com/oneday5799/EchoMusicNextPlugins/releases/download/pitch-shift-v1.0.0/pitch-shift-1.0.0-windows-x64.echomod",
+        "sha256": "69d30db52fb3d1336c5d7c4e17110b23dc9e0954042bfb9ab55696227d892183"
+      }
+    }
+  }
+}
