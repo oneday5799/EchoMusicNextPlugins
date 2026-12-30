@@ -29,6 +29,7 @@ test('manifest passes tool validation and pins six targets', async () => {
     'storage',
     'manifest.platforms',
     'audio.dsp.install',
+    'audio.dsp.removeOnUninstall',
     'ui.toast',
   ])
     assert.ok(manifest.requires.features.includes(feature), feature);

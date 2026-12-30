@@ -27,6 +27,7 @@
       "storage",
       "manifest.platforms",
       "audio.dsp.install",
+      "audio.dsp.removeOnUninstall",
       "ui.toast"
     ]
   },
