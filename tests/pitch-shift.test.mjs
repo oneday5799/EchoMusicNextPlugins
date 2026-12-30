@@ -21,7 +21,8 @@ const TARGETS = [
 test('manifest passes tool validation and pins six targets', async () => {
   assert.equal(manifest.id, 'pitch-shift');
   assert.equal(manifest.name, '简易升降调音效引擎');
-  assert.deepEqual(manifest.requires.platforms, TARGETS);
+  // 发布态清单由 publish-manifest 生成，platforms 按字母序重排——键集合须与六目标一致
+  assert.deepEqual([...manifest.requires.platforms].sort(), [...TARGETS].sort());
   assert.deepEqual(manifest.capabilities, ['dspInstall']);
   for (const feature of [
     'lifecycle',
@@ -47,8 +48,19 @@ test('every declared feature and capability exists in the host contract', () => 
     assert.ok(contract.capabilities.includes(capability), `capability ${capability}`);
 });
 
-test('unreleased manifest carries no distribution block', () => {
-  assert.equal(manifest.distribution, undefined);
+test('published manifest carries a six-target distribution block', () => {
+  const targets = manifest.distribution.targets;
+  assert.deepEqual(Object.keys(targets).sort(), [...TARGETS].sort());
+  for (const [target, entry] of Object.entries(targets)) {
+    assert.match(
+      entry.artifact,
+      new RegExp(
+        `^https://github\\.com/oneday5799/EchoMusicNextPlugins/releases/download/` +
+          `pitch-shift-v1\\.0\\.0/pitch-shift-1\\.0\\.0-${target}\\.echomod$`,
+      ),
+    );
+    assert.match(entry.sha256, /^[0-9a-f]{64}$/);
+  }
 });
 
 test('distribution targets must match the six platforms once published', async () => {
