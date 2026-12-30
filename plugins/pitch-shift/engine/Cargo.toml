@@ -1,0 +1,29 @@
+[package]
+name = "echo-pitch-shift-dsp"
+version = "1.0.0"
+edition = "2024"
+description = "EchoMusicNext 变调 DSP Provider：按半音移调，播放速度不变"
+license = "MIT"
+publish = false
+
+# 本 crate 自成一个 workspace；vendor/soundtouch-rs 只是路径依赖，不是成员。
+[workspace]
+
+[lib]
+name = "echo_pitch_shift_dsp"
+# cdylib 是交给宿主导入的动态库；rlib 只为让集成测试能链接到 ABI 表。
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = "1"
+soundtouch-rs = { path = "vendor/soundtouch-rs" }
+
+[dev-dependencies]
+libloading = "0.8"
+# 集成测试要按宿主的方式解析 state / manifest JSON
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3

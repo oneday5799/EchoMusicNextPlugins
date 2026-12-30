@@ -1,0 +1,11 @@
+简易升降调音效引擎插件 (pitch-shift)
+Copyright (c) 2026 Oneday5799
+
+插件源码（src/、qml/、tests/）采用 MIT 许可证，全文见同目录 LICENSE。
+
+随包的原生音效引擎 echo_pitch_shift_dsp 静态链接了 LGPL-2.1 许可的
+soundtouch-rs（https://github.com/apoint123/soundtouch-rs，宿主同源
+vendored 副本），其中 src/spectral/ 改编自 MIT 许可的 Signalsmith Stretch
+(https://github.com/Signalsmith-Audio/signalsmith-stretch)。完整 LGPL-2.1
+正文见同目录 LICENSES/LGPL-2.1.txt。对应完整源码以 tag `pitch-shift-v*`
+（与本包版本一致）公开于 https://github.com/oneday5799/EchoMusicNextPlugins。

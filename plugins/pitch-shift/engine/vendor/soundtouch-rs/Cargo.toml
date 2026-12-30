@@ -1,0 +1,29 @@
+[package]
+name = "soundtouch-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+thiserror = "2.0.18"
+wide = "1.5.0"
+realfft = { version = "3.4.0", optional = true }
+
+[features]
+default = ["spectral"]
+spectral = ["dep:realfft"]
+
+# 与宿主 vendored 副本的唯一差异：去掉了 [dev-dependencies] 与 [[bench]]。
+# Cargo 会解析路径依赖的开发依赖，而其中的 ffmpeg_audio 指向宿主工作区内部，
+# 在本仓库无法解析；对应的 examples/ 与 benches/ 也未拷入。同步引擎时只覆盖 src/。
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+items_after_statements = "allow"

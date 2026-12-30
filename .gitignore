@@ -7,8 +7,11 @@ build/
 *.tgz
 
 .planning
+.superpowers/
 contrib/team-pool-worker/.wrangler/
 contrib/team-pool-node/data/
+plugins/pitch-shift/engine/target
+build/pitch-shift/
 .zcode/
 
 # Release packages are local outputs; legacy tracked packages are removed by migration.

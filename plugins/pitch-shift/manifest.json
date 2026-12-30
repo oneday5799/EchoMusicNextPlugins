@@ -1,0 +1,36 @@
+{
+  "format": "echomod",
+  "schemaVersion": 1,
+  "id": "pitch-shift",
+  "name": "简易升降调音效引擎",
+  "version": "1.0.0",
+  "description": "一个简易的升降调音效引擎，可以按半音对音乐进行升降调。安装插件并授权后到右下角「音效-音效引擎」启用引擎即可。",
+  "author": "Oneday5799",
+  "license": "MIT",
+  "icon": "icon.svg",
+  "kind": "qml-js",
+  "entry": "entry.mjs",
+  "requires": {
+    "hostVersion": ">=0.1.18",
+    "sdkVersion": ">=1.0.0 <2.0.0",
+    "platforms": [
+      "windows-x64",
+      "windows-arm64",
+      "macos-x64",
+      "macos-arm64",
+      "linux-x64",
+      "linux-arm64"
+    ],
+    "features": [
+      "lifecycle",
+      "operations",
+      "storage",
+      "manifest.platforms",
+      "audio.dsp.install",
+      "ui.toast"
+    ]
+  },
+  "capabilities": ["dspInstall"],
+  "contexts": ["main"],
+  "tags": ["音效", "变调", "DSP"]
+}

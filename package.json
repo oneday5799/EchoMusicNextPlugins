@@ -25,7 +25,8 @@
     "check:published:official": "echo-plugin check-published --scope official",
     "check:published:third-party": "echo-plugin check-published --scope third-party",
     "build:folia": "echo-plugin build plugins/folia-lyrics-skin --out dist",
-    "build:xiaomi-cast": "node scripts/build-xiaomi-cast.mjs"
+    "build:xiaomi-cast": "node scripts/build-xiaomi-cast.mjs",
+    "build:pitch-shift": "node scripts/build-pitch-shift.mjs"
   },
   "devDependencies": {
     "@echomusicnext/plugin-sdk": "1.0.0",

@@ -1,0 +1,78 @@
+name: Build Pitch Shift
+on:
+  push:
+    tags:
+      - pitch-shift-v*
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要构建的 pitch-shift-v<version> 标签
+        required: true
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          [windows-2022, windows-11-arm, macos-26, macos-26-intel, ubuntu-22.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup override set stable
+      - if: matrix.runner == 'windows-11-arm'
+        run: rustup override set stable-aarch64-pc-windows-msvc
+      - run: npm ci --ignore-scripts
+      - run: node --test tests/pitch-shift.test.mjs
+      - run: >-
+          cargo test --release --locked
+          --manifest-path plugins/pitch-shift/engine/Cargo.toml
+          --target-dir build/pitch-shift
+      - run: npm run build:pitch-shift
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pitch-shift-${{ runner.os }}-${{ runner.arch }}
+          path: dist/pitch-shift-*.echomod
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pitch-shift-*
+          path: packages
+          merge-multiple: true
+      - name: Expect exactly six platform packages
+        run: |
+          count=$(ls packages/pitch-shift-*.echomod | wc -l)
+          [ "$count" -eq 6 ] || { echo "got $count packages, want 6" >&2; exit 1; }
+      - name: Tag must match plugin version
+        run: |
+          version=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("plugins/pitch-shift/manifest.json","utf8")).version)')
+          [ "$TAG" = "pitch-shift-v$version" ] || { echo "tag $TAG != version $version" >&2; exit 1; }
+      - name: Draft release with six attachments
+        run: >-
+          gh release create "$TAG" packages/pitch-shift-*.echomod
+          --draft --title "简易升降调音效引擎 ${TAG#pitch-shift-v}"
+          --notes "六平台自动构建产物（cargo test 与包校验已在各 runner 通过）。人工核对后转正式 Release，再走 publish-manifest 上架。"
+        env:
+          GH_TOKEN: ${{ github.token }}

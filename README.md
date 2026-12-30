@@ -50,6 +50,7 @@ prepare:source 将本地包和候选发布清单写入 dist/，只更新索引�
 - [自定义图标](plugins/custom-icon/README.md)：自定义窗口、托盘、快捷方式与任务栏图标。
 - [局域网遥控 (WIN)](plugins/echo-remote-win/README.md)：手机浏览器遥控播放、点歌与查看歌词（回环 webServer + 桥接程序，仅支持 Windows）。
 - [AI 推歌](plugins/ai-picks/README.md)：今天想听什么心情的歌呢？一句话描述，AI帮你推荐哦~（队列只写临时播放队列、收藏写进「我喜欢的音乐」，自备 API Key）。
+- [简易升降调音效引擎](plugins/pitch-shift/)：一个简易的升降调音效引擎，可以按半音对音乐进行升降调；安装插件并授权后到右下角「音效-音效引擎」启用引擎即可（需宿主 ≥0.1.18）。
 
 ## 许可证
 

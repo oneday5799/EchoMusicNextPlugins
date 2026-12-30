@@ -121,16 +121,18 @@
 
 除下表外，共享文件不得偏离 `upstream/main`；合并上游后逐项确认这些增量仍在。
 
-| 文件                                           | 增量                                                                                                                                              |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `package.json`                                 | `test` 脚本预加载 `tests/helpers/register-echo-sdk.mjs`；`check` 链加入 `node tests/helpers/qml-lint.mjs`                                         |
-| `tsconfig.json`、`packages/tools/packages.mjs` | `allowImportingTsExtensions: true`，允许源码用 `.ts` 后缀做相对导入                                                                               |
-| `packages/tools/packages.mjs`                  | `ECHO_MINIFY=1` 压缩入口模块                                                                                                                      |
-| `packages/tools/README.md`                     | `ECHO_MINIFY` 说明段                                                                                                                              |
-| `packages/sdk/index.d.ts`                      | Kugou 会员 DTO 的额外字段（`membership_grade`、`membership_score`、`annual_type_code`、`paid`、`paid_code`、`daily_quota`、`listening_speed` 等） |
-| `tests/tooling.test.mjs`                       | `ECHO_MINIFY` 用例；类字段与对象展开两条 `Unexpected token` 断言                                                                                  |
-| `echo-plugins.json`、`README.md`               | 自研插件的登记与链接                                                                                                                              |
-| `.gitignore`                                   | 不再忽略 `AGENTS.md`；新增忽略 `contrib/team-pool-worker/.wrangler/`、`contrib/team-pool-node/data/`、`.zcode/`                                   |
+| 文件                                           | 增量                                                                                                                                                                                        |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `package.json`                                 | `test` 脚本预加载 `tests/helpers/register-echo-sdk.mjs`；`check` 链加入 `node tests/helpers/qml-lint.mjs`；`scripts` 新增 `build:pitch-shift`                                               |
+| `tsconfig.json`、`packages/tools/packages.mjs` | `allowImportingTsExtensions: true`，允许源码用 `.ts` 后缀做相对导入                                                                                                                         |
+| `packages/tools/packages.mjs`                  | `ECHO_MINIFY=1` 压缩入口模块                                                                                                                                                                |
+| `packages/tools/README.md`                     | `ECHO_MINIFY` 说明段                                                                                                                                                                        |
+| `packages/sdk/index.d.ts`                      | Kugou 会员 DTO 的额外字段（`membership_grade`、`membership_score`、`annual_type_code`、`paid`、`paid_code`、`daily_quota`、`listening_speed` 等）                                           |
+| `tests/tooling.test.mjs`                       | `ECHO_MINIFY` 用例；类字段与对象展开两条 `Unexpected token` 断言                                                                                                                            |
+| `echo-plugins.json`、`README.md`               | 自研插件的登记与链接                                                                                                                                                                        |
+| `.gitignore`                                   | 不再忽略 `AGENTS.md`；新增忽略 `contrib/team-pool-worker/.wrangler/`、`contrib/team-pool-node/data/`、`plugins/pitch-shift/engine/target`、`build/pitch-shift/`、`.zcode/`、`.superpowers/` |
+| `.github/workflows/pitch-shift.yml`            | 自研新增：pitch-shift 六平台构建与 draft Release 工作流（tag `pitch-shift-v*` 触发，另支持手动补跑）                                                                                        |
+| `scripts/build-pitch-shift.mjs`                | 自研新增：pitch-shift 分平台打包脚本（暂存覆写 manifest/engine-meta 后 `echo-plugin build`）                                                                                                |
 
 ## 与上游同步
 
