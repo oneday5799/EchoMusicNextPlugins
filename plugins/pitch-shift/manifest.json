@@ -25,6 +25,7 @@
       "lifecycle",
       "operations",
       "storage",
+      "storage.removeOnUninstall",
       "manifest.platforms",
       "audio.dsp.install",
       "audio.dsp.removeOnUninstall",

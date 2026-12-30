@@ -82,6 +82,7 @@ plugins/pitch-shift/
       "lifecycle",
       "operations",
       "storage",
+      "storage.removeOnUninstall",
       "manifest.platforms",
       "audio.dsp.install",
       "audio.dsp.removeOnUninstall",
@@ -172,9 +173,10 @@ jobs:
      - `Busy` / `InstallFailed`：warning toast，不写 KV，下次激活再试。
   3. 停用/换实例后落地（`ctxRef !== ctx || !ctx.active`）：不写 KV、不弹 toast。
 - KV 读失败按未安装处理（宁可多问一次授权，不漏装）。
-- 声明 `audio.dsp.removeOnUninstall`：卸载确认框默认勾选「同时删除音效引擎」（宿主 ≥ 含
-  `6da6a940` 的构建；仅删本安装实例独占的引擎，手动导入或共用的保留）。KV 随插件数据一并删除，
-  重装后自然重新走授权。
+- 声明 `audio.dsp.removeOnUninstall` + `storage.removeOnUninstall`（宿主 ≥ 含 `6da6a940`/`bd26c52f`
+  的构建）：卸载确认框默认同时勾选「删除独占引擎」与「删除插件私有数据」——KV 随数据一并清除，
+  重装必然重新走授权，闭合「引擎删了、KV 谎报已装」的死区；两勾选独立，用户可改选，
+  授权目录文件始终保留。
 - 无常驻定时器、无网络；除 `installedEngineVersion` 一个 KV 键外无其它持久化。
 - SDK 无查询已装引擎 API：KV 是「本安装记录过成功」的弱证据——用户手动移除引擎后，
   下次激活不会自动重装，需重新启用插件清 KV 或升级版本触发（接受该限制）。

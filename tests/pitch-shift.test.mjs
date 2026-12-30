@@ -27,6 +27,7 @@ test('manifest passes tool validation and pins six targets', async () => {
     'lifecycle',
     'operations',
     'storage',
+    'storage.removeOnUninstall',
     'manifest.platforms',
     'audio.dsp.install',
     'audio.dsp.removeOnUninstall',
