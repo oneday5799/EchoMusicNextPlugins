@@ -35,6 +35,10 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: node --test tests/pitch-shift.test.mjs
       - run: >-
+          cargo build --release --locked
+          --manifest-path plugins/pitch-shift/engine/Cargo.toml
+          --target-dir build/pitch-shift
+      - run: >-
           cargo test --release --locked
           --manifest-path plugins/pitch-shift/engine/Cargo.toml
           --target-dir build/pitch-shift
